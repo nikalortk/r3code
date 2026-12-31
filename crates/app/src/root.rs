@@ -240,6 +240,13 @@ impl Root {
     }
 
     fn open(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        // What is already open stays as it is. The client would not send it again.
+        if self.open == id
+            && let Some(editor) = self.editors.get(&id)
+        {
+            editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
+            return;
+        }
         self.client.send(Command::Open(id.clone()));
         self.thread.update(cx, |thread, cx| thread.show(id.clone(), cx));
         self.open = id;
