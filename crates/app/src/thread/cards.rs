@@ -1,12 +1,14 @@
 //! Rows about more than a step: subagents, plans and pages, and what happened to the thread.
 
+use std::sync::Arc;
+
 use gpui::{
     AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     markdown::{Block, Document},
-    model::{ItemBody, ItemStatus, TurnItem},
+    model::{ApprovalRequest, ItemBody, ItemStatus, TurnItem},
     time::Ts,
     timeline::{
         Agent, Compaction, Page, Row, Toggle, Work,
@@ -24,6 +26,7 @@ use crate::{
     assets::{Icon, Mark, icon, log_icon, mark},
     canvas::CanvasElement,
     document::Setting,
+    selectable::{Selectable, Words},
     text::Type,
     theme::{Fonts, fade, theme},
     ui,
@@ -35,7 +38,13 @@ fn card() -> Div {
 
 /// Says that the agent now works with a summary of what came before.
 /// `steps` says how far the light on it has moved, while it goes on.
-pub(super) fn compaction(compaction: &Compaction, steps: Option<u32>, window: &Window, cx: &App) -> AnyElement {
+pub(super) fn compaction(
+    compaction: &Compaction,
+    steps: Option<u32>,
+    selectable: Selectable,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
     let symbol = if compaction.failed { Icon::CircleAlert } else { Icon::Minimize };
     let color = if compaction.failed { theme().error } else { theme().muted };
     let tokens = compaction.tokens.as_ref().map(|(before, after)| {
@@ -66,13 +75,19 @@ pub(super) fn compaction(compaction: &Compaction, steps: Option<u32>, window: &W
             compaction
                 .failure
                 .as_ref()
-                .map(|failure| div().pl(px(30.)).text_color(fade(theme().foreground, 0.8)).child(ui::shared(failure))),
+                .map(|failure| Words::new(ui::shared(failure), selectable))
+                .map(|failure| div().pl(px(30.)).text_color(fade(theme().foreground, 0.8)).child(failure)),
         )
         .into_any_element()
 }
 
 /// One line about what happened to the thread, or a card when the agent waits for an answer.
-pub(super) fn event(index: usize, item: &TurnItem, inherited: bool) -> AnyElement {
+pub(super) fn event(
+    index: usize,
+    item: &TurnItem,
+    inherited: bool,
+    selectable: impl Fn(usize) -> Selectable,
+) -> AnyElement {
     let event = Event::of(item, inherited);
     let symbol = |size: f32, color| match event.icon {
         event::Icon::Stop => log_icon(Icon::CircleStop, size, color),
@@ -98,14 +113,15 @@ pub(super) fn event(index: usize, item: &TurnItem, inherited: bool) -> AnyElemen
                     .gap(px(8.))
                     .child(symbol(16., theme().warning))
                     .child(
-                        div().min_w_0().font_weight(FontWeight::MEDIUM).child(SharedString::from(event.label.clone())),
+                        div()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(Words::new(event.label.clone(), selectable(0))),
                     ),
             )
-            .children(
-                event.detail.clone().map(|detail| {
-                    div().px(px(10.)).pb(px(8.)).text_color(theme().muted).child(SharedString::from(detail))
-                }),
-            )
+            .children(event.detail.clone().map(|detail| {
+                div().px(px(10.)).pb(px(8.)).text_color(theme().muted).child(Words::new(detail, selectable(1)))
+            }))
             .into_any_element();
     }
     let color = if event.failed { theme().error } else { theme().muted };
@@ -179,22 +195,39 @@ pub(super) fn page(page: &Page) -> AnyElement {
         .into_any_element()
 }
 
-/// Something the agent may only do once the user allows it.
-pub(super) fn approval(work: &Work, fonts: &Fonts) -> AnyElement {
-    let ItemBody::Approval(approval) = &work.item.body else { return div().into_any_element() };
-    let (title, is_command) = match approval.request_kind.as_deref() {
+/// The title of a request, and whether it is about a command.
+fn approval_kind(approval: &ApprovalRequest) -> (&'static str, bool) {
+    match approval.request_kind.as_deref() {
         Some("command") => ("Command approval", true),
         Some("file-change") => ("File change approval", false),
         Some("file-read") => ("File read approval", false),
         Some("permission") => ("App permission approval", false),
         Some("mcp-elicitation") => ("App access approval", false),
         _ => ("Approval requested", false),
-    };
-    let request = approval
-        .prompt
-        .as_ref()
-        .filter(|prompt| !prompt.trim().is_empty())
-        .map_or(SharedString::from(title), ui::shared);
+    }
+}
+
+/// What the agent asks for.
+pub(super) fn request(approval: &ApprovalRequest) -> Arc<str> {
+    let prompt = approval.prompt.as_ref().filter(|prompt| !prompt.trim().is_empty());
+    prompt.cloned().unwrap_or_else(|| approval_kind(approval).0.into())
+}
+
+/// The title of a plan, and what follows it.
+pub(super) fn plan_parts(document: &Document) -> (Arc<str>, &[Arc<Block>]) {
+    if let Some((first, rest)) = document.blocks.split_first()
+        && let Block::Heading(_, title) = &**first
+    {
+        return (title.text.clone(), rest);
+    }
+    ("Proposed plan".into(), &document.blocks)
+}
+
+/// Something the agent may only do once the user allows it.
+pub(super) fn approval(work: &Work, selectable: Selectable, fonts: &Fonts) -> AnyElement {
+    let ItemBody::Approval(approval) = &work.item.body else { return div().into_any_element() };
+    let (title, is_command) = approval_kind(approval);
+    let request = Words::new(request(approval), selectable);
     card()
         .flex()
         .flex_col()
@@ -280,18 +313,14 @@ impl ThreadView {
         const PADDING: f32 = 20.;
         const SIDE: f32 = 4.;
         const TALLEST: f32 = 416.;
-        let (title, blocks) = match document.blocks.split_first() {
-            Some((first, rest)) if matches!(&**first, Block::Heading(..)) => match &**first {
-                Block::Heading(_, title) => (ui::shared(&title.text), rest),
-                _ => ("Proposed plan".into(), rest),
-            },
-            _ => ("Proposed plan".into(), &document.blocks[..]),
-        };
+        let (title, blocks) = plan_parts(document);
         let setting = Setting::new(self.width - 2. * (SIDE + PADDING + 1.), Type::body());
         let canvas = self.canvas(&row.id, blocks, setting, window, cx);
         let is_long = canvas.height > TALLEST;
         let toggle = toggle.clone();
-        let text = CanvasElement::new(canvas).on_picture(self.opens_picture(&row.id, cx));
+        let text = CanvasElement::new(canvas)
+            .on_picture(self.opens_picture(&row.id, cx))
+            .selectable(self.selectable(&row.id, 1));
         let text = if is_long && !open {
             let color = theme().plan;
             let fade_out = linear_gradient(180., linear_color_stop(fade(color, 0.), 0.), linear_color_stop(color, 1.));
@@ -334,12 +363,14 @@ impl ThreadView {
                     .bg(theme().plan)
                     .p(px(PADDING))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(badge)
-                            .child(ui::cut_off(title).flex_1().font_weight(FontWeight::MEDIUM)),
+                        div().flex().items_center().gap(px(8.)).child(badge).child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .flex_1()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(Words::new(ui::shared(&title), self.selectable(&row.id, 0))),
+                        ),
                     )
                     .child(div().mt(px(16.)).child(text))
                     .children(button),

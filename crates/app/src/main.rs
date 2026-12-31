@@ -16,6 +16,7 @@ mod look;
 mod model_picker;
 mod project_picker;
 mod root;
+mod selectable;
 mod sidebar;
 mod text;
 mod theme;

@@ -17,6 +17,8 @@ R3 Code connects to the T3 Code on your computer and shows its threads live: pro
 
 Start a thread with the button next to the search, or with Ctrl+N. Choose a project and a model, then write your prompt. The paperclip attaches pictures and documents, and so do pasting and dropping them. Click an attached picture to see it in full, and the cross to remove it. Prompts to threads that are already there work the same way, even while the agent is busy.
 
+Drag over the text of a thread to select it, across as many messages as you like, and copy it with Ctrl+C. It is copied as Markdown, so lists, tables and links stay what they are. Two clicks select a word, three a paragraph or a line of code, a click with Shift extends the selection, and Ctrl+A then selects the whole thread.
+
 Click a picture in a reply or among an agent's steps to open it. Click it again to zoom in, or use Ctrl and the wheel, and drag it around. The arrow keys go to the next one, and Escape closes it.
 
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.

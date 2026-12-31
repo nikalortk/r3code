@@ -30,8 +30,6 @@ const LOWEST: f32 = 46.;
 const HIGHEST: f32 = 200.;
 
 const LINE: f32 = text::BODY_LINE;
-/// What a selected line end takes up.
-const LINE_END: f32 = 4.;
 
 /// How long the caret shows before it goes away for as long.
 const BLINK: Duration = Duration::from_millis(500);
@@ -148,6 +146,8 @@ pub enum EditorEvent {
     Submit,
     /// Something was pasted that is no text.
     Files(Vec<Pasted>),
+    /// The caret has moved, or the text has changed.
+    Used,
 }
 
 #[derive(Clone)]
@@ -172,7 +172,7 @@ impl Paragraph {
         let text = Text::new(&RichText::plain(source), text_look(), false, window, fonts);
         let lines = text.lines(width);
         let mut canvas = Canvas::default();
-        text.place(&lines, (0., 0.), width, Align::Start, &mut canvas);
+        text.place(&lines, (0., 0.), width, Align::Start, None, &mut canvas);
         Self { start: 0, source: source.into(), text, width, lines, canvas }
     }
 
@@ -195,7 +195,7 @@ impl Paragraph {
         let left = |place: usize| self.left_of(line, place.saturating_sub(self.start));
         let (from, mut to) = (left(selection.start), left(selection.end));
         if line + 1 == self.lines.len() && selection.end > end {
-            to += LINE_END;
+            to += text::LINE_END;
         }
         (to > from).then_some((from, to))
     }
@@ -354,6 +354,7 @@ impl Editor {
     }
 
     fn moved(&mut self, window: &Window, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::Used);
         self.column = None;
         self.show_caret(window, cx);
     }
@@ -470,6 +471,16 @@ impl Editor {
             cx.propagate();
         } else {
             cx.emit(EditorEvent::Submit);
+        }
+    }
+
+    /// Selects nothing, because something else is selected now.
+    pub fn deselect(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let selection = self.draft.selection();
+        if !selection.is_empty() {
+            self.draft.select(Selection::at(selection.head));
+            window.notify_text_selection_changed(&self.focus);
+            cx.notify();
         }
     }
 
@@ -597,7 +608,7 @@ impl Editor {
                             .paint_quad(fill(Bounds::new(corner, size(px(right - left), px(LINE))), theme().selection));
                     }
                 }
-                paragraph.canvas.paint(origin + point(px(0.), px(top)), None, window, cx);
+                paragraph.canvas.paint(origin + point(px(0.), px(top)), None, None, window, cx);
             }
             top += height;
         }

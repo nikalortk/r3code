@@ -12,9 +12,10 @@ mod pictures;
 mod prompt;
 mod reply;
 mod scroll;
+mod selection;
 mod steps;
 
-pub use self::prompt::size;
+pub use self::{prompt::size, scroll::Scroll, selection::Selecting};
 
 use std::{rc::Rc, sync::Arc, time::Duration};
 
@@ -41,7 +42,7 @@ use self::{
     layouts::Layouts,
     motion::Motion,
     prompt::Joins,
-    scroll::Scroll,
+    selection::Selection,
 };
 use crate::{
     assets::{Icon, icon},
@@ -49,6 +50,7 @@ use crate::{
     composer::{self, Action},
     document::{Layouter, MAX_IMAGE, Setting},
     images::{Images, Loaded},
+    selectable::Regions,
     theme::{Fonts, fade, theme},
     ui,
 };
@@ -109,6 +111,9 @@ pub struct ThreadView {
     /// Keeps the times that show up to date, this often.
     tick: Option<(Duration, Task<()>)>,
     motion: Motion,
+    selection: Option<Selection>,
+    /// The texts that show.
+    regions: Regions,
 }
 
 impl ThreadView {
@@ -145,6 +150,8 @@ impl ThreadView {
             composer: composer::HEIGHT,
             tick: None,
             motion: Motion::default(),
+            selection: None,
+            regions: Regions::default(),
         }
     }
 
@@ -168,6 +175,7 @@ impl ThreadView {
         self.hovered = None;
         self.pointed_step = None;
         self.is_away = false;
+        self.selection = None;
         self.tick = None;
         self.list.reset(0);
         self.list.set_follow_mode(FollowMode::Tail);
@@ -272,6 +280,7 @@ impl ThreadView {
             .map(|(index, _)| index)
             .collect();
         self.rows = Rc::new(rows);
+        self.follow_rows();
         self.keep_time(cx);
         cx.notify();
     }
@@ -360,7 +369,7 @@ impl ThreadView {
                 reply::working(*since, steps, window, cx)
             }
             Kind::Work { work, created_at, toggle, open, is_running, nested } => {
-                self.work(index, work, *created_at, toggle, *open, *is_running, *nested, window, cx)
+                self.work(index, &row.id, work, *created_at, toggle, *open, *is_running, *nested, window, cx)
             }
             Kind::Group(group) => self.group(index, group, window, cx),
             Kind::Thinking { toggle, waiting_on, is_live, .. } => {
@@ -372,17 +381,19 @@ impl ThreadView {
             Kind::Images(images) => self.viewed_images(index, row, images, window, cx),
             Kind::Compaction(compaction) => {
                 let steps = compaction.is_active.then(|| self.steps(cx));
-                cards::compaction(compaction, steps, window, cx)
+                cards::compaction(compaction, steps, self.selectable(&row.id, 0), window, cx)
             }
             Kind::Subagent(agent) => {
                 let steps = if cards::is_busy(agent) { self.steps(cx) } else { 0 };
                 cards::subagent(index, agent, steps)
             }
             Kind::MoreSubagents { toggle, count, open } => self.more_subagents(index, toggle, *count, *open, cx),
-            Kind::Event { item, inherited } => cards::event(index, item, *inherited),
+            Kind::Event { item, inherited } => {
+                cards::event(index, item, *inherited, |part| self.selectable(&row.id, part))
+            }
             Kind::Page(page) => cards::page(page),
             Kind::Plan { document, toggle, open } => self.plan(index, row, document, toggle, *open, window, cx),
-            Kind::Approval(work) => cards::approval(work, Fonts::get(cx)),
+            Kind::Approval(work) => cards::approval(work, self.selectable(&row.id, 0), Fonts::get(cx)),
         }
     }
 
@@ -406,7 +417,7 @@ impl ThreadView {
             Some(asset) => self.images.update(cx, |images, _| images.get(ImageRequest { asset, space })),
             None => Loaded::Missing,
         };
-        let mut layouter = Layouter { window, fonts: &fonts, images: &mut images, setting };
+        let mut layouter = Layouter { window, fonts: &fonts, images: &mut images, setting, leaf: 0 };
         let canvas = Rc::new(layouter.lay_out(blocks));
         if canvas.is_waiting {
             self.waiting.insert(row.clone());
@@ -504,8 +515,10 @@ impl Render for ThreadView {
             .text_size(px(14.))
             .line_height(px(22.75))
             .font_weight(FontWeight::NORMAL)
+            .child(self.selection_area(cx))
             .child(list(self.list.clone(), cx.processor(Self::row)).size_full().pb(px(BELOW + self.composer)))
             .child(self.after_layout(cx))
+            .children(self.after_rows(cx))
             .children(self.minimap(window, cx))
             .when(self.is_away, |view| view.child(self.scroll_to_end(cx)))
     }

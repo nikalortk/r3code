@@ -27,7 +27,7 @@ use crate::{
     assets::{Icon, icon},
     composer::{self, Action, Content, Model, OnPress, Press, Tone, composer},
     details,
-    editor::{Editor, EditorEvent},
+    editor::{Copy, Editor, EditorEvent, SelectAll},
     header::{self, header},
     images::{Images, Picture},
     landing::{Place, landing},
@@ -36,7 +36,7 @@ use crate::{
     project_picker::{Picked, ProjectPicker},
     sidebar::{self, DraftCard, SidebarEvent, SidebarView},
     theme::{Fonts, fade, theme},
-    thread::{COMPOSER_MARGIN, ThreadView},
+    thread::{COMPOSER_MARGIN, Selecting, ThreadView},
     ui,
     viewer::{Gallery, Viewer},
 };
@@ -143,6 +143,10 @@ impl Root {
         .detach();
         cx.subscribe_in(&thread, window, |this, _, gallery: &Gallery, window, cx| this.view(gallery, window, cx))
             .detach();
+        cx.subscribe_in(&thread, window, |this, _, _: &Selecting, window, cx| {
+            this.draft().editor.clone().update(cx, |editor, cx| editor.deselect(window, cx));
+        })
+        .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             this.sidebar.update(cx, |sidebar, cx| sidebar.visit(window, cx));
             this.follow_shell(cx);
@@ -472,6 +476,7 @@ impl Root {
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Submit => this.submit(window, cx),
                 EditorEvent::Files(files) => this.attach_pasted(files.clone(), cx),
+                EditorEvent::Used => this.thread.update(cx, |thread, cx| thread.deselect(cx)),
             })
             .detach();
             self.drafts.insert(self.open.clone(), Draft::new(editor));
@@ -592,17 +597,14 @@ impl Root {
         let page = page
             .child(header(project, title, self.title_left(), self.column.has_card, &self.images, window, cx))
             .child(div().absolute().top(px(header::HEIGHT)).bottom_0().left_0().right_0().child(kept(&self.thread)))
-            .child(composer.absolute().left(px(self.column.left)).bottom(px(COMPOSER_MARGIN)))
+            .child(
+                composer.block_mouse_except_scroll().absolute().left(px(self.column.left)).bottom(px(COMPOSER_MARGIN)),
+            )
             .when_some(shell.filter(|_| self.column.has_card), |page, thread| {
                 let changes = self.shell.folder(id).and_then(|folder| self.changes.get(folder));
-                page.child(details::thread_card(
-                    thread,
-                    project,
-                    &self.shell,
-                    self.environment.as_ref(),
-                    changes,
-                    Fonts::get(cx),
-                ))
+                let environment = self.environment.as_ref();
+                let card = details::thread_card(thread, project, &self.shell, environment, changes, Fonts::get(cx));
+                page.child(card.block_mouse_except_scroll())
             });
         (page, top)
     }
@@ -676,6 +678,19 @@ impl Render for Root {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
             )
             .children(self.overlay(top, window, cx))
+            // The prompt has the focus even while text in the thread is selected.
+            .capture_action(cx.listener(|this, _: &Copy, window, cx| {
+                if this.overlay.is_none() && this.thread.read(cx).has_selection() {
+                    this.thread.update(cx, |thread, cx| thread.copy(window, cx));
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                if this.overlay.is_none() && this.thread.read(cx).is_selecting() {
+                    this.thread.update(cx, |thread, cx| thread.select_all(cx));
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| {
                 this.overlay = None;
                 let thread = this.open.as_ref().and_then(|id| this.shell.thread(id));

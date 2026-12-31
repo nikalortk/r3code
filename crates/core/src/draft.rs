@@ -73,6 +73,23 @@ impl Change {
     }
 }
 
+/// The word around a place in a text, or the space or sign there.
+pub fn word_at(text: &str, place: usize) -> Range<usize> {
+    let line = line_at(text, place);
+    let mut words = text[line.clone()].split_word_bound_indices().map(|(start, word)| {
+        let start = line.start + start;
+        start..start + word.len()
+    });
+    words.find(|word| place < word.end).unwrap_or(line.end..line.end)
+}
+
+/// The line around a place in a text, without its end.
+pub fn line_at(text: &str, place: usize) -> Range<usize> {
+    let start = text[..place].rfind('\n').map_or(0, |end| end + 1);
+    let end = text[place..].find('\n').map_or(text.len(), |end| place + end);
+    start..end
+}
+
 #[derive(Default)]
 pub struct Draft {
     text: String,
@@ -189,19 +206,12 @@ impl Draft {
 
     /// The word around a place, or the space or sign there.
     pub fn word_at(&self, place: usize) -> Range<usize> {
-        let line = self.line_at(place);
-        let mut words = self.text[line.clone()].split_word_bound_indices().map(|(start, word)| {
-            let start = line.start + start;
-            start..start + word.len()
-        });
-        words.find(|word| place < word.end).unwrap_or(line.end..line.end)
+        word_at(&self.text, place)
     }
 
     /// The line around a place, without its end.
     pub fn line_at(&self, place: usize) -> Range<usize> {
-        let start = self.text[..place].rfind('\n').map_or(0, |end| end + 1);
-        let end = self.text[place..].find('\n').map_or(self.text.len(), |end| place + end);
-        start..end
+        line_at(&self.text, place)
     }
 
     /// Operating systems count in UTF-16.

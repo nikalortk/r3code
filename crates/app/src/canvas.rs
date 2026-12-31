@@ -7,11 +7,12 @@ use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{
     App, AppContext, Bounds, ContentMask, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, IsZero, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, TransformationMatrix, Window, fill, point,
-    px, quad, size, transparent_black,
+    HitboxBehavior, Hsla, InspectorElementId, IsZero, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    TransformationMatrix, Window, fill, point, px, quad, size, transparent_black,
 };
 use r3code_core::{
+    excerpt::{Spot, part_of},
     highlight::{Colored, PLAIN},
     markdown::Block,
 };
@@ -19,6 +20,7 @@ use r3code_core::{
 use crate::{
     assets::Symbol,
     images::Picture,
+    selectable::Selectable,
     text,
     theme::{Fonts, theme},
 };
@@ -44,12 +46,26 @@ impl Rect {
         (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
     }
 
+    /// How far away a position is, up or down at first, and then to the side.
+    pub fn distance(self, (x, y): (f32, f32)) -> (f32, f32) {
+        let outside = |at: f32, start: f32, length: f32| (start - at).max(at - start - length).max(0.);
+        (outside(y, self.y, self.height), outside(x, self.x, self.width))
+    }
+
+    /// The smallest box with both in it.
+    fn around(self, other: Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let right = (self.x + self.width).max(other.x + other.width);
+        let bottom = (self.y + self.height).max(other.y + other.height);
+        Self::new(x, y, right - x, bottom - y)
+    }
+
     /// A square in the middle.
     pub fn center(self, side: f32) -> Self {
         Self::new(self.x + (self.width - side) / 2., self.y + (self.height - side) / 2., side, side)
     }
 
-    fn at(self, origin: Point<Pixels>) -> Bounds<Pixels> {
+    pub fn at(self, origin: Point<Pixels>) -> Bounds<Pixels> {
         Bounds::new(origin + point(px(self.x), px(self.y)), size(px(self.width), px(self.height)))
     }
 }
@@ -116,6 +132,14 @@ impl Item {
         self
     }
 
+    /// Where code is.
+    fn code_rect(&self) -> Rect {
+        match self {
+            Self::Code { x, y, code } => Rect::new(*x, *y, code.width, code.height()),
+            _ => Rect::default(),
+        }
+    }
+
     /// The top and bottom edges.
     fn extent(&self) -> (f32, f32) {
         match self {
@@ -158,6 +182,38 @@ pub struct LinkArea {
     pub inside: Option<usize>,
 }
 
+/// A text that can be selected, by the leaf of the document that it is.
+pub struct Passage {
+    pub leaf: u32,
+    pub text: Placed,
+    /// The text goes on from here, but only "…" shows.
+    pub cut: Option<usize>,
+}
+
+/// Where a passage's text is.
+pub enum Placed {
+    Lines(Vec<TextLine>),
+    /// The item with the code.
+    Code(usize),
+}
+
+/// A line of text, from its first to its last letter.
+pub struct TextLine {
+    pub rect: Rect,
+    /// The part of the text on it.
+    pub range: Range<usize>,
+    /// Its items, and where in the text each of them starts.
+    pub pieces: Vec<(usize, usize)>,
+    /// What marks the line as selected is painted before this item.
+    pub item: usize,
+}
+
+/// Something selected.
+enum Mark {
+    Line(Rect),
+    Code(Range<usize>),
+}
+
 #[derive(Default)]
 pub struct Canvas {
     pub width: f32,
@@ -168,6 +224,10 @@ pub struct Canvas {
     pub links: Vec<Option<SharedString>>,
     /// Whether an image is still to come, whose size will change the layout.
     pub is_waiting: bool,
+    /// What can be selected, except for that inside of items that scroll.
+    pub passages: Vec<Passage>,
+    /// Where the button went down on something that opens with a click.
+    pub pressed: Cell<Option<Point<Pixels>>>,
 }
 
 impl Canvas {
@@ -190,6 +250,20 @@ impl Canvas {
             underline: area.underline + y,
             ..area
         }));
+        let first_item = self.items.len();
+        self.passages.extend(other.passages.into_iter().map(|mut passage| {
+            match &mut passage.text {
+                Placed::Code(item) => *item += first_item,
+                Placed::Lines(lines) => {
+                    for line in lines {
+                        line.rect = line.rect.moved(x, y);
+                        line.item += first_item;
+                        line.pieces.iter_mut().for_each(|(item, _)| *item += first_item);
+                    }
+                }
+            }
+            passage
+        }));
         self.items.extend(other.items.into_iter().map(|item| item.moved(x, y)));
         self.is_waiting |= other.is_waiting;
     }
@@ -203,12 +277,160 @@ impl Canvas {
         self.items.push(Item::Scroll(scroll));
     }
 
+    /// Adds code that can be selected.
+    pub fn push_code(&mut self, leaf: u32, x: f32, y: f32, code: CodeLines) {
+        self.passages.push(Passage { leaf, text: Placed::Code(self.items.len()), cut: None });
+        self.push(Item::Code { x, y, code });
+    }
+
+    /// Where a place in a line is.
+    fn left_of(&self, line: &TextLine, place: usize) -> f32 {
+        let piece = line.pieces.iter().rfind(|(_, start)| *start <= place).filter(|_| place > line.range.start);
+        let left = piece.and_then(|(item, start)| match &self.items[*item] {
+            Item::Text { x, line, .. } => Some(x + f32::from(line.x_for_index(place - start))),
+            _ => None,
+        });
+        // Spaces at the end of a line stick out.
+        left.unwrap_or(line.rect.x).min(line.rect.x + line.rect.width)
+    }
+
+    /// The place in a line that is closest to a distance from the left, or the one before it.
+    fn place_in(&self, line: &TextLine, left: f32, is_before: bool) -> usize {
+        let mut found = line.range.start;
+        for (item, start) in &line.pieces {
+            let Item::Text { x, line: shaped, .. } = &self.items[*item] else { continue };
+            if left < *x && *start > line.range.start {
+                break;
+            }
+            found = start + text::place_at(shaped, 0..shaped.len(), left - x, is_before);
+        }
+        // What comes after the last space is already on the next line.
+        found.clamp(line.range.start, line.range.end)
+    }
+
+    /// The place in the text that is closest to a position, and how far away it is. With
+    /// `is_before`, the letter at the position is behind the place.
+    pub fn spot_at(
+        &self,
+        (x, y): (f32, f32),
+        is_before: bool,
+        window: &Window,
+        fonts: &Fonts,
+    ) -> Option<((f32, f32), Spot)> {
+        let mut best: Option<((f32, f32), Spot)> = None;
+        let mut offer = |distance: (f32, f32), spot: &dyn Fn() -> Spot| {
+            if best.is_none_or(|(least, _)| distance < least) {
+                best = Some((distance, spot()));
+            }
+        };
+        for passage in &self.passages {
+            let spot = |place: usize| {
+                let is_cut = passage.cut.is_some_and(|cut| place > cut);
+                Spot::new(passage.leaf, if is_cut { usize::MAX } else { place })
+            };
+            match &passage.text {
+                Placed::Lines(lines) => {
+                    for line in lines {
+                        offer(line.rect.distance((x, y)), &|| spot(self.place_in(line, x, is_before)));
+                    }
+                }
+                Placed::Code(item) => {
+                    if let Item::Code { x: left, y: top, code } = &self.items[*item] {
+                        let place = || spot(code.place_at((x - left, y - top), is_before, window, fonts));
+                        offer(self.items[*item].code_rect().distance((x, y)), &place);
+                    }
+                }
+            }
+        }
+        for item in &self.items {
+            let Item::Scroll(Scroll { rect, canvas, offset }) = item else { continue };
+            let inside = (x.clamp(rect.x, rect.x + rect.width) - rect.x + offset.get(), y - rect.y);
+            if let Some((distance, spot)) = canvas.spot_at(inside, is_before, window, fonts) {
+                let beside = rect.distance((x, y)).1;
+                offer((distance.0, distance.1 + beside), &|| spot);
+            }
+        }
+        best
+    }
+
+    /// Where the texts are.
+    pub fn text_rects(&self) -> impl Iterator<Item = Rect> {
+        let own = self.passages.iter().map(|passage| match &passage.text {
+            Placed::Lines(lines) => {
+                let mut rect = lines.first().map_or(Rect::default(), |line| line.rect);
+                lines.iter().for_each(|line| rect = rect.around(line.rect));
+                rect
+            }
+            Placed::Code(item) => self.items[*item].code_rect(),
+        });
+        own.chain(self.items.iter().filter_map(|item| match item {
+            Item::Scroll(scroll) => Some(scroll.rect),
+            _ => None,
+        }))
+    }
+
+    /// What shows that a part of the text is selected, by the items it is painted before.
+    fn marks(&self, selected: &Range<Spot>) -> Vec<(usize, Mark)> {
+        let mut marks = Vec::new();
+        for Passage { leaf, text, .. } in &self.passages {
+            let len = match text {
+                Placed::Lines(lines) => lines.last().map_or(0, |line| line.range.end),
+                Placed::Code(item) => match &self.items[*item] {
+                    Item::Code { code, .. } => code.code.len(),
+                    _ => 0,
+                },
+            };
+            let goes_on = selected.end > Spot::new(*leaf, len);
+            let Some(part) = part_of(*leaf, len, selected) else { continue };
+            match text {
+                // The end of the last line is one more place to select.
+                Placed::Code(item) => marks.push((*item, Mark::Code(part.start..part.end + usize::from(goes_on)))),
+                Placed::Lines(lines) => {
+                    for (index, line) in lines.iter().enumerate() {
+                        let next = lines.get(index + 1);
+                        let (from, to) = (part.start.max(line.range.start), part.end.min(line.range.end));
+                        if from > to || part.end <= line.range.start && index > 0 {
+                            continue;
+                        }
+                        let ends = match next {
+                            Some(next) => next.range.start > line.range.end && part.end > line.range.end,
+                            None => goes_on && part.end == len,
+                        };
+                        let left = self.left_of(line, from);
+                        let right =
+                            if to == line.range.end { line.rect.x + line.rect.width } else { self.left_of(line, to) };
+                        let width = right - left + if ends { text::LINE_END } else { 0. };
+                        if width > 0. {
+                            marks.push((line.item, Mark::Line(Rect { x: left, width, ..line.rect })));
+                        }
+                    }
+                }
+            }
+        }
+        marks
+    }
+
     /// Paints what is inside of the window's content mask. Links that the pointer is on are
     /// underlined.
-    pub fn paint(&self, origin: Point<Pixels>, hovered: Option<usize>, window: &mut Window, cx: &mut App) {
+    pub fn paint(
+        &self,
+        origin: Point<Pixels>,
+        hovered: Option<usize>,
+        selected: Option<&Range<Spot>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let mask = window.content_mask().bounds;
         let (top, bottom) = (f32::from(mask.top() - origin.y), f32::from(mask.bottom() - origin.y));
-        for item in &self.items {
+        let mut marks = selected.map(|selected| self.marks(selected)).unwrap_or_default().into_iter().peekable();
+        for (index, item) in self.items.iter().enumerate() {
+            let mut marked = None;
+            while let Some((_, mark)) = marks.next_if(|(before, _)| *before <= index) {
+                match mark {
+                    Mark::Line(rect) => paint_selection(rect.at(origin), window),
+                    Mark::Code(range) => marked = Some(range),
+                }
+            }
             let extent = item.extent();
             if extent.1 < top || extent.0 > bottom {
                 continue;
@@ -232,20 +454,26 @@ impl Canvas {
                     _ = window.paint_image(bounds, bounds, px(*radius).into(), picture.image.clone(), 0, false);
                 }
                 Item::Code { x, y, code } => {
-                    code.paint(origin + point(px(*x), px(*y)), top - y..bottom - y, window, cx)
+                    code.paint(origin + point(px(*x), px(*y)), top - y..bottom - y, marked, window, cx)
                 }
                 Item::Header(header) => {
                     /// Rows fade out this far below the edge.
                     const FADE: f32 = 24.;
                     let y = (top + FADE).clamp(header.y, header.lowest.max(header.y));
-                    header.canvas.paint(origin + point(px(header.x), px(y)), None, window, cx);
+                    header.canvas.paint(origin + point(px(header.x), px(y)), None, None, window, cx);
                 }
                 Item::Scroll(scroll) => {
                     let bounds = scroll.rect.at(origin);
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        scroll.canvas.paint(bounds.origin - point(px(scroll.offset.get()), px(0.)), None, window, cx);
+                        let origin = bounds.origin - point(px(scroll.offset.get()), px(0.));
+                        scroll.canvas.paint(origin, None, selected, window, cx);
                     });
                 }
+            }
+        }
+        for (_, mark) in marks {
+            if let Mark::Line(rect) = mark {
+                paint_selection(rect.at(origin), window);
             }
         }
         if let Some(hovered) = hovered {
@@ -312,6 +540,11 @@ pub fn paint_symbol(symbol: Symbol, bounds: Bounds<Pixels>, color: Hsla, window:
     _ = window.paint_svg(bounds, symbol.path().into(), None, TransformationMatrix::unit(), color, cx);
 }
 
+/// The color behind text that is selected.
+pub fn paint_selection(bounds: Bounds<Pixels>, window: &mut Window) {
+    window.paint_quad(fill(bounds, theme().selection));
+}
+
 /// The dotted line beneath a link.
 fn paint_dots(origin: Point<Pixels>, width: f32, window: &mut Window) {
     const PITCH: f32 = 4.;
@@ -332,6 +565,8 @@ pub struct CodeLines {
     /// The part of the code in each line on the screen.
     pub lines: Vec<Range<usize>>,
     pub is_coloring: Cell<bool>,
+    /// The room that the lines have.
+    pub width: f32,
 }
 
 /// The colors of code.
@@ -344,15 +579,44 @@ pub enum Ink {
 }
 
 impl CodeLines {
-    pub fn new(code: Arc<str>, ink: Ink, size: f32, line_height: f32, lines: Vec<Range<usize>>) -> Self {
-        Self { code, ink, size, line_height, lines, is_coloring: Cell::new(false) }
+    pub fn new(code: Arc<str>, ink: Ink, size: f32, line_height: f32, lines: Vec<Range<usize>>, width: f32) -> Self {
+        Self { code, ink, size, line_height, lines, is_coloring: Cell::new(false), width }
+    }
+
+    /// The place in the code that is closest to a position, or the one before it.
+    fn place_at(&self, (x, y): (f32, f32), is_before: bool, window: &Window, fonts: &Fonts) -> usize {
+        let index = ((y / self.line_height).max(0.) as usize).min(self.lines.len().saturating_sub(1));
+        let Some(line) = self.lines.get(index) else { return 0 };
+        let look = text::Type { size: self.size, ..text::Type::body() };
+        let shaped = look.shape_code(&self.code[line.clone()], window, fonts);
+        line.start + text::place_at(&shaped, 0..shaped.len(), x, is_before)
     }
 
     pub fn height(&self) -> f32 {
         self.lines.len() as f32 * self.line_height
     }
 
-    fn paint(&self, origin: Point<Pixels>, visible: Range<f32>, window: &mut Window, cx: &mut App) {
+    fn paint(
+        &self,
+        origin: Point<Pixels>,
+        visible: Range<f32>,
+        selected: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // The part of a line that is selected, and whether that goes on behind its end.
+        let selected_in = |index: usize| {
+            let (selected, line) = (selected.as_ref()?, &self.lines[index]);
+            let (from, to) = (selected.start.max(line.start), selected.end.min(line.end));
+            let is_broken = self.lines.get(index + 1).is_some_and(|next| next.start == line.end);
+            let ends = !is_broken && selected.start <= line.end && selected.end > line.end;
+            (from < to || ends).then_some((from - line.start..to.max(from) - line.start, ends))
+        };
+        let mark = |index: usize, left: Pixels, right: Pixels, ends: bool, window: &mut Window| {
+            let corner = origin + point(left, px(index as f32 * self.line_height));
+            let width = right - left + px(if ends { text::LINE_END } else { 0. });
+            paint_selection(Bounds::new(corner, size(width, px(self.line_height))), window);
+        };
         let colored = match &self.ink {
             Ink::Language(block) => self.colored(block, window, cx),
             _ => None,
@@ -364,6 +628,9 @@ impl CodeLines {
         let mut runs = Vec::new();
         for (index, line) in self.lines.iter().enumerate().take(last).skip(first) {
             if line.is_empty() {
+                if let Some((_, ends)) = selected_in(index) {
+                    mark(index, px(0.), px(0.), ends, window);
+                }
                 continue;
             }
             runs.clear();
@@ -399,6 +666,9 @@ impl CodeLines {
             }
             let text = SharedString::new(&self.code[line.clone()]);
             let shaped = window.text_system().shape_line(text, px(self.size), &runs, None);
+            if let Some((part, ends)) = selected_in(index) {
+                mark(index, shaped.x_for_index(part.start), shaped.x_for_index(part.end), ends, window);
+            }
             let baseline = index as f32 * self.line_height + above;
             paint_line(&shaped, origin + point(px(0.), px(baseline) - shaped.ascent), window, cx);
         }
@@ -441,14 +711,23 @@ impl CodeLines {
 pub struct CanvasElement {
     canvas: Rc<Canvas>,
     on_picture: Option<OnPicture>,
+    selectable: Option<Selectable>,
 }
+
+/// How far the pointer may move during a click.
+const CLICK: f64 = 4.;
 
 /// Gets the source of the picture that was clicked.
 type OnPicture = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 impl CanvasElement {
     pub fn new(canvas: Rc<Canvas>) -> Self {
-        Self { canvas, on_picture: None }
+        Self { canvas, on_picture: None, selectable: None }
+    }
+
+    /// Lets the user select the text.
+    pub fn selectable(self, selectable: Selectable) -> Self {
+        Self { selectable: Some(selectable), ..self }
     }
 
     /// Pictures can be clicked with this.
@@ -490,6 +769,9 @@ impl Element for CanvasElement {
         window: &mut Window,
         _: &mut App,
     ) -> Option<Hitbox> {
+        if let Some(selectable) = &mut self.selectable {
+            selectable.prepaint(self.canvas.text_rects().map(|rect| rect.at(bounds.origin)), window);
+        }
         let is_live = self.canvas.areas.iter().any(|area| self.canvas.links[area.link].is_some())
             || self.canvas.items.iter().any(|item| match item {
                 Item::Scroll(_) => true,
@@ -509,8 +791,12 @@ impl Element for CanvasElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let selected = self.selectable.as_ref().and_then(|selectable| selectable.selected.as_ref());
+        if let Some(selectable) = &self.selectable {
+            selectable.paint_canvas(&self.canvas, bounds, window);
+        }
         let Some(hitbox) = hitbox else {
-            self.canvas.paint(bounds.origin, None, window, cx);
+            self.canvas.paint(bounds.origin, None, selected, window, cx);
             return;
         };
         let origin = bounds.origin;
@@ -527,7 +813,7 @@ impl Element for CanvasElement {
             Some(Target::Link(link)) => Some(link),
             _ => None,
         };
-        self.canvas.paint(origin, link, window, cx);
+        self.canvas.paint(origin, link, selected, window, cx);
         if hovered.is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
@@ -540,23 +826,37 @@ impl Element for CanvasElement {
                 }
             }
         });
-        if let Some(target) = hovered {
-            let (canvas, on_picture) = (self.canvas.clone(), self.on_picture.clone());
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble
-                    || event.button != MouseButton::Left
-                    || target_at(&canvas, event.position).as_ref() != Some(&target)
+        if hovered.is_some() {
+            let (canvas, hovered) = (self.canvas.clone(), hovered.clone());
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+                // More clicks select what a link says.
+                if phase == DispatchPhase::Bubble
+                    && event.button == MouseButton::Left
+                    && event.click_count == 1
+                    && target_at(&canvas, event.position) == hovered
                 {
-                    return;
+                    canvas.pressed.set(Some(event.position));
                 }
-                match (&target, &on_picture) {
-                    (Target::Link(link), _) => canvas.links[*link].iter().for_each(|url| cx.open_url(url)),
-                    (Target::Picture(source), Some(open)) => open(source, window, cx),
-                    (Target::Picture(_), None) => return,
-                }
-                cx.stop_propagation();
             });
         }
+        // Only a click opens something. When the pointer moves away meanwhile, it selects text.
+        let (canvas, on_picture) = (self.canvas.clone(), self.on_picture.clone());
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                return;
+            }
+            let Some(pressed) = canvas.pressed.take() else { return };
+            let target = target_at(&canvas, pressed);
+            let has_moved = (event.position - pressed).magnitude() > CLICK;
+            if has_moved || target_at(&canvas, event.position) != target {
+                return;
+            }
+            match (target, &on_picture) {
+                (Some(Target::Link(link)), _) => canvas.links[link].iter().for_each(|url| cx.open_url(url)),
+                (Some(Target::Picture(source)), Some(open)) => open(&source, window, cx),
+                _ => {}
+            }
+        });
         for (index, item) in self.canvas.items.iter().enumerate() {
             let Item::Scroll(scroll) = item else { continue };
             debug_assert!(scroll.canvas.width > scroll.rect.width, "item {index} fits");
