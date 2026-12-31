@@ -475,10 +475,15 @@ impl Root {
         }
         self.last_model = Some(prompt.model.clone());
         self.drafts.remove(&key);
+        if is_new {
+            // What was the page for this thread is the thread now.
+            self.history.replace(&None, &Some(prompt.thread.clone()));
+            self.follow_history(cx);
+        }
         if key == self.open {
             if is_new {
                 self.new_project = None;
-                self.open(Some(prompt.thread.clone()), window, cx);
+                self.show(Some(prompt.thread.clone()), window, cx);
             } else {
                 self.open_editor(window, cx);
                 self.thread.update(cx, |thread, cx| thread.show_end(cx));

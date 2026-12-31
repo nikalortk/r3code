@@ -5,9 +5,10 @@ use std::{sync::Arc, time::Duration};
 use gpui::{
     AnyElement, App, BoxShadow, Context, Div, ElementId, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Task, Window, div, img, point, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, Task, Window, div, img, point, prelude::FluentBuilder, px, transparent_black,
 };
 use r3code_core::{
+    history::Direction,
     model::{Environment, Id, Project, ThreadShell},
     shell::Shell,
     sidebar::{
@@ -56,6 +57,7 @@ pub enum SidebarEvent {
     /// Goes back to the thread that was not started yet.
     OpenDraft,
     NewThread,
+    Go(Direction),
 }
 
 /// A thread that was not started yet, but already has some text.
@@ -82,6 +84,8 @@ pub struct SidebarView {
     /// Threads with something that was written, but not sent.
     unsent: FxHashSet<Id>,
     open: Option<Id>,
+    can_go_back: bool,
+    can_go_forward: bool,
     visits: Visits,
     working_expanded: bool,
     snoozed_expanded: bool,
@@ -107,6 +111,8 @@ impl SidebarView {
             draft: None,
             unsent: FxHashSet::default(),
             open: None,
+            can_go_back: false,
+            can_go_forward: false,
             visits: Visits::default(),
             working_expanded: false,
             snoozed_expanded: false,
@@ -144,6 +150,11 @@ impl SidebarView {
     pub fn set_open(&mut self, open: Option<Id>, window: &Window, cx: &mut Context<Self>) {
         self.open = open;
         self.visit(window, cx);
+    }
+
+    pub fn set_steps(&mut self, back: bool, forward: bool, cx: &mut Context<Self>) {
+        (self.can_go_back, self.can_go_forward) = (back, forward);
+        cx.notify();
     }
 
     /// What the user began to write. It takes effect with the next change of the open thread.
@@ -226,6 +237,47 @@ impl SidebarView {
                     .truncate()
                     .child(draft.text.clone()),
             )
+    }
+
+    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (bright, hover) = title_button_colors();
+        let button = |id, symbol, direction, is_enabled| {
+            let (color, hover) = if is_enabled { (bright, hover) } else { (fade(bright, 0.64), transparent_black()) };
+            ui::icon_button_on(id, symbol, 28., 14., color, hover)
+                // The bar would move the window.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(is_enabled, |button| {
+                    button
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Go(direction))))
+                })
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(header::HEIGHT))
+            .pl(px(AFTER_TOGGLE))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+            .child(
+                div()
+                    .relative()
+                    .top(px(1.))
+                    .flex_none()
+                    .w(px(LOGO.0))
+                    .h(px(LOGO.1))
+                    .children(self.art.logo.as_ref().map(|logo| img(logo.image.clone()).size_full())),
+            )
+            .child(
+                div()
+                    .ml(px(4.))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(theme().sidebar_title_muted)
+                    .child("Code"),
+            )
+            .child(button("back", Icon::ArrowLeft, Direction::Back, self.can_go_back).ml(px(4.)))
+            .child(button("forward", Icon::ArrowRight, Direction::Forward, self.can_go_forward))
     }
 
     fn is_unsent(&self, thread: &ThreadShell) -> bool {
@@ -581,7 +633,7 @@ impl Render for SidebarView {
             .overflow_hidden()
             .children(grain)
             .when_some(forge, ParentElement::child)
-            .child(title_bar(self.art.logo.as_ref()))
+            .child(self.title_bar(cx))
             .child(search_row(window, cx))
             .child(self.list(window, cx))
             .child(footer())
@@ -604,37 +656,6 @@ pub fn toggle(is_open: bool) -> Stateful<Div> {
 /// What a button in the title bar is drawn in, and what is behind it under the pointer.
 fn title_button_colors() -> (Hsla, Hsla) {
     (theme().sidebar_title, if theme().has_artwork { fade(WHITE, 0.1) } else { theme().accent })
-}
-
-fn title_bar(logo: Option<&Picture>) -> impl IntoElement {
-    let (bright, hover) = title_button_colors();
-    let button = |id, symbol, color| ui::icon_button_on(id, symbol, 28., 14., color, hover);
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .h(px(header::HEIGHT))
-        .pl(px(AFTER_TOGGLE))
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-        .child(
-            div()
-                .relative()
-                .top(px(1.))
-                .flex_none()
-                .w(px(LOGO.0))
-                .h(px(LOGO.1))
-                .children(logo.map(|logo| img(logo.image.clone()).size_full())),
-        )
-        .child(
-            div()
-                .ml(px(4.))
-                .text_size(px(14.))
-                .line_height(px(20.))
-                .text_color(theme().sidebar_title_muted)
-                .child("Code"),
-        )
-        .child(button("back", Icon::ArrowLeft, bright).ml(px(4.)))
-        .child(button("forward", Icon::ArrowRight, fade(bright, 0.55)))
 }
 
 fn search_row(window: &Window, cx: &Context<SidebarView>) -> impl IntoElement + use<> {
