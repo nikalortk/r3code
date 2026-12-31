@@ -6,13 +6,14 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     AnyElement, AnyView, App, AppContext, Context, DismissEvent, Div, DragMoveEvent, Entity, ExternalPaths, FontWeight,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Render, SharedString,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, actions, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     client::{Changes, Checkout, Client, Command, Connection, Update, Updates},
     model::{Environment, Id, ModelSelection, Project, ThreadShell},
     models::Models,
+    preferences::Preferences,
     raster,
     shell::Shell,
     sidebar::{Rest, written_last},
@@ -45,19 +46,20 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// Between a popup and what it belongs to, or the window's edge.
 const POPUP_GAP: f32 = 8.;
 
-actions!(root, [NewThread, NewThreadWithoutProject, ChooseModel]);
+actions!(root, [NewThread, NewThreadWithoutProject, ChooseModel, ToggleSidebar]);
 
 /// T3 Code's shortcuts.
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    let [new, new_too, without, model] = ["cmd-n", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m"];
+    let [new, new_too, without, model, sidebar] = ["cmd-n", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m", "cmd-b"];
     #[cfg(not(target_os = "macos"))]
-    let [new, new_too, without, model] = ["ctrl-n", "ctrl-shift-o", "ctrl-alt-n", "ctrl-shift-m"];
+    let [new, new_too, without, model, sidebar] = ["ctrl-n", "ctrl-shift-o", "ctrl-alt-n", "ctrl-shift-m", "ctrl-b"];
     cx.bind_keys([
         KeyBinding::new(new, NewThread, None),
         KeyBinding::new(new_too, NewThread, None),
         KeyBinding::new(without, NewThreadWithoutProject, None),
         KeyBinding::new(model, ChooseModel, None),
+        KeyBinding::new(sidebar, ToggleSidebar, None),
     ]);
 }
 
@@ -81,6 +83,7 @@ pub struct Root {
     client: Client,
     images: Entity<Images>,
     sidebar: Entity<SidebarView>,
+    preferences: Preferences,
     thread: Entity<ThreadView>,
     overlay: Option<Overlay>,
     /// Whether files are being dragged over the page.
@@ -170,6 +173,7 @@ impl Root {
             client,
             images,
             sidebar,
+            preferences: Preferences::load(),
             thread,
             overlay: None,
             awaits_drop: false,
@@ -290,10 +294,28 @@ impl Root {
         cx.notify();
     }
 
+    /// Nothing, while the sidebar is hidden.
+    fn sidebar_width(&self, window: &Window) -> Pixels {
+        if self.preferences.sidebar_open { sidebar::width(window) } else { px(0.) }
+    }
+
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preferences.sidebar_open = !self.preferences.sidebar_open;
+        // If that fails, only the next start shows the sidebar as it was before.
+        _ = self.preferences.store();
+        self.fit_column(window, cx);
+        cx.notify();
+    }
+
+    /// Where the title begins in the bar above the page.
+    fn title_left(&self) -> f32 {
+        if self.preferences.sidebar_open { 20. } else { sidebar::AFTER_TOGGLE }
+    }
+
     /// Finds the place for the thread's column in the window.
     fn fit_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let viewport = window.viewport_size();
-        let column = Column::new((viewport.width - sidebar::width(window)).into(), viewport.height.into());
+        let column = Column::new((viewport.width - self.sidebar_width(window)).into(), viewport.height.into());
         if self.column != column {
             self.column = column;
             self.thread.update(cx, |thread, cx| thread.set_column(column.left, column.width, cx));
@@ -417,7 +439,7 @@ impl Root {
             Overlay::Projects(picker) => return Some(picker.into_any_element()),
             Overlay::Models(picker) => picker,
         };
-        let sidebar = f32::from(sidebar::width(window));
+        let sidebar = f32::from(self.sidebar_width(window));
         let viewport = window.viewport_size();
         let right = sidebar + self.column.left + self.column.width - composer::MODEL_RIGHT;
         // In a narrow window it covers some of the sidebar instead of being cut off.
@@ -568,7 +590,7 @@ impl Root {
         let composer = self.composer(self.thread.read(cx).action(), on_press, window, cx);
         let top = f32::from(window.viewport_size().height) - COMPOSER_MARGIN - self.composer_height(cx);
         let page = page
-            .child(header(project, title, self.column.has_card, &self.images, window, cx))
+            .child(header(project, title, self.title_left(), self.column.has_card, &self.images, window, cx))
             .child(div().absolute().top(px(header::HEIGHT)).bottom_0().left_0().right_0().child(kept(&self.thread)))
             .child(composer.absolute().left(px(self.column.left)).bottom(px(COMPOSER_MARGIN)))
             .when_some(shell.filter(|_| self.column.has_card), |page, thread| {
@@ -599,7 +621,7 @@ impl Root {
         let (landing, top) = landing(width, &place, composer, settings.clone(), on_press, window, Fonts::get(cx));
         let page = page
             .child(landing.left(px(left)))
-            .child(header(project, "New thread".into(), has_card, &self.images, window, cx))
+            .child(header(project, "New thread".into(), self.title_left(), has_card, &self.images, window, cx))
             .when(has_card, |page| page.child(details::new_thread_card(self.environment.as_ref(), &settings)));
         (page, top)
     }
@@ -645,8 +667,14 @@ impl Render for Root {
             .bg(theme().background)
             .text_color(theme().foreground)
             .font_family(Fonts::get(cx).text.clone())
-            .child(div().flex_none().w(sidebar::width(window)).h_full().child(kept(&self.sidebar)))
+            .when(self.preferences.sidebar_open, |row| {
+                row.child(div().flex_none().w(sidebar::width(window)).h_full().child(kept(&self.sidebar)))
+            })
             .child(page)
+            .child(
+                sidebar::toggle(self.preferences.sidebar_open)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
+            )
             .children(self.overlay(top, window, cx))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| {
                 this.overlay = None;
@@ -660,6 +688,7 @@ impl Render for Root {
                 this.overlay = None;
                 this.start_in(None, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
             .on_action(cx.listener(|this, _: &ChooseModel, window, cx| this.press(&Press::Model, window, cx)))
     }
 }

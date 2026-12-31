@@ -9,6 +9,7 @@ pub mod highlight;
 pub mod markdown;
 pub mod model;
 pub mod models;
+pub mod preferences;
 pub mod prompt;
 pub mod raster;
 pub mod shell;

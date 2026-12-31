@@ -19,6 +19,8 @@ Start a thread with the button next to the search, or with Ctrl+N. Choose a proj
 
 Click a picture in a reply or among an agent's steps to open it. Click it again to zoom in, or use Ctrl and the wheel, and drag it around. The arrow keys go to the next one, and Escape closes it.
 
+The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
+
 It looks like your T3 Code, too: see [Themes](#themes).
 
 Much is still missing: you can't answer an agent's questions, stop it, or draw on pictures yet, and new threads take their branch and permissions from T3 Code's settings. Buttons for such things are there, but do nothing.

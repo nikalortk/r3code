@@ -3,9 +3,9 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, App, BoxShadow, Context, Div, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Task, Window, div, img, point, prelude::FluentBuilder, px,
+    AnyElement, App, BoxShadow, Context, Div, ElementId, Entity, EventEmitter, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Task, Window, div, img, point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     model::{Environment, Id, Project, ThreadShell},
@@ -22,6 +22,7 @@ use rustc_hash::FxHashSet;
 
 use crate::{
     assets::{Icon, icon},
+    header,
     images::{Images, Picture},
     theme::{WHITE, fade, styled, theme},
     ui,
@@ -34,6 +35,12 @@ pub const LOGO: (f32, f32) = (17., 11.);
 const ROW_GROUP: &str = "row";
 /// The side of a tile with grain.
 pub const GRAIN: f32 = 256.;
+
+/// The button that hides the sidebar is in the window's corner, also while there is no sidebar.
+const TOGGLE: f32 = 28.;
+const TOGGLE_LEFT: f32 = 10.;
+/// Where a title begins next to that button.
+pub const AFTER_TOGGLE: f32 = TOGGLE_LEFT + TOGGLE + 12.;
 
 /// The sidebar leaves some of its room to the thread in a narrow window.
 pub fn width(window: &Window) -> Pixels {
@@ -80,6 +87,8 @@ pub struct SidebarView {
     snoozed_expanded: bool,
     settled_expanded: bool,
     settled_shown: usize,
+    /// How far the list is scrolled. Kept while the sidebar is hidden.
+    scroll: ScrollHandle,
     /// Keeps the times current.
     _clock: Task<()>,
 }
@@ -103,6 +112,7 @@ impl SidebarView {
             snoozed_expanded: false,
             settled_expanded: false,
             settled_shown: SETTLED_FIRST_PAGE,
+            scroll: ScrollHandle::new(),
             _clock: Self::clock(cx),
         }
     }
@@ -429,7 +439,7 @@ impl SidebarView {
                 rows.push(self.show_more(hidden.min(SETTLED_PAGE), cx).into_any_element());
             }
         }
-        div().id("threads").flex_1().min_h_0().mt(px(4.)).overflow_y_scroll().child(
+        div().id("threads").flex_1().min_h_0().mt(px(4.)).overflow_y_scroll().track_scroll(&self.scroll).child(
             div()
                 .flex()
                 .flex_col()
@@ -578,24 +588,39 @@ impl Render for SidebarView {
     }
 }
 
+/// Hides the sidebar, or shows it again. It lies on top of the sidebar's title bar or the page's.
+pub fn toggle(is_open: bool) -> Stateful<Div> {
+    let symbol = if is_open { Icon::PanelLeftClose } else { Icon::PanelLeft };
+    let (color, hover) = if is_open { title_button_colors() } else { (theme().muted, theme().accent) };
+    ui::icon_button_on("toggle-sidebar", symbol, TOGGLE, 16., color, hover)
+        .absolute()
+        .top(px((header::HEIGHT - TOGGLE) / 2.))
+        .left(px(TOGGLE_LEFT))
+        .cursor_pointer()
+        // The bar below would move the window.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+/// What a button in the title bar is drawn in, and what is behind it under the pointer.
+fn title_button_colors() -> (Hsla, Hsla) {
+    (theme().sidebar_title, if theme().has_artwork { fade(WHITE, 0.1) } else { theme().accent })
+}
+
 fn title_bar(logo: Option<&Picture>) -> impl IntoElement {
-    let bright = theme().sidebar_title;
-    let hover = if theme().has_artwork { fade(WHITE, 0.1) } else { theme().accent };
-    let button = |id, symbol, size, color| ui::icon_button_on(id, symbol, 28., size, color, hover);
+    let (bright, hover) = title_button_colors();
+    let button = |id, symbol, color| ui::icon_button_on(id, symbol, 28., 14., color, hover);
     div()
         .flex()
         .flex_none()
         .items_center()
-        .h(px(52.))
-        .pl(px(10.))
+        .h(px(header::HEIGHT))
+        .pl(px(AFTER_TOGGLE))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-        .child(button("toggle-sidebar", Icon::PanelLeftClose, 16., bright))
         .child(
             div()
                 .relative()
                 .top(px(1.))
                 .flex_none()
-                .ml(px(12.))
                 .w(px(LOGO.0))
                 .h(px(LOGO.1))
                 .children(logo.map(|logo| img(logo.image.clone()).size_full())),
@@ -608,8 +633,8 @@ fn title_bar(logo: Option<&Picture>) -> impl IntoElement {
                 .text_color(theme().sidebar_title_muted)
                 .child("Code"),
         )
-        .child(button("back", Icon::ArrowLeft, 14., bright).ml(px(4.)))
-        .child(button("forward", Icon::ArrowRight, 14., fade(bright, 0.55)))
+        .child(button("back", Icon::ArrowLeft, bright).ml(px(4.)))
+        .child(button("forward", Icon::ArrowRight, fade(bright, 0.55)))
 }
 
 fn search_row(window: &Window, cx: &Context<SidebarView>) -> impl IntoElement + use<> {
