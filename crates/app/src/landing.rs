@@ -9,18 +9,18 @@ use crate::{
     assets::{Icon, icon},
     header,
     text::{Spaced, Type},
-    theme::{self, Fonts},
+    theme::{Fonts, theme},
     ui,
 };
 
-const HEADING: Type = Type { size: 30., line_height: 36., weight: FontWeight::NORMAL, color: theme::FOREGROUND };
 const SPACING: f32 = -0.75;
 /// The project's name when it has a line of its own, with the space above.
 const NAME: f32 = 32.;
 
 pub fn landing(width: f32, project: Option<&Arc<Project>>, composer: Div, window: &Window, fonts: &Fonts) -> Div {
     let viewport = window.viewport_size();
-    let heading = |text: &str| Spaced::new(text, HEADING, SPACING, window, fonts);
+    let look = Type { size: 30., line_height: 36., weight: FontWeight::NORMAL, color: theme().foreground };
+    let heading = |text: &str| Spaced::new(text, look, SPACING, window, fonts);
     let whole = project.map(|project| heading(&format!("What should we build in {}?", project.title)));
     let whole = whole.filter(|heading| heading.width() <= width && viewport.width >= px(1024.));
     let name = project.filter(|_| whole.is_none());
@@ -44,7 +44,7 @@ pub fn landing(width: f32, project: Option<&Arc<Project>>, composer: Div, window
                 .h(px(20.))
                 .text_size(px(14.))
                 .line_height(px(20.))
-                .text_color(theme::MUTED)
+                .text_color(theme().muted)
                 .when(project.is_some(), |line| line.child("or start without a project")),
         )
         .child(composer.mt(px(18.)))
@@ -60,7 +60,7 @@ pub fn landing(width: f32, project: Option<&Arc<Project>>, composer: Div, window
                 .gap(px(20.))
                 .text_size(px(12.))
                 .line_height(px(16.))
-                .text_color(theme::MUTED)
+                .text_color(theme().muted)
                 .child(setting(Icon::FolderGit, "New worktree"))
                 .child(div().flex_1())
                 .child(setting(Icon::GitBranch, "From main (remote)").flex_shrink(1.).min_w_0())
@@ -74,6 +74,6 @@ fn setting(symbol: Icon, label: &'static str) -> Div {
         .flex_none()
         .items_center()
         .gap(px(6.))
-        .child(icon(symbol, 12., theme::MUTED).flex_none())
+        .child(icon(symbol, 12., theme().muted).flex_none())
         .child(ui::cut_off(label))
 }

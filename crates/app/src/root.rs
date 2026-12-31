@@ -18,15 +18,16 @@ use r3code_core::{
 use rustc_hash::FxHashMap;
 
 use crate::{
-    assets::{FORGE, GRAIN, LOGO, NIGHT_BUTTON},
+    art::Artwork,
     composer::{self, Action, Model, composer},
     details,
     editor::Editor,
     header::{self, header},
     images::{Images, Picture},
     landing::landing,
+    look::Look,
     sidebar::{self, DraftCard, SidebarEvent, SidebarView},
-    theme::{self, Fonts},
+    theme::{Fonts, theme},
     thread::{COMPOSER_MARGIN, ThreadView},
     ui,
     viewer::{Gallery, Viewer},
@@ -40,12 +41,6 @@ struct Offline {
     reason: SharedString,
     is_shown: bool,
     _wait: Task<()>,
-}
-
-/// Artwork drawn for the window's scale.
-#[derive(Clone, Default)]
-pub struct Art {
-    pub button: Option<Picture>,
 }
 
 pub struct Root {
@@ -70,9 +65,12 @@ pub struct Root {
     /// The folder whose changes were asked for last, and when the latest run in it had ended.
     asked: Option<(Arc<str>, Option<Ts>)>,
     column: Column,
-    art: Art,
-    /// The scale the artwork was drawn for.
-    art_scale: f32,
+    look: Look,
+    /// The sky on the send button.
+    sky: Option<Picture>,
+    /// The scale that the artwork is drawn for, unless it has to be drawn again.
+    art_scale: Option<f32>,
+    _drawing: Task<()>,
 }
 
 impl Root {
@@ -80,6 +78,7 @@ impl Root {
         client: Client,
         mut updates: Updates,
         open: Option<Id>,
+        mut look: Look,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -99,6 +98,26 @@ impl Root {
         })
         .detach();
         cx.observe_window_bounds(window, |this, window, cx| this.fit_column(window, cx)).detach();
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.look.set_system(window.appearance()) {
+                this.change_look(window, cx);
+            }
+        })
+        .detach();
+        if let Some(mut choices) = look.later() {
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(choice) = choices.recv().await {
+                    let change = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        this.look.choose(choice);
+                        this.change_look(window, cx);
+                    };
+                    if this.update_in(cx, change).is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
         let mut root = Self {
             client,
             images,
@@ -115,8 +134,10 @@ impl Root {
             changes: FxHashMap::default(),
             asked: None,
             column: Column::default(),
-            art: Art::default(),
-            art_scale: 0.,
+            sky: None,
+            art_scale: None,
+            _drawing: Task::ready(()),
+            look,
         };
         root.open(open, window, cx);
         root.fit_column(window, cx);
@@ -315,37 +336,58 @@ impl Root {
         }
     }
 
+    /// Draws everything again, because T3 Code or the system has another look now.
+    fn change_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.look.apply(cx);
+        // Pictures and laid out text have their colors in them.
+        self.art_scale = None;
+        self.images.update(cx, |images, _| images.forget_monograms(window));
+        self.thread.update(cx, |thread, cx| thread.lay_out_again(cx));
+        for editor in self.editors.values() {
+            editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
+        }
+        self.fit_composer(cx);
+        cx.refresh_windows();
+    }
+
     /// Draws the artwork for the screen's exact pixels.
     fn draw_art(&mut self, scale: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.art_scale = scale;
+        self.art_scale = Some(scale);
+        let artwork = Artwork::new(theme());
         let art = cx.background_spawn(async move {
-            let draw = |svg, width: f32| raster::draw(svg, |size| (width * scale).round() / size.0).ok();
-            let sidebar = sidebar::Art {
-                forge: draw(FORGE, sidebar::FORGE.0).and_then(Picture::new),
-                logo: draw(LOGO, sidebar::LOGO.0).and_then(Picture::new),
-                grain: draw(GRAIN, sidebar::GRAIN).and_then(Picture::new),
+            let draw = |svg: &str, width: f32| {
+                let pixels = raster::draw(svg.as_bytes(), |size| (width * scale).round() / size.0).ok()?;
+                Picture::new(pixels)
             };
-            (sidebar, draw(NIGHT_BUTTON, composer::SEND).and_then(Picture::new))
+            let sidebar = sidebar::Art {
+                forge: artwork.forge.and_then(|svg| draw(&svg, sidebar::FORGE.0)),
+                logo: draw(&artwork.logo, sidebar::LOGO.0),
+                grain: draw(&artwork.grain, sidebar::GRAIN),
+            };
+            (sidebar, artwork.button.and_then(|svg| draw(&svg, composer::SEND)))
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let (sidebar_art, button) = art.await;
-            _ = this.update(cx, |this, cx| {
-                this.sidebar.update(cx, |sidebar, cx| sidebar.set_art(sidebar_art, cx));
-                this.art.button = button;
+        // Only the last drawings count.
+        self._drawing = cx.spawn_in(window, async move |this, cx| {
+            let (sidebar_art, sky) = art.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                let old = this.sidebar.update(cx, |sidebar, cx| sidebar.set_art(sidebar_art, cx));
+                let old_sky = std::mem::replace(&mut this.sky, sky);
+                for picture in [old.forge, old.logo, old.grain, old_sky].into_iter().flatten() {
+                    _ = window.drop_image(picture.image);
+                }
                 cx.notify();
             });
-        })
-        .detach();
+        });
     }
 
     fn project_of(&self, thread: &ThreadShell) -> Option<&Arc<Project>> {
         self.shell.project(thread.project_id.as_deref()?)
     }
 
-    fn composer(&self, model: &Model, action: Action, cx: &App) -> Div {
+    fn composer(&self, model: &Model, action: Action, window: &Window, cx: &App) -> Div {
         let editor = self.editor();
         let action = if editor.read(cx).draft().is_blank() { action } else { action.with_text() };
-        composer(self.column.width, editor, model, action, self.art.button.as_ref(), self.notice(), cx)
+        composer(self.column.width, editor, model, action, self.sky.as_ref(), self.notice(), window, cx)
     }
 
     fn thread_page(&self, page: Div, id: &Id, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -353,7 +395,7 @@ impl Root {
         let project = shell.and_then(|thread| self.project_of(thread));
         let title = shell.map(|thread| ui::shared(&thread.title)).unwrap_or_default();
         let model = shell.map(|thread| Model::of(thread, &self.models)).unwrap_or_default();
-        let composer = self.composer(&model, self.thread.read(cx).action(), cx);
+        let composer = self.composer(&model, self.thread.read(cx).action(), window, cx);
         page.child(header(project, title, self.column.has_card, &self.images, window, cx))
             .child(div().absolute().top(px(header::HEIGHT)).bottom_0().left_0().right_0().child(kept(&self.thread)))
             .child(composer.absolute().left(px(self.column.left)).bottom(px(COMPOSER_MARGIN)))
@@ -374,7 +416,7 @@ impl Root {
         let Column { left, width, has_card } = self.column;
         let project = self.example.as_ref().and_then(|thread| self.project_of(thread));
         let model = self.example.as_ref().map(|thread| Model::of(thread, &self.models)).unwrap_or_default();
-        let landing = landing(width, project, self.composer(&model, Action::Idle, cx), window, Fonts::get(cx));
+        let landing = landing(width, project, self.composer(&model, Action::Idle, window, cx), window, Fonts::get(cx));
         page.child(landing.left(px(left)))
             .child(header(project, "New thread".into(), has_card, &self.images, window, cx))
             .when(has_card, |page| page.child(details::new_thread_card(self.environment.as_ref())))
@@ -384,7 +426,7 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scale = window.scale_factor();
-        if self.art_scale != scale {
+        if self.art_scale != Some(scale) {
             self.draw_art(scale, window, cx);
         }
         let page = div().relative().flex_1().h_full().min_w_0().overflow_hidden();
@@ -396,8 +438,8 @@ impl Render for Root {
             .relative()
             .flex()
             .size_full()
-            .bg(theme::BACKGROUND)
-            .text_color(theme::FOREGROUND)
+            .bg(theme().background)
+            .text_color(theme().foreground)
             .font_family(Fonts::get(cx).text.clone())
             .child(div().flex_none().w(sidebar::width(window)).h_full().child(kept(&self.sidebar)))
             .child(page)

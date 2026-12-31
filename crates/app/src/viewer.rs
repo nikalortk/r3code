@@ -11,13 +11,14 @@ use gpui::{
 use r3code_core::{
     client::{Asset, ImageRequest},
     raster::{Fit, Space},
+    theme::css::Part,
 };
 
 use crate::{
     assets::{Icon, icon},
     canvas::Rect,
     images::{Images, Loaded, Picture},
-    theme::{self, fade},
+    theme::{BLACK, WHITE, fade, theme},
     ui,
 };
 
@@ -389,16 +390,18 @@ impl Viewer {
                 let Some(picture) = picture else { return };
                 let origin = bounds.origin - point(px(offset.0), px(offset.1));
                 let all = Bounds::new(origin, size(px(stage.size.0 * zoom), px(stage.size.1 * zoom)));
-                _ = window.paint_image(bounds, all, px(RADIUS).into(), picture.image, 0, false);
+                _ = window.paint_image(bounds, all, px(theme().round(RADIUS)).into(), picture.image, 0, false);
             },
         );
         placed(stage.frame(zoom))
-            .rounded(px(RADIUS))
-            .bg(theme::BACKGROUND)
+            .rounded(px(theme().round(RADIUS)))
+            .bg(theme().background)
             .shadow_2xl()
             .cursor(cursor)
             .child(shows.size_full())
-            .child(div().absolute().inset(px(-1.)).rounded(px(RADIUS + 1.)).border_1().border_color(EDGE))
+            .child(
+                div().absolute().inset(px(-1.)).rounded(px(theme().round(RADIUS + 1.))).border_1().border_color(edge()),
+            )
     }
 
     fn bar(&self, frame: Rect, cx: &Context<Self>) -> Div {
@@ -414,7 +417,7 @@ impl Viewer {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(ui::cut_off(title).flex_1().font_weight(FontWeight::MEDIUM).text_color(fade(theme::WHITE, 0.9)))
+            .child(ui::cut_off(title).flex_1().font_weight(FontWeight::MEDIUM).text_color(fade(WHITE, 0.9)))
             .child(self.add_button(cx))
             .child(button("close-picture", Icon::X, 16.).on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))))
     }
@@ -483,7 +486,7 @@ impl Render for Viewer {
             .inset_0()
             .occlude()
             .track_focus(&self.focus)
-            .bg(fade(theme::BACKGROUND, 0.75))
+            .bg(fade(BLACK, 0.75))
             .text_size(px(14.))
             .line_height(px(20.))
             .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
@@ -503,7 +506,9 @@ impl Render for Viewer {
     }
 }
 
-const EDGE: gpui::Hsla = fade(theme::BORDER, 0.7);
+fn edge() -> gpui::Hsla {
+    fade(theme().border, 0.7)
+}
 
 fn pair(position: Point<Pixels>) -> (f32, f32) {
     (position.x.into(), position.y.into())
@@ -521,10 +526,10 @@ fn button(id: &'static str, symbol: Icon, size: f32) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .size(px(BAR))
-        .rounded(px(8.))
+        .rounded(px(theme().corner(Part::Button, 8.)))
         .cursor_pointer()
-        .hover(|style| style.bg(fade(theme::WHITE, 0.1)))
-        .child(icon(symbol, size, fade(theme::WHITE, 0.9)))
+        .hover(|style| style.bg(fade(WHITE, 0.1)))
+        .child(icon(symbol, size, fade(WHITE, 0.9)))
 }
 
 /// Says what the button around it does, above its middle.
@@ -534,13 +539,13 @@ fn tip(label: &'static str) -> Div {
         div()
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(6.))
+            .rounded(px(theme().round(6.)))
             .border_1()
-            .border_color(theme::BORDER)
-            .bg(theme::CARD)
+            .border_color(theme().border)
+            .bg(theme().card)
             .text_size(px(12.))
             .line_height(px(16.5))
-            .text_color(theme::FOREGROUND)
+            .text_color(theme().foreground)
             .child(label),
     )
 }
@@ -552,11 +557,11 @@ fn note(frame: Rect) -> Div {
         .items_center()
         .justify_center()
         .p(px(24.))
-        .rounded(px(RADIUS))
+        .rounded(px(theme().round(RADIUS)))
         .border_1()
-        .border_color(EDGE)
-        .bg(theme::BACKGROUND)
-        .text_color(theme::WHITE)
+        .border_color(edge())
+        .bg(BLACK)
+        .text_color(WHITE)
         .child("Image unavailable. The file may have been moved or deleted.")
 }
 

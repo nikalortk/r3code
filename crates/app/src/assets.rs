@@ -178,15 +178,6 @@ impl Symbol {
     }
 }
 
-/// The forge behind the app's name.
-pub const FORGE: &[u8] = include_bytes!("../assets/brand/forge.svg");
-/// The R of steel and the glowing 3, as the logo has them in small sizes.
-pub const LOGO: &[u8] = include_bytes!("../assets/brand/r3-logo.svg");
-/// The fine grain of the sidebar, as a tile.
-pub const GRAIN: &[u8] = include_bytes!("../assets/brand/grain.svg");
-/// The night sky on the send button.
-pub const NIGHT_BUTTON: &[u8] = include_bytes!("../assets/brand/night-button.svg");
-
 /// An icon with T3 Code's usual stroke width.
 pub fn icon(icon: Icon, size: f32, color: Hsla) -> Svg {
     svg().path(icon.path(Stroke::Thin)).flex_none().size(px(size)).text_color(color)

@@ -7,7 +7,7 @@ use std::{
 
 use gpui::{
     Action, App, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Hsla, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Task, UTF16Selection, Window, actions, canvas, div,
     fill, point, px, size,
 };
@@ -18,8 +18,8 @@ use r3code_core::{
 
 use crate::{
     canvas::Canvas,
-    text::{Align, Lines, Text, Type},
-    theme::{self, Fonts},
+    text::{self, Align, Lines, Text, Type},
+    theme::{Fonts, theme},
 };
 
 /// Text that scrolls still shows this far outside of its place.
@@ -27,10 +27,7 @@ pub const EDGE: f32 = 4.;
 const LOWEST: f32 = 46.;
 const HIGHEST: f32 = 200.;
 
-const TYPE: Type = Type { color: theme::FOREGROUND, ..Type::BODY };
-const LINE: f32 = TYPE.line_height;
-/// Chrome's color for what is selected.
-const SELECTED: Hsla = theme::hex(0x0236a0);
+const LINE: f32 = text::BODY_LINE;
 /// What a selected line end takes up.
 const LINE_END: f32 = 4.;
 
@@ -65,6 +62,10 @@ enum Target {
     Down,
     LineStart,
     LineEnd,
+}
+
+fn text_look() -> Type {
+    Type { color: theme().foreground, ..Type::body() }
 }
 
 type Keys<const N: usize> = [(&'static str, &'static str, Target); N];
@@ -153,7 +154,7 @@ struct Paragraph {
 
 impl Paragraph {
     fn new(source: &str, width: f32, window: &Window, fonts: &Fonts) -> Self {
-        let text = Text::new(&RichText::plain(source), TYPE, window, fonts);
+        let text = Text::new(&RichText::plain(source), text_look(), false, window, fonts);
         let lines = text.lines(width);
         let mut canvas = Canvas::default();
         text.place(&lines, (0., 0.), width, Align::Start, &mut canvas);
@@ -240,6 +241,18 @@ impl Editor {
             self.lay_out(window, cx);
             self.show_caret(window, cx);
         }
+    }
+
+    /// Uses the fonts and colors that there are now.
+    pub fn lay_out_again(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.paragraphs.clear();
+        self.lay_out(window, cx);
+        self.show_caret(window, cx);
+        cx.notify();
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
 
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -515,7 +528,8 @@ impl Editor {
                 for line in (0..paragraph.lines.len()).filter(|_| !range.is_empty()) {
                     if let Some((left, right)) = paragraph.selected(line, &range) {
                         let corner = origin + point(px(left), px(top + line as f32 * LINE));
-                        window.paint_quad(fill(Bounds::new(corner, size(px(right - left), px(LINE))), SELECTED));
+                        window
+                            .paint_quad(fill(Bounds::new(corner, size(px(right - left), px(LINE))), theme().selection));
                     }
                 }
                 paragraph.canvas.paint(origin + point(px(0.), px(top)), None, window, cx);
@@ -525,13 +539,13 @@ impl Editor {
         if let Some(marked) = self.draft.marked() {
             let ((left, top), (right, _)) = (self.position(marked.start), self.position(marked.end));
             let corner = origin + point(px(left), px(top + LINE - 4.));
-            window.paint_quad(fill(Bounds::new(corner, size(px((right - left).max(0.)), px(1.))), theme::FOREGROUND));
+            window.paint_quad(fill(Bounds::new(corner, size(px((right - left).max(0.)), px(1.))), theme().foreground));
         }
         if self.has_caret && selection.is_empty() {
             let (left, top) = self.position(selection.head);
-            let (above, height) = TYPE.letters(window, Fonts::get(cx));
+            let (above, height) = text_look().letters(window, Fonts::get(cx));
             let corner = origin + point(px(left), px(top + above));
-            window.paint_quad(fill(Bounds::new(corner, size(px(1.), px(height))), theme::FOREGROUND));
+            window.paint_quad(fill(Bounds::new(corner, size(px(1.), px(height))), theme().foreground));
         }
         if self.drag.is_some() {
             // Also when the pointer has left the field.

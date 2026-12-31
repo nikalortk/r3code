@@ -2,18 +2,19 @@
 
 use gpui::{
     App, BoxShadow, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
-    Styled, Svg, div, img, point, prelude::FluentBuilder, px,
+    Styled, Svg, Window, div, img, point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     model::ThreadShell,
     models::{Label, Models},
+    theme::css::Part,
 };
 
 use crate::{
     assets::{Icon, Mark, icon, mark},
     editor::{self, Editor},
     images::Picture,
-    theme::{self, fade},
+    theme::{WHITE, fade, styled, theme},
     ui,
 };
 
@@ -80,6 +81,7 @@ pub fn height(editor: &Editor) -> f32 {
 }
 
 /// A `notice` stands out above the space that the box itself takes up.
+#[allow(clippy::too_many_arguments)]
 pub fn composer(
     width: f32,
     editor: &Entity<Editor>,
@@ -87,6 +89,7 @@ pub fn composer(
     action: Action,
     sky: Option<&Picture>,
     notice: Option<Div>,
+    window: &Window,
     cx: &App,
 ) -> Div {
     div()
@@ -95,36 +98,52 @@ pub fn composer(
         .w(px(width))
         .h(px(height(editor.read(cx))))
         .children(notice.map(|notice| notice.absolute().left(px(22.)).top(px(-NOTICE))))
-        .child(input(editor, model, action, sky, cx))
+        .child(input(editor, model, action, sky, window, cx))
 }
 
-fn input(editor: &Entity<Editor>, model: &Model, action: Action, sky: Option<&Picture>, cx: &App) -> Div {
+fn input(
+    editor: &Entity<Editor>,
+    model: &Model,
+    action: Action,
+    sky: Option<&Picture>,
+    window: &Window,
+    cx: &App,
+) -> Div {
     let is_empty = editor.read(cx).draft().text().is_empty();
     let placeholder = ui::cut_off("Ask anything. @ files, $ skills, / commands")
         .absolute()
         .top(px(editor::EDGE))
         .left(px(editor::EDGE))
         .right(px(editor::EDGE))
-        .text_color(theme::MUTED);
-    div()
+        .text_color(theme().muted);
+    let part = if editor.read(cx).is_focused(window) { Part::FocusedComposer } else { Part::Composer };
+    let corner = theme().corner(part, 16.);
+    let (below, blur) = if theme().is_dark { (4., 16.) } else { (1., 2.) };
+    let shadow = BoxShadow {
+        color: theme().composer_shadow,
+        offset: point(px(0.), px(below)),
+        blur_radius: px(blur),
+        spread_radius: px(0.),
+        inset: false,
+    };
+    let field = div().border_1().border_color(theme().composer_edge).bg(theme().composer).shadow(vec![shadow]);
+    styled(field, part)
         .relative()
         .flex()
         .flex_col()
         .size_full()
-        .rounded(px(16.))
-        .border_1()
-        .border_color(fade(theme::WHITE, 0.055))
-        .bg(theme::hex(0x0e0e0e))
-        .shadow(vec![BoxShadow {
-            color: fade(theme::BACKGROUND, 0.6),
-            offset: point(px(0.), px(4.)),
-            blur_radius: px(16.),
-            spread_radius: px(0.),
-            inset: false,
-        }])
+        .rounded(px(corner))
         .text_size(px(14.))
         .line_height(px(22.75))
-        .child(div().absolute().top_0().left(px(15.)).right(px(15.)).h(px(1.)).bg(fade(theme::WHITE, 0.03)))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left(px((corner - 1.).max(0.)))
+                .right(px((corner - 1.).max(0.)))
+                .h(px(1.))
+                .bg(theme().composer_shine),
+        )
         .child(
             div()
                 .relative()
@@ -143,7 +162,7 @@ fn input(editor: &Entity<Editor>, model: &Model, action: Action, sky: Option<&Pi
                 .items_center()
                 .h(px(48.))
                 .px(px(8.))
-                .child(ui::icon_button("attach", Icon::Paperclip, 28., 16., theme::MUTED))
+                .child(ui::icon_button("attach", Icon::Paperclip, 28., 16., theme().muted))
                 .child(
                     div()
                         .flex()
@@ -152,7 +171,7 @@ fn input(editor: &Entity<Editor>, model: &Model, action: Action, sky: Option<&Pi
                         .justify_end()
                         .when(!model.label.name.is_empty(), |space| space.child(model_button(model))),
                 )
-                .child(ui::icon_button("dictate", Icon::Mic, SEND, 16., theme::MUTED).ml(px(8.)))
+                .child(ui::icon_button("dictate", Icon::Mic, SEND, 16., theme().muted).ml(px(8.)))
                 .child(action_button(action, sky).ml(px(8.))),
         )
 }
@@ -166,20 +185,20 @@ pub fn notice(width: f32, title: SharedString, reason: SharedString, action: Sta
         .pt(px(4.))
         .px(px(3.))
         .gap(px(4.))
-        .rounded_t(px(16.))
+        .rounded_t(px(theme().corner(Part::Composer, 16.)))
         .border_1()
         .border_b_0()
-        .border_color(theme::hex(0x533609))
-        .bg(theme::hex(0x21190d))
+        .border_color(theme().notice_edge)
+        .bg(theme().notice)
         .text_size(px(12.))
         .line_height(px(24.))
         .child(div().flex().flex_none().items_center().justify_center().size(px(24.)).child(icon(
             Icon::WifiOff,
             12.,
-            theme::MUTED,
+            theme().muted,
         )))
         .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(title))
-        .child(ui::cut_off(reason).flex_1().text_color(theme::MUTED))
+        .child(ui::cut_off(reason).flex_1().text_color(theme().muted))
         .child(action)
 }
 
@@ -192,15 +211,23 @@ pub fn notice_button(id: &'static str, label: &'static str) -> Stateful<Div> {
         .items_center()
         .h(px(24.))
         .px(px(8.))
-        .rounded(px(6.))
-        .rounded_tr(px(11.))
+        .rounded(px(theme().corner(Part::Button, 6.)))
+        .rounded_tr(px((theme().corner(Part::Composer, 16.) - 5.).max(0.)))
         .font_weight(FontWeight::MEDIUM)
-        .hover(|style| style.bg(fade(theme::WHITE, 0.08)))
+        .hover(|style| style.bg(fade(theme().foreground, 0.08)))
         .child(label)
 }
 
 fn action_button(action: Action, sky: Option<&Picture>) -> Div {
-    let button = div().relative().flex().flex_none().items_center().justify_center().size(px(SEND)).rounded_full();
+    let corner = theme().circle(SEND);
+    let button = div().relative().flex().flex_none().items_center().justify_center().size(px(SEND));
+    let button = button.rounded(px(corner));
+    // Themes without artwork have a plain button, which is grey while there is nothing to send.
+    if !theme().has_artwork && action == Action::Idle {
+        let symbol = mark(Mark::Send, 14., theme().muted);
+        return button.bg(fade(theme().foreground, 0.12)).child(symbol);
+    }
+    let icon_color = theme().send_icon;
     let night = |symbol: Svg| {
         let art = sky.map(|sky| img(sky.image.clone()).absolute().inset_0().size(px(SEND)));
         div()
@@ -209,17 +236,17 @@ fn action_button(action: Action, sky: Option<&Picture>) -> Div {
             .items_center()
             .justify_center()
             .size_full()
-            .rounded_full()
-            .bg(theme::hex(0x14143c))
+            .rounded(px(corner))
+            .bg(theme().send)
             .children(art)
             .child(symbol)
     };
     match action {
-        Action::Idle => button.opacity(0.64).child(night(mark(Mark::Send, 14., theme::WHITE))),
-        Action::Send => button.child(night(mark(Mark::Send, 14., theme::WHITE))),
-        Action::Steer => button.child(night(icon(Icon::CornerUpRight, 16., theme::WHITE))),
-        Action::Resume => button.child(night(mark(Mark::Resume, 16., theme::WHITE))),
-        Action::Stop => button.bg(theme::STOP).child(div().size(px(8.)).rounded(px(1.5)).bg(theme::WHITE)),
+        Action::Idle => button.opacity(0.64).child(night(mark(Mark::Send, 14., icon_color))),
+        Action::Send => button.child(night(mark(Mark::Send, 14., icon_color))),
+        Action::Steer => button.child(night(icon(Icon::CornerUpRight, 16., icon_color))),
+        Action::Resume => button.child(night(mark(Mark::Resume, 16., icon_color))),
+        Action::Stop => button.bg(theme().stop).child(div().size(px(8.)).rounded(px(theme().fixed(1.5))).bg(WHITE)),
     }
 }
 
@@ -232,12 +259,12 @@ fn model_button(model: &Model) -> impl IntoElement {
             .items_center()
             .gap(px(6.))
             .ml(px(-2.))
-            .text_color(theme::MUTED)
+            .text_color(theme().muted)
             .font_weight(FontWeight::NORMAL);
         traits
             .children(effort)
-            .children(is_fast.then(|| icon(Icon::ZapFilled, 12., theme::MUTED)))
-            .children(has_workflows.then(|| icon(Icon::Workflow, 12., theme::MUTED)))
+            .children(is_fast.then(|| icon(Icon::ZapFilled, 12., theme().muted)))
+            .children(has_workflows.then(|| icon(Icon::Workflow, 12., theme().muted)))
             .children(context.map(|context| div().text_size(px(12.)).child(context)))
     });
     div()
@@ -249,9 +276,9 @@ fn model_button(model: &Model) -> impl IntoElement {
         .h(px(28.))
         .px(px(9.))
         .gap(px(6.))
-        .rounded(px(8.))
-        .hover(|style| style.bg(fade(theme::WHITE, 0.04)))
+        .rounded(px(theme().corner(Part::Button, 8.)))
+        .hover(|style| style.bg(theme().accent))
         .child(ui::provider_icon(model.provider.as_deref(), 16.))
-        .child(ui::cut_off(name).text_color(fade(theme::FOREGROUND, 0.8)))
+        .child(ui::cut_off(name).text_color(fade(theme().foreground, 0.8)))
         .children(traits)
 }

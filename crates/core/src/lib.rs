@@ -11,6 +11,7 @@ pub mod models;
 pub mod raster;
 pub mod shell;
 pub mod sidebar;
+pub mod theme;
 pub mod thread;
 pub mod time;
 pub mod timeline;

@@ -12,6 +12,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 pub use self::backend::{Changes, Command, Connection, ThreadUpdate, Update};
+pub(crate) use self::session::t3_home;
 use crate::{model::Id, raster::Space};
 
 /// An image the server can provide.

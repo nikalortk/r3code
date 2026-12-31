@@ -44,7 +44,7 @@ fn home() -> PathBuf {
     env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
-fn t3_home() -> PathBuf {
+pub fn t3_home() -> PathBuf {
     env::var_os("T3CODE_HOME").filter(|home| !home.is_empty()).map_or_else(|| home().join(".t3"), PathBuf::from)
 }
 

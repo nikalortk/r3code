@@ -12,7 +12,7 @@ use gpui::{
 use super::ThreadView;
 use crate::{
     text::{self, Type},
-    theme::{self, Fonts},
+    theme::{Fonts, cover, fade, theme},
 };
 
 /// How long the light takes to pass, and in how many steps.
@@ -99,32 +99,32 @@ impl Light {
         })
     }
 
-    /// A shade of grey with the light on it, `x` from the left edge.
+    /// A color with the light on it, `x` from the left edge.
     pub fn on(self, x: f32, color: Hsla) -> Hsla {
-        let light = self.at(x);
-        let below = (1. - light) * color.a;
-        let a = light + below;
-        Hsla { l: (light * theme::FOREGROUND.l + below * color.l) / a, a, ..color }
+        match self.at(x) {
+            0. => color,
+            light => cover(color, fade(theme().foreground, light)),
+        }
     }
 }
 
 /// How wide a label is.
 pub(super) fn width_of(label: &str, window: &Window, cx: &App) -> f32 {
-    Type::BODY.shape(label, window, Fonts::get(cx)).width.into()
+    Type::body().shape(label, window, Fonts::get(cx)).width.into()
 }
 
 /// A label with a light on it. The light brightens whole letters.
 pub(super) fn lit(label: SharedString, light: Light, window: &Window, cx: &App) -> Div {
     let fonts = Fonts::get(cx);
-    let line = Type::BODY.shape(&label, window, fonts);
+    let line = Type::body().shape(&label, window, fonts);
     let mut runs = Vec::new();
     for (start, letter) in label.char_indices() {
         let end = start + letter.len_utf8();
         let middle = f32::from(line.x_for_index(start) + line.x_for_index(end)) / 2.;
-        let color = light.on(middle, theme::MUTED);
+        let color = light.on(middle, theme().muted);
         match runs.last_mut() {
             Some(gpui::TextRun { len, color: before, .. }) if *before == color => *len += end - start,
-            _ => runs.push(text::run(end - start, fonts.text(Type::BODY.weight), color)),
+            _ => runs.push(text::run(end - start, fonts.text(Type::body().weight), color)),
         }
     }
     div().min_w_0().truncate().child(StyledText::new(label).with_runs(runs))
@@ -146,13 +146,19 @@ mod tests {
         assert_eq!(Light::over_line(29, 100.).at(100.), 0.);
     }
 
+    fn near(one: Hsla, other: Hsla) -> bool {
+        let (one, other) = (gpui::Rgba::from(one), gpui::Rgba::from(other));
+        let apart = [one.r - other.r, one.g - other.g, one.b - other.b, one.a - other.a];
+        apart.iter().all(|difference| difference.abs() < 0.002)
+    }
+
     #[test]
     fn light_brightens_what_shines_through() {
         let light = Light::over_label(15, 100.);
-        assert_eq!(light.on(50., theme::MUTED), theme::FOREGROUND);
-        assert_eq!(light.on(500., theme::MUTED), theme::MUTED);
-        let icon = theme::fade(theme::MUTED, 0.5);
+        assert!(near(light.on(50., theme().muted), theme().foreground));
+        assert_eq!(light.on(500., theme().muted), theme().muted);
+        let icon = fade(theme().muted, 0.5);
         assert_eq!(light.on(500., icon), icon);
-        assert!((light.on(50., icon).a - 1.).abs() < 0.001);
+        assert!(near(light.on(50., icon), theme().foreground));
     }
 }

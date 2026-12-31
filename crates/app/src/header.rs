@@ -6,12 +6,12 @@ use gpui::{
     App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
-use r3code_core::model::Project;
+use r3code_core::{model::Project, theme::css::Part};
 
 use crate::{
     assets::Icon,
     images::Images,
-    theme::{self, fade},
+    theme::{styled, theme},
     ui,
 };
 
@@ -26,8 +26,11 @@ pub fn header(
     window: &Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    let button = |id, symbol| ui::icon_button(id, symbol, 28., 16., fade(theme::FOREGROUND, 0.8));
-    div()
+    let button = |id, symbol| {
+        let hover = theme().header_button_hover;
+        ui::icon_button_on(id, symbol, 28., 16., theme().header_icon, hover).bg(theme().header_button)
+    };
+    styled(div().bg(theme().header).text_color(theme().header_text), Part::Header)
         .flex()
         .flex_none()
         .items_center()
@@ -46,20 +49,21 @@ pub fn header(
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .text_color(theme::MUTED)
+                    .text_color(theme().muted)
                     .child(ui::project_icon(project, 14., false, images, window, cx))
                     .child(ui::shared(&project.title)),
             )
-            .child(div().text_color(theme::MUTED).child("/"))
+            .child(div().text_color(theme().muted).child("/"))
         })
-        .child(ui::cut_off(title).flex_1().text_color(theme::FOREGROUND))
+        .child(ui::cut_off(title).flex_1())
         .child(
             div()
                 .flex()
                 .flex_none()
                 .gap(px(4.))
                 .child(
-                    button("details", Icon::SquareMenu).when(has_details, |button| button.bg(fade(theme::WHITE, 0.04))),
+                    button("details", Icon::SquareMenu)
+                        .when(has_details, |button| button.bg(theme().header_button_hover)),
                 )
                 .child(button("bottom-panel", Icon::PanelBottom))
                 .child(button("right-panel", Icon::PanelRight)),

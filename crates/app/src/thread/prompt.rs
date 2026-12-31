@@ -11,6 +11,7 @@ use r3code_core::{
     client::{Asset, ImageRequest},
     model::{Attachment, ItemStatus, TurnItem},
     raster::Fit,
+    theme::css::Part,
     timeline::{Author, Prompt, Row, Toggle},
 };
 
@@ -23,7 +24,7 @@ use crate::{
     files::file_icon,
     images::Loaded,
     text::Type,
-    theme::{self, fade},
+    theme::{fade, styled, theme},
     ui,
 };
 
@@ -31,7 +32,6 @@ use crate::{
 const PART: f32 = 0.8;
 const PADDING: f32 = 12.;
 const RADIUS: f32 = 16.;
-/// Of corners next to something that belongs to the same message.
 const JOINED_RADIUS: f32 = 6.;
 /// Prompts from this height on are cut short.
 const LONG: f32 = 352.;
@@ -58,7 +58,7 @@ impl ThreadView {
 
     /// The text of a prompt, laid out.
     fn prompt_text(&mut self, row: &Row, prompt: &Prompt, window: &Window, cx: &mut Context<Self>) -> Rc<Canvas> {
-        let base = Type { color: theme::FOREGROUND, ..Type::BODY };
+        let base = Type { color: theme().message_text, ..Type::body() };
         let setting = Setting { width: self.prompt_width() - 2. * PADDING, base, is_prompt: true };
         self.canvas(&row.id, &prompt.document.blocks, setting, window, cx)
     }
@@ -80,7 +80,7 @@ impl ThreadView {
         let has_media = !prompt.images.is_empty() || !prompt.files.is_empty();
         let mut column = div().id(("prompt", index)).group(GROUP).flex().flex_col().items_end().gap(px(4.));
         if prompt.author == Author::T3Code {
-            column = column.child(small("Sent by T3 Code", fade(theme::MUTED, 0.7)).text_size(px(11.)).mr(px(4.)));
+            column = column.child(small("Sent by T3 Code", fade(theme().muted, 0.7)).text_size(px(11.)).mr(px(4.)));
         }
         column = column.children(delivery(prompt, item, joins.continues_steer));
         if !prompt.images.is_empty() {
@@ -92,15 +92,14 @@ impl ThreadView {
             file_card(index, place, file, is_joined)
         }));
         if has_text {
-            let bubble = div()
+            let bubble = styled(div().bg(theme().message).text_color(theme().message_text), Part::Bubble)
                 .relative()
                 .flex()
                 .flex_col()
                 .max_w(px(self.prompt_width()))
-                .rounded(px(RADIUS))
-                .when(has_media || joins.previous, |bubble| bubble.rounded_tr(px(JOINED_RADIUS)))
-                .when(joins.next, |bubble| bubble.rounded_br(px(JOINED_RADIUS)))
-                .bg(theme::MESSAGE);
+                .rounded(px(radius()))
+                .when(has_media || joins.previous, |bubble| bubble.rounded_tr(px(joined_radius())))
+                .when(joins.next, |bubble| bubble.rounded_br(px(joined_radius())));
             let bubble = if is_folded {
                 self.folded(bubble, index, row, prompt, open, window, cx)
             } else {
@@ -117,7 +116,7 @@ impl ThreadView {
             let line = div().flex().items_center().justify_end().gap(px(8.)).pr(px(4.));
             column = column.child(
                 line.when(shows_actions, |line| line.child(self.actions(index, item)))
-                    .children(prompt.model_switch.as_ref().map(|switch| small(ui::shared(switch), theme::MUTED))),
+                    .children(prompt.model_switch.as_ref().map(|switch| small(ui::shared(switch), theme().muted))),
             );
         }
         column.into_any_element()
@@ -147,13 +146,13 @@ impl ThreadView {
             .items_center()
             .h(px(24.))
             .px(px(7.))
-            .rounded(px(6.))
+            .rounded(px(theme().corner(Part::Button, 6.)))
             .cursor_pointer()
             .text_size(px(12.))
             .line_height(px(16.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::MUTED)
-            .hover(|style| style.bg(fade(theme::WHITE, 0.04)).text_color(theme::FOREGROUND))
+            .text_color(theme().muted)
+            .hover(|style| style.bg(theme().accent).text_color(theme().foreground))
             .child(if open { "Show less" } else { "Show full message" })
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggle, cx)));
         let text = if open {
@@ -161,10 +160,12 @@ impl ThreadView {
         } else {
             let fade_out = linear_gradient(
                 180.,
-                linear_color_stop(fade(theme::MESSAGE, 0.), 0.),
-                linear_color_stop(theme::MESSAGE, 1.),
+                linear_color_stop(fade(theme().message, 0.), 0.),
+                linear_color_stop(theme().message, 1.),
             );
-            let cut = div().relative().h(px(CUT)).w(px(canvas.width)).overflow_hidden();
+            // Numbers of lists can stand out on the left.
+            let cut = div().relative().h(px(CUT)).ml(px(-PADDING)).pl(px(PADDING)).w(px(PADDING + canvas.width));
+            let cut = cut.overflow_hidden();
             cut.child(text).child(div().absolute().left_0().right_0().bottom_0().h(px(28.)).bg(fade_out))
         };
         bubble.child(text).child(div().flex().justify_end().mt(px(6.)).child(button))
@@ -198,10 +199,10 @@ impl ThreadView {
             .py(px(8.))
             .cursor_pointer()
             .line_height(px(20.))
-            .child(log_icon(symbol, 16., theme::MUTED))
-            .child(ui::cut_off(label).flex_none().max_w(px(self.prompt_width() / 2.)).text_color(theme::MUTED))
+            .child(log_icon(symbol, 16., theme().muted))
+            .child(ui::cut_off(label).flex_none().max_w(px(self.prompt_width() / 2.)).text_color(theme().muted))
             .child(ui::cut_off(ui::shared(&prompt.first_line)).flex_1())
-            .child(icon(chevron, 14., theme::MUTED))
+            .child(icon(chevron, 14., theme().muted))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggle, cx)));
         if !open {
             return bubble.child(line);
@@ -220,13 +221,13 @@ impl ThreadView {
             .gap(px(8.))
             .invisible()
             .group_hover(GROUP, |style| style.visible())
-            .child(small(self.time(item.created_at()), theme::MUTED))
+            .child(small(self.time(item.created_at()), theme().muted))
             .child(
                 div()
                     .flex()
                     .gap(px(2.))
-                    .child(small_button(("copy-prompt", index), Icon::Copy, theme::FOREGROUND))
-                    .child(small_button(("link-prompt", index), Icon::Link, theme::FOREGROUND)),
+                    .child(small_button(("copy-prompt", index), Icon::Copy, theme().foreground))
+                    .child(small_button(("link-prompt", index), Icon::Link, theme().foreground)),
             )
     }
 
@@ -238,7 +239,8 @@ impl ThreadView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let corner = if is_last { RADIUS } else { JOINED_RADIUS };
+        let round = radius();
+        let corner = if is_last { round } else { joined_radius() };
         if let [image] = images {
             return self.lone_image(row, image, corner, window, cx);
         }
@@ -249,10 +251,10 @@ impl ThreadView {
             let (right, bottom) = (place.x + place.width >= COLLAGE, place.y + place.height >= height);
             let radius = |is_corner: bool, radius: f32| if is_corner { radius } else { 0. };
             let corners = [
-                radius(place.x == 0. && place.y == 0., RADIUS),
-                radius(right && place.y == 0., RADIUS),
+                radius(place.x == 0. && place.y == 0., round),
+                radius(right && place.y == 0., round),
                 radius(right && bottom, corner),
-                radius(place.x == 0. && bottom, RADIUS),
+                radius(place.x == 0. && bottom, round),
             ];
             let cell = div().absolute().left(px(place.x)).top(px(place.y)).w(px(place.width)).h(px(place.height));
             frame =
@@ -260,10 +262,11 @@ impl ThreadView {
                     Loaded::Ready(picture) => {
                         cell.child(rounded(img(picture.image).size_full().object_fit(ObjectFit::Fill), corners))
                     }
-                    Loaded::Pending | Loaded::Missing => rounded(cell.bg(theme::MESSAGE), corners),
+                    Loaded::Pending | Loaded::Missing => rounded(cell.bg(theme().message), corners),
                 });
         }
-        frame.child(rounded(div(), [RADIUS, RADIUS, corner, RADIUS]).absolute().inset_0().border_1().border_color(EDGE))
+        let edge = rounded(div(), [round, round, corner, round]).absolute().inset_0();
+        frame.child(edge.border_1().border_color(theme().picture_edge))
     }
 
     fn lone_image(
@@ -276,7 +279,7 @@ impl ThreadView {
     ) -> Div {
         const MAX_HEIGHT: f32 = 192.;
         const MIN_SIDE: f32 = 24.;
-        let corners = [RADIUS, RADIUS, corner, RADIUS];
+        let corners = [radius(), radius(), corner, radius()];
         let frame = |width: f32, height: f32| {
             rounded(div(), corners)
                 .relative()
@@ -287,7 +290,7 @@ impl ThreadView {
                 .w(px(width))
                 .h(px(height))
         };
-        let edge = rounded(div(), corners).absolute().inset_0().border_1().border_color(EDGE);
+        let edge = rounded(div(), corners).absolute().inset_0().border_1().border_color(theme().picture_edge);
         match self.attachment(row, image, (composer::WIDTH * PART, MAX_HEIGHT), Fit::Contain, window, cx) {
             Loaded::Ready(picture) => {
                 let (width, height) = picture.natural;
@@ -296,9 +299,9 @@ impl ThreadView {
                     .child(rounded(img(picture.image).size_full().object_fit(ObjectFit::Contain), corners))
                     .child(edge)
             }
-            Loaded::Pending => frame(96., MAX_HEIGHT).bg(theme::MESSAGE).child(edge),
+            Loaded::Pending => frame(96., MAX_HEIGHT).bg(theme().message).child(edge),
             Loaded::Missing => {
-                let name = small(ui::shared(&image.name), fade(theme::MUTED, 0.7)).text_size(px(11.)).truncate();
+                let name = small(ui::shared(&image.name), fade(theme().muted, 0.7)).text_size(px(11.)).truncate();
                 frame(256., MAX_HEIGHT).px(px(8.)).child(name).child(edge)
             }
         }
@@ -321,7 +324,14 @@ impl ThreadView {
     }
 }
 
-const EDGE: gpui::Hsla = fade(theme::WHITE, 0.12);
+fn radius() -> f32 {
+    theme().corner(Part::Bubble, RADIUS)
+}
+
+/// Of corners next to something that belongs to the same message.
+fn joined_radius() -> f32 {
+    theme().round(JOINED_RADIUS).min(radius())
+}
 
 /// Corners from the top left one, clockwise.
 fn rounded<T: Styled>(element: T, [top_left, top_right, bottom_right, bottom_left]: [f32; 4]) -> T {
@@ -366,12 +376,12 @@ fn delivery(prompt: &Prompt, item: &TurnItem, continues_steer: bool) -> Option<D
         .mr(px(4.))
         .text_size(px(12.))
         .line_height(px(12.))
-        .text_color(theme::MUTED);
+        .text_color(theme().muted);
     let line = line.when(prompt.is_steer, |line| {
         let label = if prompt.is_pending { "Steer · waiting to be read" } else { "Steer" };
-        line.child(icon(Icon::Redo, 12., theme::MUTED)).child(label).when(problem.is_some(), |line| line.child("·"))
+        line.child(icon(Icon::Redo, 12., theme().muted)).child(label).when(problem.is_some(), |line| line.child("·"))
     });
-    Some(line.children(problem.map(|problem| div().text_color(theme::ERROR).child(problem))))
+    Some(line.children(problem.map(|problem| div().text_color(theme().error).child(problem))))
 }
 
 fn file_card(index: usize, place: usize, file: &Attachment, is_joined: bool) -> Div {
@@ -385,9 +395,10 @@ fn file_card(index: usize, place: usize, file: &Attachment, is_joined: bool) -> 
         .flex_none()
         .items_center()
         .w(px(256.))
-        .rounded(px(RADIUS))
-        .when(is_joined, |card| card.rounded_br(px(JOINED_RADIUS)))
-        .bg(theme::MESSAGE)
+        .rounded(px(radius()))
+        .when(is_joined, |card| card.rounded_br(px(joined_radius())))
+        .bg(theme().message)
+        .text_color(theme().message_text)
         .py(px(8.))
         .pl(px(8.))
         .pr(px(4.))
@@ -399,8 +410,8 @@ fn file_card(index: usize, place: usize, file: &Attachment, is_joined: bool) -> 
                 .items_center()
                 .justify_center()
                 .size(px(36.))
-                .rounded(px(8.))
-                .bg(fade(theme::BACKGROUND, 0.6))
+                .rounded(px(theme().round(8.)))
+                .bg(fade(theme().background, 0.6))
                 .child(symbol(picture, 16., color)),
         )
         .child(
@@ -411,9 +422,9 @@ fn file_card(index: usize, place: usize, file: &Attachment, is_joined: bool) -> 
                 .min_w_0()
                 .line_height(px(20.))
                 .child(ui::cut_off(ui::shared(&file.name)).font_weight(FontWeight::MEDIUM))
-                .child(small(about, theme::MUTED)),
+                .child(small(about, theme().muted)),
         )
-        .child(small_button(("download", index * 100 + place), Icon::Download, theme::MUTED))
+        .child(small_button(("download", index * 100 + place), Icon::Download, theme().muted))
 }
 
 fn size(bytes: u64) -> String {

@@ -4,9 +4,9 @@ R3 Code is [MIT licensed](./LICENSE). It also contains work by others, which kee
 
 | What | Where | License |
 | --- | --- | --- |
-| [T3 Code](https://github.com/pingdotgg/t3code): the rules for what a thread shows, texts, sizes and colors, ported to Rust; the send button's night sky, status marks and a few icons | `crates/*/src`, `crates/app/assets/brand`, `crates/app/assets/files` | MIT, Copyright (c) 2026 T3 Tools Inc. |
+| [T3 Code](https://github.com/pingdotgg/t3code): the rules for what a thread shows, texts, sizes and colors, ported to Rust; its built-in themes; the send button's night sky, status marks and a few icons | `crates/*/src`, `crates/core/assets/themes`, `crates/app/assets/brand`, `crates/app/assets/files` | MIT, Copyright (c) 2026 T3 Tools Inc. |
 | [`@pierre/highlights`](https://www.npmjs.com/package/@pierre/highlights) 0.5.1: the lexers that color code, as WebAssembly, and how to call them | `crates/core/assets/highlights`, `crates/core/src/highlight.rs` | Apache-2.0, with [notices](./crates/core/assets/highlights/NOTICE.md) |
-| [`@pierre/theme`](https://www.npmjs.com/package/@pierre/theme) 2.0.0: the colors of code | `crates/core/src/highlight.rs` | Apache-2.0; built on [GitHub's VS Code theme](https://github.com/primer/github-vscode-theme): MIT, Copyright (c) 2020 Primer |
+| [`@pierre/theme`](https://www.npmjs.com/package/@pierre/theme) 2.0.0: the colors of code | `crates/core/src/theme/syntax.rs` | Apache-2.0; built on [GitHub's VS Code theme](https://github.com/primer/github-vscode-theme): MIT, Copyright (c) 2020 Primer |
 | [`@pierre/trees`](https://www.npmjs.com/package/@pierre/trees) 1.0.0: most file icons | `crates/app/assets/files` | Apache-2.0 |
 | Pierre VS Code Icons 0.0.10: some file icons | `crates/app/assets/files` | MIT |
 | [Lucide](https://lucide.dev): icons | `crates/app/assets/icons`, `crates/app/assets/files` | ISC, Copyright (c) 2026 Lucide Icons and Contributors; those that come from [Feather](https://feathericons.com): MIT, Copyright (c) 2013-present Cole Bemis |

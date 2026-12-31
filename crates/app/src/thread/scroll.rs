@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::{
     canvas::{Canvas, CanvasElement},
-    theme::{self, fade},
+    theme::theme,
 };
 
 /// How far a part is scrolled. Kept while the part itself comes and goes.
@@ -126,7 +126,7 @@ impl Element for ScrollBox {
             let top = (self.height - length) * self.scroll.offset.get() / furthest;
             let origin = bounds.top_right() + point(px(-WIDTH - 1.), px(top));
             let thumb = Bounds::new(origin, size(px(WIDTH), px(length)));
-            window.paint_quad(fill(thumb, fade(theme::WHITE, 0.2)).corner_radii(px(WIDTH / 2.)));
+            window.paint_quad(fill(thumb, theme().scroll_thumb).corner_radii(px(theme().circle(WIDTH))));
         }
         let (scroll, hitbox, view) = (self.scroll.clone(), hitbox.clone(), window.current_view());
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
