@@ -27,6 +27,8 @@ pub struct Layouter<'a> {
     /// Finds the image that a document refers to.
     pub images: &'a mut dyn FnMut(&str) -> Loaded,
     pub setting: Setting,
+    /// The number of the next leaf, as `excerpt` counts them.
+    pub leaf: u32,
 }
 
 /// Where a document stands.
@@ -68,6 +70,11 @@ impl Layouter<'_> {
         canvas
     }
 
+    fn next_leaf(&mut self) -> u32 {
+        self.leaf += 1;
+        self.leaf - 1
+    }
+
     /// Adds blocks and returns their height.
     fn blocks(&mut self, blocks: &[Arc<Block>], at: Place, context: Context, canvas: &mut Canvas) -> f32 {
         let mut height = 0.;
@@ -97,6 +104,7 @@ impl Layouter<'_> {
             Block::Table(table) => self.table(table, at, context, canvas),
             Block::Image(image) => self.image(image, at, context, canvas),
             Block::Rule => {
+                self.next_leaf();
                 canvas.push(Item::Quad { rect: Rect::new(at.x, at.y, at.width, 1.), radius: 0., color: theme().rule });
                 canvas.widen(at.x + at.width);
                 1.
@@ -107,8 +115,9 @@ impl Layouter<'_> {
     fn text(&mut self, text: &RichText, base: Type, at: Place, canvas: &mut Canvas) -> f32 {
         let text = Text::new(text, base, self.setting.is_prompt, self.window, self.fonts);
         let lines = text.lines(at.width);
+        let leaf = Some(self.next_leaf());
         canvas.widen(at.x + if text.wraps(&lines) { at.width } else { text.widest(&lines) });
-        text.place(&lines, (at.x, at.y), at.width, Align::Start, canvas);
+        text.place(&lines, (at.x, at.y), at.width, Align::Start, leaf, canvas);
         text.height(&lines)
     }
 
@@ -177,14 +186,15 @@ impl Layouter<'_> {
             }
             _ => Ink::Language(block.clone()),
         };
-        let lines = code_lines(&code.code, at.width - 2. * (PADDING.0 + BORDER), SIZE, self.window, self.fonts);
-        let lines = CodeLines::new(code.code.clone(), ink, SIZE, LINE, lines);
+        let inside = at.width - 2. * (PADDING.0 + BORDER);
+        let lines = code_lines(&code.code, inside, SIZE, self.window, self.fonts);
+        let lines = CodeLines::new(code.code.clone(), ink, SIZE, LINE, lines, inside);
         let body = lines.height() + 2. * PADDING.1;
         let rect = Rect::new(at.x, at.y, at.width, HEADER + body + 2. * BORDER);
         let radius = theme().corner(Part::CodeBlock, 8.);
         canvas.push(Item::Quad { rect, radius, color: theme().code });
         let (x, y) = (at.x + BORDER + PADDING.0, at.y + BORDER + HEADER + PADDING.1);
-        canvas.push(Item::Code { x, y, code: lines });
+        canvas.push_code(self.next_leaf(), x, y, lines);
         let mut header = Canvas { width: at.width, height: HEADER, ..Canvas::default() };
         self.code_header(code, &mut header);
         let header = Header {
@@ -313,7 +323,8 @@ impl Layouter<'_> {
                     Some(TableAlignment::Right) => Align::End,
                     _ => Align::Start,
                 };
-                cell.place(&lines, (x + before, y + above), inner, align, &mut picture);
+                let leaf = Some(self.next_leaf());
+                cell.place(&lines, (x + before, y + above), inner, align, leaf, &mut picture);
                 height = height.max(cell.height(&lines));
                 x += widths[column];
             }
@@ -340,6 +351,7 @@ impl Layouter<'_> {
     }
 
     fn image(&mut self, image: &Image, at: Place, context: Context, canvas: &mut Canvas) -> f32 {
+        self.next_leaf();
         let loaded = (self.images)(&image.source);
         let size = match &loaded {
             Loaded::Ready(picture) => Some(picture.natural),
@@ -383,7 +395,7 @@ impl Layouter<'_> {
             symbol,
             color: theme().muted,
         });
-        text.place(&lines, (x + ICON, y), width - ICON, Align::Start, canvas);
+        text.place(&lines, (x + ICON, y), width - ICON, Align::Start, None, canvas);
     }
 }
 

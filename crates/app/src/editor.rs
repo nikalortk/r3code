@@ -30,8 +30,6 @@ const LOWEST: f32 = 46.;
 const HIGHEST: f32 = 200.;
 
 const LINE: f32 = text::BODY_LINE;
-/// What a selected line end takes up.
-const LINE_END: f32 = 4.;
 
 /// How long the caret shows before it goes away for as long.
 const BLINK: Duration = Duration::from_millis(500);
@@ -144,10 +142,14 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 pub enum EditorEvent {
+    /// The user wants a menu at this place in the window.
+    Menu(Point<Pixels>),
     /// The user wants to send what is written.
     Submit,
     /// Something was pasted that is no text.
     Files(Vec<Pasted>),
+    /// The caret has moved, or the text has changed.
+    Used,
 }
 
 #[derive(Clone)]
@@ -172,7 +174,7 @@ impl Paragraph {
         let text = Text::new(&RichText::plain(source), text_look(), false, window, fonts);
         let lines = text.lines(width);
         let mut canvas = Canvas::default();
-        text.place(&lines, (0., 0.), width, Align::Start, &mut canvas);
+        text.place(&lines, (0., 0.), width, Align::Start, None, &mut canvas);
         Self { start: 0, source: source.into(), text, width, lines, canvas }
     }
 
@@ -195,7 +197,7 @@ impl Paragraph {
         let left = |place: usize| self.left_of(line, place.saturating_sub(self.start));
         let (from, mut to) = (left(selection.start), left(selection.end));
         if line + 1 == self.lines.len() && selection.end > end {
-            to += LINE_END;
+            to += text::LINE_END;
         }
         (to > from).then_some((from, to))
     }
@@ -354,6 +356,7 @@ impl Editor {
     }
 
     fn moved(&mut self, window: &Window, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::Used);
         self.column = None;
         self.show_caret(window, cx);
     }
@@ -473,7 +476,17 @@ impl Editor {
         }
     }
 
-    fn on_select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+    /// Selects nothing, because something else is selected now.
+    pub fn deselect(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let selection = self.draft.selection();
+        if !selection.is_empty() {
+            self.draft.select(Selection::at(selection.head));
+            window.notify_text_selection_changed(&self.focus);
+            cx.notify();
+        }
+    }
+
+    pub fn on_select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.draft.select(Selection { anchor: 0, head: self.draft.text().len() });
         window.notify_text_selection_changed(&self.focus);
         self.column = None;
@@ -492,19 +505,19 @@ impl Editor {
         }
     }
 
-    fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let selected = self.draft.selected();
         if !selected.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(selected.into()));
         }
     }
 
-    fn on_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         self.on_copy(&Copy, window, cx);
         self.write(self.draft.selection().range(), "", window, cx);
     }
 
-    fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else { return };
         if !self.is_line {
             let files = pasted(&item);
@@ -529,6 +542,17 @@ impl Editor {
         };
         self.drag = Some(Drag { clicks: event.click_count, start });
         self.drag_to(place, window, cx);
+    }
+
+    /// Asks for a menu. What is selected stays so if the pointer is on it.
+    fn on_right_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let (place, selected) = (self.place_below(event.position), self.draft.selection().range());
+        if selected.is_empty() || !(selected.start..=selected.end).contains(&place) {
+            self.draft.unmark();
+            self.draft.select(Selection::at(place));
+            self.moved(window, cx);
+        }
+        cx.emit(EditorEvent::Menu(event.position));
     }
 
     /// What a number of clicks on a place selects.
@@ -597,7 +621,7 @@ impl Editor {
                             .paint_quad(fill(Bounds::new(corner, size(px(right - left), px(LINE))), theme().selection));
                     }
                 }
-                paragraph.canvas.paint(origin + point(px(0.), px(top)), None, window, cx);
+                paragraph.canvas.paint(origin + point(px(0.), px(top)), None, None, window, cx);
             }
             top += height;
         }
@@ -657,6 +681,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_submit))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
             .on_scroll(cx.listener(Self::on_wheel))
             .child(canvas(|_, _, _| (), paint).size_full());
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]

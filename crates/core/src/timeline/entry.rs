@@ -63,6 +63,13 @@ pub struct Prompt {
     pub compaction: Option<Option<IdleCompaction>>,
 }
 
+impl Prompt {
+    /// Whether it is one line that opens to the whole text, because no user wrote it.
+    pub fn is_folded(&self) -> bool {
+        matches!(self.author, Author::Automation | Author::Agent(_))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Author {
     Owner,

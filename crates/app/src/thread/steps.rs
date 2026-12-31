@@ -11,7 +11,7 @@ use r3code_core::{
     model::ItemBody,
     raster::Fit,
     time::Ts,
-    timeline::{Group, Icon as StepIcon, Live, Row, Toggle, ViewedImage, Work},
+    timeline::{Group, Icon as StepIcon, Live, Row, RowId, Toggle, ViewedImage, Work},
 };
 
 use super::{
@@ -24,6 +24,7 @@ use crate::{
     composer,
     document::missing_image,
     images::Loaded,
+    selectable::Words,
     text::Type,
     theme::{Fonts, fade, theme},
     ui,
@@ -50,6 +51,7 @@ impl ThreadView {
     pub(super) fn work(
         &mut self,
         index: usize,
+        row_id: &RowId,
         work: &Work,
         created_at: Ts,
         toggle: &Toggle,
@@ -95,7 +97,8 @@ impl ThreadView {
             false => line.my(px(2.)),
         });
         row.children(work.detail.as_ref().map(|message| {
-            div().pl(px(LABEL)).pb(px(2.)).text_color(fade(theme().foreground, 0.8)).child(ui::shared(message))
+            let message = Words::new(ui::shared(message), self.selectable(row_id, 0));
+            div().pl(px(LABEL)).pb(px(2.)).text_color(fade(theme().foreground, 0.8)).child(message)
         }))
         .into_any_element()
     }

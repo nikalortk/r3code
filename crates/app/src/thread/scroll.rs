@@ -14,6 +14,7 @@ use gpui::{
 
 use crate::{
     canvas::{Canvas, CanvasElement},
+    selectable::Selectable,
     theme::theme,
 };
 
@@ -31,6 +32,12 @@ impl Scroll {
     fn fit(&self, furthest: f32, is_live: bool) {
         let was_at_end = self.offset.get() >= self.furthest.replace(furthest) - 4.;
         self.offset.set(if is_live && was_at_end { furthest } else { self.offset.get().clamp(0., furthest) });
+    }
+
+    /// Scrolls down, or up with a negative distance. Returns whether there was room for that.
+    pub fn move_by(&self, distance: f32) -> bool {
+        let offset = (self.offset.get() + distance).clamp(0., self.furthest.get());
+        self.offset.replace(offset) != offset
     }
 
     /// Returns whether the wheel's movement ends here. What is left at an end moves the thread,
@@ -52,6 +59,7 @@ pub struct ScrollBox {
     scroll: Rc<Scroll>,
     canvas: Rc<Canvas>,
     height: f32,
+    selectable: Option<Selectable>,
 }
 
 impl ScrollBox {
@@ -59,7 +67,12 @@ impl ScrollBox {
     pub fn new(scroll: Rc<Scroll>, canvas: Rc<Canvas>, tallest: f32, is_live: bool) -> Self {
         let height = canvas.height.min(tallest);
         scroll.fit(canvas.height - height, is_live);
-        Self { scroll, canvas, height }
+        Self { scroll, canvas, height, selectable: None }
+    }
+
+    /// Lets the user select the text.
+    pub fn selectable(self, selectable: Selectable) -> Self {
+        Self { selectable: Some(Selectable { scroll: Some(self.scroll.clone()), ..selectable }), ..self }
     }
 }
 
@@ -97,7 +110,11 @@ impl Element for ScrollBox {
         cx: &mut App,
     ) -> (AnyElement, Hitbox) {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        let mut content = CanvasElement::new(self.canvas.clone()).into_any_element();
+        let content = CanvasElement::new(self.canvas.clone());
+        let mut content = match self.selectable.take() {
+            Some(selectable) => content.selectable(selectable).into_any_element(),
+            None => content.into_any_element(),
+        };
         let space = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             content.prepaint_as_root(bounds.origin - point(px(0.), px(self.scroll.offset.get())), space, window, cx);
@@ -163,6 +180,15 @@ mod tests {
         assert!(!scroll.wheel(-10., now + Duration::from_millis(500)));
         assert!(scroll.wheel(10., now + Duration::from_millis(500)));
         assert_eq!(scroll.offset.get(), 90.);
+    }
+
+    #[test]
+    fn a_selection_scrolls_up_to_the_end() {
+        let scroll = at_end();
+        assert!(!scroll.move_by(5.));
+        assert!(scroll.move_by(-30.));
+        assert_eq!(scroll.offset.get(), 70.);
+        assert!(!Scroll::default().move_by(1.));
     }
 
     #[test]

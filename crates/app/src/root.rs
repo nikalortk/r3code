@@ -5,10 +5,10 @@ mod drafts;
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, DismissEvent, Div, DragMoveEvent, Entity, ExternalPaths, FontWeight,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, NavigationDirection, ParentElement, Pixels, Render,
-    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, actions, div,
-    prelude::FluentBuilder, px,
+    AnyElement, AnyView, App, AppContext, ClipboardItem, Context, DismissEvent, Div, DragMoveEvent, Entity,
+    ExternalPaths, FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseButton, NavigationDirection,
+    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Task,
+    Window, actions, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     client::{Changes, Checkout, Client, Command, Connection, Update, Updates},
@@ -29,16 +29,17 @@ use crate::{
     assets::{Icon, icon},
     composer::{self, Action, Content, Model, OnPress, Press, Tone, composer},
     details,
-    editor::{Editor, EditorEvent},
+    editor::{Copy, Cut, Editor, EditorEvent, Paste, SelectAll},
     header::{self, header},
     images::{Images, Picture},
     landing::{Place, landing},
     look::Look,
+    menu::{Choice, Menu},
     model_picker::{self, Chosen, ModelPicker},
     project_picker::{Picked, ProjectPicker},
     sidebar::{self, DraftCard, SidebarEvent, SidebarView},
     theme::{Fonts, fade, theme},
-    thread::{COMPOSER_MARGIN, ThreadView},
+    thread::{COMPOSER_MARGIN, MenuRequest, Selecting, ThreadView},
     ui,
     viewer::{AddToChat, Gallery, Viewer},
 };
@@ -83,6 +84,7 @@ enum Overlay {
     Viewer(Entity<Viewer>),
     Projects(Entity<ProjectPicker>),
     Models(Entity<ModelPicker>),
+    Menu(Entity<Menu>),
 }
 
 pub struct Root {
@@ -152,7 +154,22 @@ impl Root {
         .detach();
         cx.subscribe_in(&thread, window, |this, _, gallery: &Gallery, window, cx| this.view(gallery, window, cx))
             .detach();
+        cx.subscribe_in(&thread, window, |this, _, _: &Selecting, window, cx| {
+            this.draft().editor.clone().update(cx, |editor, cx| editor.deselect(window, cx));
+        })
+        .detach();
+        cx.subscribe_in(&thread, window, |this, _, MenuRequest { at, url }, window, cx| {
+            let links = url.iter().flat_map(|url| [Choice::OpenLink(url.clone()), Choice::CopyLink(url.clone())]);
+            let links = links.map(|choice| (choice, true)).collect();
+            let has_selection = this.thread.read(cx).has_selection();
+            let groups = vec![links, vec![(Choice::Copy, has_selection), (Choice::SelectAll, true)]];
+            this.open_menu(*at, groups, Self::choose_in_thread, window, cx);
+        })
+        .detach();
         cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && matches!(this.overlay, Some(Overlay::Menu(_))) {
+                this.close_overlay(window, cx);
+            }
             this.sidebar.update(cx, |sidebar, cx| sidebar.visit(window, cx));
             this.follow_shell(cx);
         })
@@ -481,11 +498,50 @@ impl Root {
         self.show_overlay(Overlay::Models(picker), cx);
     }
 
+    fn open_menu(
+        &mut self,
+        at: Point<Pixels>,
+        groups: Vec<Vec<(Choice, bool)>>,
+        choose: fn(&mut Self, &Choice, &mut Window, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = cx.new(|cx| Menu::new(at, groups, window, cx));
+        cx.subscribe_in(&menu, window, Self::dismiss::<Menu>).detach();
+        cx.subscribe_in(&menu, window, move |this, _, choice: &Choice, window, cx| {
+            this.close_overlay(window, cx);
+            choose(this, choice, window, cx);
+        })
+        .detach();
+        self.show_overlay(Overlay::Menu(menu), cx);
+    }
+
+    fn choose_in_thread(&mut self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>) {
+        match choice {
+            Choice::OpenLink(url) => cx.open_url(url),
+            Choice::CopyLink(url) => cx.write_to_clipboard(ClipboardItem::new_string(url.to_string())),
+            Choice::Copy => self.thread.update(cx, |thread, cx| thread.copy(window, cx)),
+            Choice::SelectAll => self.thread.update(cx, |thread, cx| thread.select_all(cx)),
+            Choice::Cut | Choice::Paste => {}
+        }
+    }
+
+    fn choose_in_prompt(&mut self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft().editor.clone().update(cx, |editor, cx| match choice {
+            Choice::Cut => editor.on_cut(&Cut, window, cx),
+            Choice::Copy => editor.on_copy(&Copy, window, cx),
+            Choice::Paste => editor.on_paste(&Paste, window, cx),
+            Choice::SelectAll => editor.on_select_all(&SelectAll, window, cx),
+            Choice::OpenLink(_) | Choice::CopyLink(_) => {}
+        });
+    }
+
     /// What is on top of everything else, in its place. `top` is where the composer begins.
     fn overlay(&self, top: f32, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         let picker = match self.overlay.clone()? {
             Overlay::Viewer(viewer) => return Some(viewer.into_any_element()),
             Overlay::Projects(picker) => return Some(picker.into_any_element()),
+            Overlay::Menu(menu) => return Some(menu.into_any_element()),
             Overlay::Models(picker) => picker,
         };
         let sidebar = f32::from(self.sidebar_width(window));
@@ -521,6 +577,18 @@ impl Root {
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Submit => this.submit(window, cx),
                 EditorEvent::Files(files) => this.attach_pasted(files.clone(), cx),
+                EditorEvent::Used => this.thread.update(cx, |thread, cx| thread.deselect(cx)),
+                EditorEvent::Menu(at) => {
+                    let draft = this.draft().editor.read(cx).draft();
+                    let (has_text, has_selection) = (!draft.text().is_empty(), !draft.selection().is_empty());
+                    let choices = vec![
+                        (Choice::Cut, has_selection),
+                        (Choice::Copy, has_selection),
+                        (Choice::Paste, cx.read_from_clipboard().is_some()),
+                        (Choice::SelectAll, has_text),
+                    ];
+                    this.open_menu(*at, vec![choices], Self::choose_in_prompt, window, cx);
+                }
             })
             .detach();
             self.drafts.insert(self.open.clone(), Draft::new(editor));
@@ -641,17 +709,14 @@ impl Root {
         let page = page
             .child(header(project, title, self.title_left(), self.column.has_card, &self.images, window, cx))
             .child(div().absolute().top(px(header::HEIGHT)).bottom_0().left_0().right_0().child(kept(&self.thread)))
-            .child(composer.absolute().left(px(self.column.left)).bottom(px(COMPOSER_MARGIN)))
+            .child(
+                composer.block_mouse_except_scroll().absolute().left(px(self.column.left)).bottom(px(COMPOSER_MARGIN)),
+            )
             .when_some(shell.filter(|_| self.column.has_card), |page, thread| {
                 let changes = self.shell.folder(id).and_then(|folder| self.changes.get(folder));
-                page.child(details::thread_card(
-                    thread,
-                    project,
-                    &self.shell,
-                    self.environment.as_ref(),
-                    changes,
-                    Fonts::get(cx),
-                ))
+                let environment = self.environment.as_ref();
+                let card = details::thread_card(thread, project, &self.shell, environment, changes, Fonts::get(cx));
+                page.child(card.block_mouse_except_scroll())
             });
         (page, top)
     }
@@ -725,6 +790,19 @@ impl Render for Root {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
             )
             .children(self.overlay(top, window, cx))
+            // The prompt has the focus even while text in the thread is selected.
+            .capture_action(cx.listener(|this, _: &Copy, window, cx| {
+                if this.overlay.is_none() && this.thread.read(cx).has_selection() {
+                    this.thread.update(cx, |thread, cx| thread.copy(window, cx));
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                if this.overlay.is_none() && this.thread.read(cx).is_selecting() {
+                    this.thread.update(cx, |thread, cx| thread.select_all(cx));
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| {
                 this.overlay = None;
                 let thread = this.open.as_ref().and_then(|id| this.shell.thread(id));

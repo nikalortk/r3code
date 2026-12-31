@@ -3,14 +3,14 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, Font, FontStyle, FontWeight, Hsla, IntoElement, Pixels, ShapedLine, SharedString, StrikethroughStyle,
-    Styled, TextRun, Window, canvas, point, px,
+    App, Bounds, Font, FontStyle, FontWeight, Hsla, IntoElement, LineLayout, Pixels, ShapedLine, SharedString,
+    StrikethroughStyle, Styled, TextRun, Window, canvas, point, px,
 };
 use r3code_core::markdown::{InlineIcon, RichText, Span, SpanKind};
 
 use crate::{
     assets::{Icon, Mark, Symbol},
-    canvas::{Canvas, Item, LinkArea, Rect},
+    canvas::{Canvas, Item, LinkArea, Passage, Placed, Rect, TextLine},
     files::link_look,
     theme::{Fonts, fade, theme},
 };
@@ -26,6 +26,8 @@ pub struct Type {
 
 /// How far apart the lines of replies and prompts are.
 pub const BODY_LINE: f32 = 22.75;
+/// What a selected line end takes up.
+pub const LINE_END: f32 = 4.;
 
 impl Type {
     /// What replies and prompts are set in.
@@ -91,6 +93,29 @@ impl Spaced {
         };
         canvas(|_, _, _| (), paint).flex_none().w(px(size.0)).h(px(size.1))
     }
+}
+
+/// The place in a part of a line that is closest to a distance from the part's left edge. With
+/// `is_before`, the letter at this distance is behind the place.
+pub fn place_at(line: &LineLayout, part: Range<usize>, left: f32, is_before: bool) -> usize {
+    let left = left + if part.start == 0 { 0. } else { f32::from(line.x_for_index(part.start)) };
+    let mut glyphs = line.runs.iter().flat_map(|run| run.glyphs.iter()).peekable();
+    while let Some(glyph) = glyphs.next() {
+        // Some letters consist of several glyphs.
+        while glyphs.next_if(|next| next.index == glyph.index).is_some() {}
+        if glyph.index < part.start {
+            continue;
+        }
+        if glyph.index >= part.end {
+            break;
+        }
+        let start = f32::from(glyph.position.x);
+        let end = f32::from(glyphs.peek().map_or(line.width, |next| next.position.x));
+        if left < if is_before { end } else { (start + end) / 2. } {
+            return glyph.index;
+        }
+    }
+    part.end
 }
 
 /// How far letters reach up and down from the baseline. Browsers round both to whole pixels.
@@ -325,8 +350,24 @@ impl Text {
         edges(&self.clusters[line.clone()])
     }
 
-    /// Adds the lines to a canvas, aligned within `width`.
-    pub fn place(&self, lines: &Lines, (x, y): (f32, f32), width: f32, align: Align, canvas: &mut Canvas) {
+    /// The bytes in a line, without the line end behind it.
+    fn bytes(&self, line: &Range<usize>) -> Range<usize> {
+        let at = |index: usize| self.clusters.get(index).map_or(self.len, |cluster| cluster.start);
+        at(line.start)..at(line.end)
+    }
+
+    /// Adds the lines to a canvas, aligned within `width`. The user can select them if they are a
+    /// leaf of a document.
+    pub fn place(
+        &self,
+        lines: &Lines,
+        (x, y): (f32, f32),
+        width: f32,
+        align: Align,
+        leaf: Option<u32>,
+        canvas: &mut Canvas,
+    ) {
+        let mut placed = Vec::with_capacity(if leaf.is_some() { lines.len() } else { 0 });
         let mut top = y;
         let first_link = canvas.links.len();
         canvas.links.extend(self.links.iter().cloned());
@@ -343,6 +384,8 @@ impl Text {
             let offset = x + shift - left;
             let (above, below) = self.line_extent(line);
             let baseline = top + above;
+            // Letters and icons are on top of what marks them as selected, which is on top of boxes.
+            let (mut letters, mut pieces) = (Vec::new(), Vec::new());
             while let Some(segment) = self.segments.get(current).filter(|segment| segment.clusters.start < line.end) {
                 let end = segment.clusters.end.min(line.end);
                 let part = segment.clusters.start.max(line.start)..end;
@@ -373,7 +416,7 @@ impl Text {
                     Look::Icon { symbol, color, .. } if part.start == segment.clusters.start => {
                         let icon_left = left - size * ICON_GAP - ICON;
                         let rect = Rect::new(icon_left, baseline + ICON * 0.125 - ICON, ICON, ICON);
-                        canvas.push(Item::Symbol { rect, symbol, color });
+                        letters.push(Item::Symbol { rect, symbol, color });
                         link = Rect::new(icon_left, top, left + width - icon_left, above + below);
                     }
                     _ => {}
@@ -387,7 +430,8 @@ impl Text {
                         inside: None,
                     });
                 }
-                canvas.push(Item::Text { x: left, y: baseline - ascent, line: shaped.into() });
+                pieces.push((letters.len(), clusters[0].start));
+                letters.push(Item::Text { x: left, y: baseline - ascent, line: shaped.into() });
                 if end < segment.clusters.end {
                     // The rest of it is on the next line.
                     break;
@@ -395,7 +439,17 @@ impl Text {
                 current += 1;
                 cursor = None;
             }
+            if leaf.is_some() {
+                let item = canvas.items.len();
+                pieces.iter_mut().for_each(|(piece, _)| *piece += item);
+                let rect = Rect::new(x + shift, top, right - left, above + below);
+                placed.push(TextLine { rect, range: self.bytes(line), pieces, item });
+            }
+            canvas.items.append(&mut letters);
             top += above + below;
+        }
+        if let Some(leaf) = leaf {
+            canvas.passages.push(Passage { leaf, text: Placed::Lines(placed), cut: None });
         }
     }
 }

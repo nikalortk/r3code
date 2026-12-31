@@ -20,15 +20,17 @@ use r3code_core::{
 use super::{
     ThreadView,
     scroll::ScrollBox,
+    selection::Source,
     small, space,
     steps::{EDGE, LABEL, edge, fit, frame, lane, missing, unknown},
 };
 use crate::{
     assets::{Icon, icon},
-    canvas::{Canvas, CanvasElement, CodeLines, Ink, Item},
+    canvas::{Canvas, CanvasElement, CodeLines, Ink, Item, Placed},
     composer,
     document::{Setting, code_lines},
     images::Loaded,
+    selectable::Words,
     text::Type,
     theme::{Fonts, fade, theme},
     ui::{self, grouped},
@@ -46,6 +48,9 @@ const MAX_TEXT: f32 = 320.;
 const MAX_FILE: f32 = 256.;
 const MAX_THOUGHT: f32 = 384.;
 const MAX_IMAGE: f32 = 256.;
+
+/// Every section has this many numbers for the texts in it that can be selected.
+const PARTS: usize = 100;
 
 /// The whole of a step that the timeline only has a part of.
 pub(super) struct Content {
@@ -92,16 +97,16 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let column = self.width;
-        let width = lane(place == Place::InGroup, column).1 - 2. * EDGE;
         if let ItemBody::Reasoning(_) = &work.item.body {
-            let text = self.thought(row, work, is_running, width - LABEL - 2., window, cx);
+            let width = lane(place == Place::InGroup, column).1 - 2. * EDGE - LABEL - 2.;
+            let text = self.thought(row, work, is_running, width, window, cx);
             return Below { left: LABEL, above: 4., padding: 4., margin: 0. }.put(text, place, column);
         }
         if let Some(image) = &work.viewed_image {
             let frame = self.viewed_image(index, row, image, window, cx);
             return Below { left: PANEL, above: 4., padding: 0., margin: 0. }.put(frame, place, column);
         }
-        let width = width - PANEL;
+        let width = panel_width(place, column);
         let (item, is_loading) = self.whole(&work.item);
         let panel = self.panel(work, &item, width, window, cx);
         let status = match (is_loading, detail::is_partial(&item)) {
@@ -123,10 +128,14 @@ impl ThreadView {
         });
         if let Some(command) = &panel.command {
             let output = panel.sections.first().and_then(|section| match section {
-                Section::Text(canvas) => Some(ScrollBox::new(self.scroll(&row.id, 0), canvas.clone(), MAX_TEXT, true)),
+                Section::Text(canvas) => {
+                    let scroll = self.scroll(&row.id, 0);
+                    let output = ScrollBox::new(scroll, canvas.clone(), MAX_TEXT, true);
+                    Some(output.selectable(self.selectable(&row.id, 1)))
+                }
                 _ => None,
             });
-            let content = self.command(index, command, &item.id, output, status, cx);
+            let content = self.command(index, row, command, output, status, cx);
             return Below { left: PANEL, above: 2. + 4., padding: 8., margin: 6. }.put(content, place, column);
         }
         let (below, gap) = match &item.body {
@@ -152,10 +161,11 @@ impl ThreadView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let code = Fonts::get(cx).code.clone();
+        let first = place * PARTS;
         match section {
-            Section::Text(canvas) => {
-                ScrollBox::new(self.scroll(&row.id, place), canvas.clone(), MAX_TEXT, false).into_any_element()
-            }
+            Section::Text(canvas) => ScrollBox::new(self.scroll(&row.id, place), canvas.clone(), MAX_TEXT, false)
+                .selectable(self.selectable(&row.id, first))
+                .into_any_element(),
             Section::File { folder, name, lines, text } => {
                 let edge = fade(theme().border, 0.7);
                 div()
@@ -181,7 +191,10 @@ impl ThreadView {
                                 lines.clone().map(|lines| div().flex_none().text_color(theme().muted).child(lines)),
                             ),
                     )
-                    .child(ScrollBox::new(self.scroll(&row.id, place), text.clone(), MAX_FILE, false))
+                    .child(
+                        ScrollBox::new(self.scroll(&row.id, place), text.clone(), MAX_FILE, false)
+                            .selectable(self.selectable(&row.id, first)),
+                    )
                     .into_any_element()
             }
             Section::Changes { additions, deletions } => {
@@ -209,7 +222,7 @@ impl ThreadView {
                     .items_center()
                     .gap(px(4.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(div().min_w_0().child(title.clone()))
+                    .child(div().min_w_0().child(Words::new(title.clone(), self.selectable(&row.id, first))))
                     .when_some(url.clone(), |line, url| {
                         line.cursor_pointer()
                             .hover(|style| style.underline())
@@ -224,20 +237,30 @@ impl ThreadView {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .child(title)
-                    .children(snippet.clone().map(|snippet| div().text_color(theme().muted).child(snippet)))
+                    .children(snippet.clone().map(|snippet| {
+                        let snippet = Words::new(snippet, self.selectable(&row.id, first + 1));
+                        div().text_color(theme().muted).child(snippet)
+                    }))
                     .into_any_element()
             }
             Section::Answer(Answered { question, answer, files }) => {
-                let text = |text: &str| div().child(SharedString::from(text.to_owned()));
+                let text = |part: usize, text: &str| {
+                    div().child(Words::new(text.to_owned(), self.selectable(&row.id, first + part)))
+                };
                 let has_answer = !answer.is_empty();
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
                     .text_color(theme().muted)
-                    .children(question.as_deref().map(text))
-                    .when(has_answer, |part| part.child(text(answer).pl(px(12.))))
-                    .children(files.iter().map(|name| text(name).text_color(theme().foreground)))
+                    .children(question.as_deref().map(|question| text(0, question)))
+                    .when(has_answer, |part| part.child(text(1, answer).pl(px(12.))))
+                    .children(
+                        files
+                            .iter()
+                            .enumerate()
+                            .map(|(index, name)| text(2 + index, name).text_color(theme().foreground)),
+                    )
                     .into_any_element()
             }
         }
@@ -313,15 +336,7 @@ impl ThreadView {
             _ if is_loading => return small("Loading output…", theme().muted).italic().into_any_element(),
             _ => return small("Output is no longer available.", theme().muted).italic().into_any_element(),
         };
-        let known = self.thoughts.get(&item.id);
-        let document = match known.filter(|document| *document.source() == text) {
-            Some(document) => document.clone(),
-            None => {
-                let document = Rc::new(Document::parse(&text, Flavor::Thought, known.map(|document| &**document)));
-                self.thoughts.insert(item.id.clone(), document.clone());
-                document
-            }
-        };
+        let document = self.thought_document(&item.id, &text);
         let canvas = self.canvas(
             &row.id,
             &document.blocks,
@@ -329,7 +344,65 @@ impl ThreadView {
             window,
             cx,
         );
-        ScrollBox::new(self.scroll(&row.id, 0), canvas, MAX_THOUGHT - 8., is_running).into_any_element()
+        ScrollBox::new(self.scroll(&row.id, 0), canvas, MAX_THOUGHT - 8., is_running)
+            .selectable(self.selectable(&row.id, 0))
+            .into_any_element()
+    }
+
+    fn thought_document(&mut self, item: &Id, text: &Arc<str>) -> Rc<Document> {
+        let known = self.thoughts.get(item);
+        if let Some(document) = known.filter(|document| document.source() == text) {
+            return document.clone();
+        }
+        let document = Rc::new(Document::parse(text, Flavor::Thought, known.map(|document| &**document)));
+        self.thoughts.insert(item.clone(), document.clone());
+        document
+    }
+
+    /// The texts in a step's details that can be selected, as far as they are here.
+    pub(super) fn detail_sources(
+        &mut self,
+        work: &Work,
+        place: Place,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(usize, Source)> {
+        let whole = self.contents.get(&work.item.id).and_then(|content| content.item.clone());
+        let item = whole.filter(|_| detail::is_partial(&work.item)).unwrap_or_else(|| work.item.clone());
+        if let ItemBody::Reasoning(reasoning) = &item.body {
+            let document = self.thought_document(&item.id, &reasoning.text);
+            return vec![(0, Source::Blocks(document.blocks.clone()))];
+        }
+        if work.viewed_image.is_some() {
+            return Vec::new();
+        }
+        let panel = self.panel(work, &item, panel_width(place, self.width), window, cx);
+        let mut sources = Vec::new();
+        if let Some(command) = &panel.command {
+            sources.push((0, code_in(&command.text)));
+            if let Some(Section::Text(output)) = panel.sections.first() {
+                sources.push((1, code_in(output)));
+            }
+            return sources;
+        }
+        for (index, section) in panel.sections.iter().enumerate() {
+            let first = index * PARTS;
+            match section {
+                Section::Text(text) | Section::File { text, .. } => sources.push((first, code_in(text))),
+                Section::Changes { .. } => {}
+                Section::Link { title, snippet, .. } => {
+                    sources.push((first, Source::text(title)));
+                    sources.extend(snippet.iter().map(|snippet| (first + 1, Source::text(snippet))));
+                }
+                Section::Answer(Answered { question, answer, files }) => {
+                    sources.extend(question.iter().map(|question| (first, Source::text(question))));
+                    sources.push((first + 1, Source::text(answer)));
+                    let files = files.iter().enumerate();
+                    sources.extend(files.map(|(index, name)| (first + 2 + index, Source::text(name))));
+                }
+            }
+        }
+        sources
     }
 
     fn viewed_image(
@@ -369,13 +442,13 @@ impl ThreadView {
     fn command(
         &self,
         index: usize,
+        row: &Row,
         command: &Typed,
-        item: &Id,
         output: Option<ScrollBox>,
         status: Option<Div>,
         cx: &Context<Self>,
     ) -> Div {
-        let toggle = Toggle::Command(item.clone());
+        let toggle = Toggle::Command(row.id.owner.clone());
         let is_open = self.open.contains(&toggle);
         let has_output = output.is_some() || status.is_some();
         let text = command.short.as_ref().filter(|_| !is_open).unwrap_or(&command.text);
@@ -408,7 +481,7 @@ impl ThreadView {
                     .items_start()
                     .flex_1()
                     .min_w_0()
-                    .child(CanvasElement::new(text.clone()))
+                    .child(CanvasElement::new(text.clone()).selectable(self.selectable(&row.id, 0)))
                     .children(button),
             )
             .children(command.exit_code.map(|code| {
@@ -441,6 +514,23 @@ impl ThreadView {
             .child(typed)
             .when(has_output, |frame| frame.child(printed))
     }
+}
+
+/// The room for a step's details in a column.
+fn panel_width(place: Place, column: f32) -> f32 {
+    lane(place == Place::InGroup, column).1 - 2. * EDGE - PANEL
+}
+
+/// The code that can be selected in a canvas.
+fn code_in(canvas: &Canvas) -> Source {
+    let code = canvas.passages.first().and_then(|passage| match &passage.text {
+        Placed::Code(item) => canvas.items.get(*item),
+        Placed::Lines(_) => None,
+    });
+    Source::Text(match code {
+        Some(Item::Code { code, .. }) => code.code.clone(),
+        _ => Arc::default(),
+    })
 }
 
 /// Whether an empty step should say that there was no output.
@@ -543,6 +633,13 @@ fn cut(code: &str, lines: &[Range<usize>], columns: usize) -> (String, Vec<Range
     (text, lines)
 }
 
+/// Code by itself.
+fn code_canvas(code: CodeLines) -> Canvas {
+    let mut canvas = Canvas { width: code.width, height: code.height(), ..Canvas::default() };
+    canvas.push_code(0, 0., 0., code);
+    canvas
+}
+
 struct Layout<'a> {
     window: &'a Window,
     fonts: &'a Fonts,
@@ -551,8 +648,7 @@ struct Layout<'a> {
 impl Layout<'_> {
     fn lines(&self, (code, ink): (Arc<str>, Ink), width: f32, line_height: f32) -> Canvas {
         let lines = code_lines(&code, width, CODE_SIZE, self.window, self.fonts);
-        let code = CodeLines::new(code, ink, CODE_SIZE, line_height, lines);
-        Canvas { width, height: code.height(), items: vec![Item::Code { x: 0., y: 0., code }], ..Canvas::default() }
+        code_canvas(CodeLines::new(code, ink, CODE_SIZE, line_height, lines, width))
     }
 
     fn command(&self, command: &CommandLine, width: f32) -> Typed {
@@ -565,19 +661,17 @@ impl Layout<'_> {
         let code = code_of(&block);
         let lines = code_lines(&code, width, CODE_SIZE, self.window, self.fonts);
         let canvas = |code: Arc<str>, lines: Vec<Range<usize>>| {
-            let code = CodeLines::new(code, Ink::Language(block.clone()), CODE_SIZE, COMMAND_LINE, lines);
-            Rc::new(Canvas {
-                width,
-                height: code.height(),
-                items: vec![Item::Code { x: 0., y: 0., code }],
-                ..Canvas::default()
-            })
+            let ink = Ink::Language(block.clone());
+            code_canvas(CodeLines::new(code, ink, CODE_SIZE, COMMAND_LINE, lines, width))
         };
         let short = (lines.len() > COMMAND_LINES).then(|| {
             let (text, lines) = cut(&code, &lines[..COMMAND_LINES], (width / advance) as usize);
-            canvas(text.into(), lines)
+            let kept = text.len() - '…'.len_utf8();
+            let mut short = canvas(text.into(), lines);
+            short.passages.iter_mut().for_each(|passage| passage.cut = Some(kept));
+            Rc::new(short)
         });
-        Typed { exit_code: command.exit_code, text: canvas(code.clone(), lines), short }
+        Typed { exit_code: command.exit_code, text: Rc::new(canvas(code.clone(), lines)), short }
     }
 
     /// What a tool was called with. Takes the arguments out of the list.
@@ -614,16 +708,16 @@ impl Layout<'_> {
         let gutter = if digits == 0 { 0. } else { digits as f32 * self.advance() + GAP };
         let inside = width - 2. - 2. * PADDING.0 - gutter;
         let lines = code_lines(&code, inside, CODE_SIZE, self.window, self.fonts);
-        let mut items = Vec::new();
+        let mut canvas = Canvas { width: width - 2., ..Canvas::default() };
         if let Some(first) = file.first_line {
             let (text, numbers) = numbers(&code, &lines, first, digits);
             let ink = Ink::Plain(fade(theme().muted, 0.8));
-            let code = CodeLines::new(text.into(), ink, CODE_SIZE, LINE_HEIGHT, numbers);
-            items.push(Item::Code { x: PADDING.0, y: PADDING.1, code });
+            let code = CodeLines::new(text.into(), ink, CODE_SIZE, LINE_HEIGHT, numbers, gutter);
+            canvas.push(Item::Code { x: PADDING.0, y: PADDING.1, code });
         }
-        let code = CodeLines::new(code, ink, CODE_SIZE, LINE_HEIGHT, lines);
-        let height = code.height() + 2. * PADDING.1;
-        items.push(Item::Code { x: PADDING.0 + gutter, y: PADDING.1, code });
+        let code = CodeLines::new(code, ink, CODE_SIZE, LINE_HEIGHT, lines, inside);
+        canvas.height = code.height() + 2. * PADDING.1;
+        canvas.push_code(0, PADDING.0 + gutter, PADDING.1, code);
         let (folder, name) = file.path.rsplit_once('/').map_or(("", &*file.path), |(folder, name)| (folder, name));
         Section::File {
             folder: if folder.is_empty() { "".into() } else { format!("{folder}/").into() },
@@ -631,7 +725,7 @@ impl Layout<'_> {
             lines: file.first_line.zip(last).map(|(first, last)| {
                 if first == last { format!("L{first}").into() } else { format!("L{first}-{last}").into() }
             }),
-            text: Rc::new(Canvas { width: width - 2., height, items, ..Canvas::default() }),
+            text: Rc::new(canvas),
         }
     }
 

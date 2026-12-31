@@ -75,7 +75,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_folded = matches!(prompt.author, Author::Automation | Author::Agent(_));
+        let is_folded = prompt.is_folded();
         let has_text = is_folded || !prompt.document.blocks.is_empty();
         let has_media = !prompt.images.is_empty() || !prompt.files.is_empty();
         let mut column = div().id(("prompt", index)).group(GROUP).flex().flex_col().items_end().gap(px(4.));
@@ -134,7 +134,7 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> Div {
         let canvas = self.prompt_text(row, prompt, window, cx);
-        let text = CanvasElement::new(canvas.clone());
+        let text = CanvasElement::new(canvas.clone()).selectable(self.selectable(&row.id, 0));
         let bubble = bubble.p(px(PADDING));
         if canvas.height < LONG {
             return bubble.child(text);
@@ -208,7 +208,8 @@ impl ThreadView {
             return bubble.child(line);
         }
         let canvas = self.prompt_text(row, prompt, window, cx);
-        let text = ScrollBox::new(self.scroll(&row.id, 0), canvas, MAX_FOLDED - PADDING, false);
+        let text = ScrollBox::new(self.scroll(&row.id, 0), canvas, MAX_FOLDED - PADDING, false)
+            .selectable(self.selectable(&row.id, 0));
         bubble.w(px(self.prompt_width())).child(line).child(div().px(px(PADDING)).pb(px(PADDING)).child(text))
     }
 
