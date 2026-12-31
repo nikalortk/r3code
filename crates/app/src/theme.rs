@@ -50,6 +50,8 @@ pub struct Theme {
     /// The line between two parts of a text.
     pub rule: Hsla,
     pub link: Hsla,
+    /// Of what is chosen, and of places to drop files.
+    pub primary: Hsla,
     pub selection: Hsla,
     pub scroll_thumb: Hsla,
 
@@ -108,11 +110,15 @@ pub struct Theme {
     pub stop: Hsla,
     pub notice: Hsla,
     pub notice_edge: Hsla,
+    /// Of notices about something that did not work.
+    pub problem: Hsla,
+    pub problem_edge: Hsla,
 
     /// Of cards that are above the thread.
     pub popover: Hsla,
     pub popover_edge: Hsla,
     pub popover_shadow: Hsla,
+    pub dialog_shadow: Hsla,
     /// Behind the beginning of a prompt, next to its mark.
     pub preview: Hsla,
 
@@ -353,6 +359,9 @@ impl Theme {
         // A role that the theme gives its own colour, or what T3 Code's own look has there.
         let role = |role: Role, stock: Color| palette.map_or(stock, |palette| palette[role]);
 
+        let primary =
+            if is_dark { Color::hex(0x346bf1) } else { Oklch { lightness: 0.488, chroma: 0.217, hue: 264. }.color() };
+
         // Code is on the same surface as everything else, unless a theme has one for it.
         let code = match palette {
             Some(_) => tokens.output,
@@ -428,6 +437,7 @@ impl Theme {
             plan: on_background(tokens.card, 0.7).into_hsla(),
             rule: if is_dark { tokens.muted_text } else { tokens.border }.into_hsla(),
             link: by(0x51a2ff, 0x1447e6).into_hsla(),
+            primary: role(Role::MessageAction, primary).into_hsla(),
             // Browsers have this one, and themes may replace it.
             selection: selection.unwrap_or(shown(Color::hex(0x0041c6), if is_dark { 0.8 } else { 0.25 })).into_hsla(),
             scroll_thumb: scroll_thumb.unwrap_or(shown(by(0xffffff, 0x18181b), 0.2)).into_hsla(),
@@ -483,10 +493,13 @@ impl Theme {
             stop: composer.mix(tokens.error, 0.9).into_hsla(),
             notice: composer.mix(tokens.warning, 0.08).into_hsla(),
             notice_edge: composer.mix(tokens.warning, 0.28).into_hsla(),
+            problem: composer.mix(tokens.error, 0.08).into_hsla(),
+            problem_edge: composer.mix(tokens.error, 0.32).into_hsla(),
 
             popover: popover.into_hsla(),
             popover_edge: shown(tokens.foreground, 0.1).into_hsla(),
             popover_shadow: shown(Color::BLACK, if is_dark { 0.25 } else { 0.1 }).into_hsla(),
+            dialog_shadow: shown(Color::BLACK, if is_dark { 0.6 } else { 0.25 }).into_hsla(),
             preview: tokens.popover.over(tokens.background).into_hsla(),
 
             header: role(Role::Toolbar, tokens.background).into_hsla(),

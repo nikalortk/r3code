@@ -15,11 +15,13 @@ All your coding agents in one native app that opens instantly and barely touches
 
 R3 Code connects to the T3 Code on your computer and shows its threads live: prompts, replies, code, images, plans, questions, and everything your agents do in between.
 
+Start a thread with the button next to the search, or with Ctrl+N. Choose a project and a model, then write your prompt. The paperclip attaches pictures and documents, and so do pasting and dropping them. Click an attached picture to see it in full, and the cross to remove it. Prompts to threads that are already there work the same way, even while the agent is busy.
+
 Click a picture in a reply or among an agent's steps to open it. Click it again to zoom in, or use Ctrl and the wheel, and drag it around. The arrow keys go to the next one, and Escape closes it.
 
 It looks like your T3 Code, too: see [Themes](#themes).
 
-For now it only reads. You can't send prompts or change anything yet, so buttons for that do nothing.
+Much is still missing: you can't answer an agent's questions, stop it, or draw on pictures yet, and new threads take their branch and permissions from T3 Code's settings. Buttons for such things are there, but do nothing.
 
 ## Run it
 
@@ -29,7 +31,7 @@ You need [Rust](https://rustup.rs) 1.95 or newer and a running [T3 Code](https:/
 cargo run --release
 ```
 
-On its first start, R3 Code asks T3 Code for a read-only session and keeps it in `~/.config/r3code/sessions`. `t3 auth session list` shows it, and `t3 auth session revoke <id>` ends it.
+On its first start, R3 Code asks T3 Code for a session that can read and send prompts, and keeps it in `~/.config/r3code/sessions`. `t3 auth session list` shows it, and `t3 auth session revoke <id>` ends it.
 
 | Variable | Meaning |
 | --- | --- |

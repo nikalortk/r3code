@@ -929,10 +929,12 @@ fn find_address(text: &str, from: usize) -> Option<Range<usize>> {
 }
 
 impl RichText {
+    /// Text without any styles, as it is. Prompts are written in it, where a space at the end has to
+    /// show right away.
     pub fn plain(text: &str) -> Self {
         let mut builder = TextBuilder::default();
         builder.push(text, Style::default());
-        builder.finish()
+        Self { text: builder.text.into(), spans: builder.spans, links: builder.links }
     }
 
     /// Where a span leads, or nothing.
@@ -1217,6 +1219,15 @@ mod tests {
         let first = code("x\n\n```sh\nls\n", None);
         assert!(!highlight(&first));
         assert!(highlight(&code("x\n\n```sh\nls\ncd", Some(&first))));
+    }
+
+    #[test]
+    fn plain_text_keeps_spaces_at_its_end() {
+        for text in ["", " ", "a ", "a b  ", "a\t"] {
+            let rich = RichText::plain(text);
+            assert_eq!(&*rich.text, text);
+            assert_eq!(rich.spans.last().map_or(0, |span| span.end), text.len());
+        }
     }
 
     #[test]

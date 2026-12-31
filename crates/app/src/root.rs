@@ -1,14 +1,17 @@
 //! The window: the sidebar and either a thread or the page that starts one.
 
-use std::{sync::Arc, time::Duration};
+mod drafts;
+
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
-    AnyView, App, AppContext, Context, DismissEvent, Div, Entity, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, div, prelude::FluentBuilder, px,
+    AnyElement, AnyView, App, AppContext, Context, DismissEvent, Div, DragMoveEvent, Entity, ExternalPaths, FontWeight,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, actions, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
-    client::{Changes, Client, Command, Connection, Update, Updates},
-    model::{Environment, Id, Project, ThreadShell},
+    client::{Changes, Checkout, Client, Command, Connection, Update, Updates},
+    model::{Environment, Id, ModelSelection, Project, ThreadShell},
     models::Models,
     raster,
     shell::Shell,
@@ -17,17 +20,21 @@ use r3code_core::{
 };
 use rustc_hash::FxHashMap;
 
+use self::drafts::Draft;
 use crate::{
     art::Artwork,
-    composer::{self, Action, Model, composer},
+    assets::{Icon, icon},
+    composer::{self, Action, Content, Model, OnPress, Press, Tone, composer},
     details,
-    editor::Editor,
+    editor::{Editor, EditorEvent},
     header::{self, header},
     images::{Images, Picture},
-    landing::landing,
+    landing::{Place, landing},
     look::Look,
+    model_picker::{self, Chosen, ModelPicker},
+    project_picker::{Picked, ProjectPicker},
     sidebar::{self, DraftCard, SidebarEvent, SidebarView},
-    theme::{Fonts, theme},
+    theme::{Fonts, fade, theme},
     thread::{COMPOSER_MARGIN, ThreadView},
     ui,
     viewer::{Gallery, Viewer},
@@ -35,6 +42,24 @@ use crate::{
 
 /// Most connections are back before anyone needs to know that they were gone.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// Between a popup and what it belongs to, or the window's edge.
+const POPUP_GAP: f32 = 8.;
+
+actions!(root, [NewThread, NewThreadWithoutProject, ChooseModel]);
+
+/// T3 Code's shortcuts.
+pub fn bind_keys(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    let [new, new_too, without, model] = ["cmd-n", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m"];
+    #[cfg(not(target_os = "macos"))]
+    let [new, new_too, without, model] = ["ctrl-n", "ctrl-shift-o", "ctrl-alt-n", "ctrl-shift-m"];
+    cx.bind_keys([
+        KeyBinding::new(new, NewThread, None),
+        KeyBinding::new(new_too, NewThread, None),
+        KeyBinding::new(without, NewThreadWithoutProject, None),
+        KeyBinding::new(model, ChooseModel, None),
+    ]);
+}
 
 /// A connection that is gone.
 struct Offline {
@@ -43,13 +68,23 @@ struct Offline {
     _wait: Task<()>,
 }
 
+/// What is open on top of everything else.
+#[derive(Clone)]
+enum Overlay {
+    /// Pictures of a thread or a prompt.
+    Viewer(Entity<Viewer>),
+    Projects(Entity<ProjectPicker>),
+    Models(Entity<ModelPicker>),
+}
+
 pub struct Root {
     client: Client,
     images: Entity<Images>,
     sidebar: Entity<SidebarView>,
     thread: Entity<ThreadView>,
-    /// A picture of the thread that was opened.
-    viewer: Option<Entity<Viewer>>,
+    overlay: Option<Overlay>,
+    /// Whether files are being dragged over the page.
+    awaits_drop: bool,
     shell: Arc<Shell>,
     environment: Option<Arc<Environment>>,
     models: Arc<Models>,
@@ -57,9 +92,21 @@ pub struct Root {
     /// The open thread. Without one, there is the page for a new thread.
     open: Option<Id>,
     /// What is being written to each thread, and to the new one.
-    editors: FxHashMap<Option<Id>, Entity<Editor>>,
-    /// The new thread gets the project and model of this one.
+    drafts: FxHashMap<Option<Id>, Draft>,
+    /// The new thread gets the project and model of this one, unless the user picks others.
     example: Option<Arc<ThreadShell>>,
+    /// The project that the user picked for the new thread.
+    new_project: Option<Id>,
+    /// Whether the new thread will have no project, once the server has made room for it.
+    awaits_scratch: bool,
+    /// The model of the last prompt that was sent.
+    last_model: Option<ModelSelection>,
+    /// What new threads can start from, by the project's folder.
+    checkouts: FxHashMap<Arc<str>, Checkout>,
+    /// The folder that was asked about last.
+    asked_checkout: Option<Arc<str>>,
+    /// Whether to send the prompt as soon as everything about the new thread is known.
+    is_eager: bool,
     /// What changed in the folders of the threads that were open so far.
     changes: FxHashMap<Arc<str>, Changes>,
     /// The folder whose changes were asked for last, and when the latest run in it had ended.
@@ -88,6 +135,7 @@ impl Root {
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
             SidebarEvent::Open(id) => this.open(Some(id.clone()), window, cx),
             SidebarEvent::OpenDraft => this.open(None, window, cx),
+            SidebarEvent::NewThread => this.pick_project(window, cx),
         })
         .detach();
         cx.subscribe_in(&thread, window, |this, _, gallery: &Gallery, window, cx| this.view(gallery, window, cx))
@@ -123,14 +171,21 @@ impl Root {
             images,
             sidebar,
             thread,
-            viewer: None,
+            overlay: None,
+            awaits_drop: false,
             shell: Arc::default(),
             environment: None,
             models: Arc::default(),
             offline: None,
             open: None,
-            editors: FxHashMap::default(),
+            drafts: FxHashMap::default(),
             example: None,
+            new_project: None,
+            awaits_scratch: false,
+            last_model: None,
+            checkouts: FxHashMap::default(),
+            asked_checkout: None,
+            is_eager: false,
             changes: FxHashMap::default(),
             asked: None,
             column: Column::default(),
@@ -180,6 +235,7 @@ impl Root {
                     self.example = written_last(&self.shell).cloned();
                 }
                 self.follow_shell(cx);
+                self.follow_project();
             }
             Update::Thread(update) => self.thread.update(cx, |thread, cx| thread.update(update, cx)),
             Update::Image(request, pixels) => {
@@ -191,7 +247,17 @@ impl Root {
                     None => self.changes.remove(&folder),
                 };
             }
-            Update::Models(models) => self.models = models,
+            Update::Models(models) => {
+                if let Some(Overlay::Models(picker)) = &self.overlay {
+                    picker.update(cx, |picker, cx| picker.set_models(models.clone(), cx));
+                }
+                self.models = models;
+                self.send_if_ready(window, cx);
+            }
+            Update::Uploaded { id, result } => self.uploaded(&id, result),
+            Update::Sent { prompt, result } => self.sent(&prompt, result, window, cx),
+            Update::Checkout { folder, checkout } => self.set_checkout(folder, checkout, window, cx),
+            Update::Scratch(project) => self.set_scratch(project, cx),
             Update::Item { item, content, .. } => {
                 self.thread.update(cx, |thread, cx| thread.set_content(&item, content, cx))
             }
@@ -238,23 +304,32 @@ impl Root {
 
     fn fit_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = composer::text_width(self.column.width);
-        self.editor().clone().update(cx, |editor, cx| editor.set_width(width, window, cx));
+        self.draft().editor.clone().update(cx, |editor, cx| editor.set_width(width, window, cx));
         self.fit_composer(cx);
     }
 
     /// Tells the open thread how much room the composer needs.
     fn fit_composer(&mut self, cx: &mut Context<Self>) {
-        let notice = if self.offline.as_ref().is_some_and(|offline| offline.is_shown) { composer::NOTICE } else { 0. };
-        let height = composer::height(self.editor().read(cx)) + notice;
+        let is_offline = self.offline.as_ref().is_some_and(|offline| offline.is_shown);
+        let notice = if is_offline || self.draft().problem.is_some() { composer::NOTICE } else { 0. };
+        let height = self.composer_height(cx) + notice;
         self.thread.update(cx, |thread, cx| thread.set_composer(height, cx));
     }
 
-    fn editor(&self) -> &Entity<Editor> {
-        &self.editors[&self.open]
+    fn composer_height(&self, cx: &App) -> f32 {
+        let Draft { editor, files, .. } = self.draft();
+        composer::height(self.column.width, editor.read(cx), files)
     }
 
-    /// Says that the connection is gone.
-    fn notice(&self) -> Option<Div> {
+    /// Says what went wrong, or that the connection is gone.
+    fn notice(&self, on_press: &OnPress) -> Option<Div> {
+        if let Some(problem) = &self.draft().problem {
+            let on_press = on_press.clone();
+            let dismiss = composer::notice_button("dismiss", "Dismiss")
+                .on_click(move |_, window, cx| on_press(&Press::Dismiss, window, cx));
+            let (title, reason) = (problem.title.into(), problem.reason.clone());
+            return Some(composer::notice(self.column.width, Tone::Problem, title, reason, dismiss));
+        }
         let offline = self.offline.as_ref().filter(|offline| offline.is_shown)?;
         let title = match &self.environment {
             Some(environment) => format!("{} is reconnecting", environment.label).into(),
@@ -263,15 +338,16 @@ impl Root {
         let client = self.client.clone();
         let retry =
             composer::notice_button("reconnect", "Retry now").on_click(move |_, _, _| client.send(Command::Reconnect));
-        Some(composer::notice(self.column.width, title, offline.reason.clone(), retry))
+        Some(composer::notice(self.column.width, Tone::Offline, title, offline.reason.clone(), retry))
     }
 
     fn open(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_eager = false;
         // What is already open stays as it is. The client would not send it again.
         if self.open == id
-            && let Some(editor) = self.editors.get(&id)
+            && let Some(draft) = self.drafts.get(&id)
         {
-            editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
+            draft.editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
             return;
         }
         self.client.send(Command::Open(id.clone()));
@@ -281,41 +357,118 @@ impl Root {
         self.open_editor(window, cx);
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_open(self.open.clone(), window, cx));
         self.follow_shell(cx);
+        self.follow_project();
         cx.notify();
     }
 
     fn view(&mut self, gallery: &Gallery, window: &mut Window, cx: &mut Context<Self>) {
         let viewer = cx.new(|cx| Viewer::new(self.images.clone(), gallery.clone(), window, cx));
-        cx.subscribe_in(&viewer, window, |this, _, _: &DismissEvent, window, cx| {
-            this.viewer = None;
-            this.editor().clone().update(cx, |editor, cx| editor.focus(window, cx));
-            cx.notify();
+        cx.subscribe_in(&viewer, window, Self::dismiss).detach();
+        self.show_overlay(Overlay::Viewer(viewer), cx);
+    }
+
+    fn show_overlay(&mut self, overlay: Overlay, cx: &mut Context<Self>) {
+        self.overlay = Some(overlay);
+        cx.notify();
+    }
+
+    fn dismiss<T: 'static>(&mut self, _: &Entity<T>, _: &DismissEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlay(window, cx);
+    }
+
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        self.draft().editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Asks which project a new thread is for.
+    fn pick_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let thread = self.open.as_ref().and_then(|id| self.shell.thread(id));
+        let current = match thread {
+            Some(thread) => self.project_of(thread),
+            None => self.project(),
+        };
+        let current = current.map(|project| project.id.clone());
+        let computer = self.environment.as_ref().map(|_| "Local".into());
+        let (images, shell, models) = (self.images.clone(), self.shell.clone(), self.models.clone());
+        let picker = cx.new(|cx| ProjectPicker::new(images, computer, &shell, &models, current, window, cx));
+        cx.subscribe_in(&picker, window, Self::dismiss).detach();
+        cx.subscribe_in(&picker, window, |this, _, Picked(project), window, cx| {
+            this.close_overlay(window, cx);
+            this.start_in(project.clone(), window, cx);
         })
         .detach();
-        self.viewer = Some(viewer);
-        cx.notify();
+        self.show_overlay(Overlay::Projects(picker), cx);
+    }
+
+    fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (models, model, access) = (self.models.clone(), self.model(), self.access());
+        let picker = cx.new(|cx| ModelPicker::new(models, model, access, window, cx));
+        cx.subscribe_in(&picker, window, Self::dismiss).detach();
+        cx.subscribe(&picker, |this, _, Chosen(model), cx| this.set_model(model.clone(), cx)).detach();
+        self.show_overlay(Overlay::Models(picker), cx);
+    }
+
+    /// What is on top of everything else, in its place. `top` is where the composer begins.
+    fn overlay(&self, top: f32, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+        let picker = match self.overlay.clone()? {
+            Overlay::Viewer(viewer) => return Some(viewer.into_any_element()),
+            Overlay::Projects(picker) => return Some(picker.into_any_element()),
+            Overlay::Models(picker) => picker,
+        };
+        let sidebar = f32::from(sidebar::width(window));
+        let viewport = window.viewport_size();
+        let right = sidebar + self.column.left + self.column.width - composer::MODEL_RIGHT;
+        // In a narrow window it covers some of the sidebar instead of being cut off.
+        let furthest = f32::from(viewport.width) - model_picker::WIDTH - POPUP_GAP;
+        let left = (right - model_picker::WIDTH).max(sidebar + POPUP_GAP).min(furthest);
+        // It is above the composer. In a low window it moves down over it instead of getting smaller.
+        let height = model_picker::HEIGHT.min(f32::from(viewport.height) - 2. * POPUP_GAP);
+        let place = div()
+            .absolute()
+            .left(px(left))
+            .top(px((top - POPUP_GAP - height).max(POPUP_GAP)))
+            .w(px(model_picker::WIDTH))
+            .h(px(height));
+        let close = cx.listener(|this, _, window, cx| this.close_overlay(window, cx));
+        let behind = div().absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, close);
+        let place = place.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        Some(behind.child(place.child(picker)).into_any_element())
     }
 
     /// Goes on with what was already written to the open thread.
     fn open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editors.retain(|_, editor| !editor.read(cx).draft().is_blank());
-        let draft = self.editors.get(&None).map(|editor| {
-            let project = self.example.as_ref().and_then(|thread| self.project_of(thread)).cloned();
-            let text = editor.read(cx).draft().text().trim().lines().next().unwrap_or_default();
-            DraftCard { project, text: SharedString::new(text) }
-        });
-        if draft.is_none() {
+        self.drafts.retain(|_, draft| draft.is_needed(cx));
+        if !self.drafts.contains_key(&None) {
             self.example = written_last(&self.shell).cloned();
         }
-        let unsent = self.editors.keys().flatten().cloned().collect();
-        self.sidebar.update(cx, |sidebar, _| sidebar.set_drafts(draft, unsent));
-        if !self.editors.contains_key(&self.open) {
+        self.tell_sidebar(cx);
+        if !self.drafts.contains_key(&self.open) {
             let editor = cx.new(|cx| Editor::new(window, cx));
             cx.observe(&editor, |this, _, cx| this.fit_composer(cx)).detach();
-            self.editors.insert(self.open.clone(), editor);
+            cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
+                EditorEvent::Submit => this.submit(window, cx),
+                EditorEvent::Files(files) => this.attach_pasted(files.clone(), cx),
+            })
+            .detach();
+            self.drafts.insert(self.open.clone(), Draft::new(editor));
         }
-        self.editor().clone().update(cx, |editor, cx| editor.focus(window, cx));
+        self.draft().editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
         self.fit_editor(window, cx);
+    }
+
+    /// Lists what is not sent yet in the sidebar.
+    fn tell_sidebar(&self, cx: &mut Context<Self>) {
+        let draft = self.drafts.get(&None).filter(|draft| !draft.is_blank(cx)).map(|draft| {
+            let project = self.project().cloned();
+            let text = draft.editor.read(cx).draft().text().trim().lines().next().unwrap_or_default();
+            let file = || draft.files.first().map(|attached| ui::shared(&attached.file.name)).unwrap_or_default();
+            DraftCard { project, text: if text.is_empty() { file() } else { SharedString::new(text) } }
+        });
+        let written = self.drafts.iter().filter(|(_, draft)| !draft.is_blank(cx));
+        let unsent = written.filter_map(|(thread, _)| thread.clone()).collect();
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_drafts(draft, unsent, cx));
     }
 
     /// Tells the open thread what the list of threads knows about it.
@@ -343,8 +496,8 @@ impl Root {
         self.art_scale = None;
         self.images.update(cx, |images, _| images.forget_monograms(window));
         self.thread.update(cx, |thread, cx| thread.lay_out_again(cx));
-        for editor in self.editors.values() {
-            editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
+        for draft in self.drafts.values() {
+            draft.editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
         }
         self.fit_composer(cx);
         cx.refresh_windows();
@@ -384,19 +537,38 @@ impl Root {
         self.shell.project(thread.project_id.as_deref()?)
     }
 
-    fn composer(&self, model: &Model, action: Action, window: &Window, cx: &App) -> Div {
-        let editor = self.editor();
-        let action = if editor.read(cx).draft().is_blank() { action } else { action.with_text() };
-        composer(self.column.width, editor, model, action, self.sky.as_ref(), self.notice(), window, cx)
+    fn composer(&self, action: Action, on_press: &OnPress, window: &Window, cx: &mut App) -> Div {
+        let draft = self.draft();
+        let model = self.model().map(|model| Model::of(&model, &self.models)).unwrap_or_default();
+        let content = Content {
+            editor: &draft.editor,
+            files: &draft.files,
+            model,
+            action: if draft.is_blank(cx) { action } else { action.with_text() },
+            is_sending: draft.sending.is_some() || self.is_eager,
+            awaits_drop: self.awaits_drop,
+            sky: self.sky.as_ref(),
+            notice: self.notice(on_press),
+        };
+        composer(self.column.width, content, &self.images, on_press, window, cx)
     }
 
-    fn thread_page(&self, page: Div, id: &Id, window: &Window, cx: &mut Context<Self>) -> Div {
+    /// Returns the page, and where the composer begins in the window.
+    fn thread_page(
+        &self,
+        page: Div,
+        id: &Id,
+        on_press: &OnPress,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, f32) {
         let shell = self.shell.thread(id);
         let project = shell.and_then(|thread| self.project_of(thread));
         let title = shell.map(|thread| ui::shared(&thread.title)).unwrap_or_default();
-        let model = shell.map(|thread| Model::of(thread, &self.models)).unwrap_or_default();
-        let composer = self.composer(&model, self.thread.read(cx).action(), window, cx);
-        page.child(header(project, title, self.column.has_card, &self.images, window, cx))
+        let composer = self.composer(self.thread.read(cx).action(), on_press, window, cx);
+        let top = f32::from(window.viewport_size().height) - COMPOSER_MARGIN - self.composer_height(cx);
+        let page = page
+            .child(header(project, title, self.column.has_card, &self.images, window, cx))
             .child(div().absolute().top(px(header::HEIGHT)).bottom_0().left_0().right_0().child(kept(&self.thread)))
             .child(composer.absolute().left(px(self.column.left)).bottom(px(COMPOSER_MARGIN)))
             .when_some(shell.filter(|_| self.column.has_card), |page, thread| {
@@ -409,17 +581,27 @@ impl Root {
                     changes,
                     Fonts::get(cx),
                 ))
-            })
+            });
+        (page, top)
     }
 
-    fn landing_page(&self, page: Div, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn landing_page(&self, page: Div, on_press: &OnPress, window: &Window, cx: &mut Context<Self>) -> (Div, f32) {
         let Column { left, width, has_card } = self.column;
-        let project = self.example.as_ref().and_then(|thread| self.project_of(thread));
-        let model = self.example.as_ref().map(|thread| Model::of(thread, &self.models)).unwrap_or_default();
-        let landing = landing(width, project, self.composer(&model, Action::Idle, window, cx), window, Fonts::get(cx));
-        page.child(landing.left(px(left)))
+        let place = match self.project() {
+            Some(project) if self.models.is_scratch(project) => Place::Scratch,
+            Some(project) => Place::Project(project),
+            None if self.shell.projects.is_empty() => Place::Unknown,
+            None => Place::Undecided,
+        };
+        let project = if let Place::Project(project) = &place { Some(*project) } else { None };
+        let settings = self.settings();
+        let composer = self.composer(Action::Idle, on_press, window, cx);
+        let (landing, top) = landing(width, &place, composer, settings.clone(), on_press, window, Fonts::get(cx));
+        let page = page
+            .child(landing.left(px(left)))
             .child(header(project, "New thread".into(), has_card, &self.images, window, cx))
-            .when(has_card, |page| page.child(details::new_thread_card(self.environment.as_ref())))
+            .when(has_card, |page| page.child(details::new_thread_card(self.environment.as_ref(), &settings)));
+        (page, top)
     }
 }
 
@@ -429,11 +611,33 @@ impl Render for Root {
         if self.art_scale != Some(scale) {
             self.draw_art(scale, window, cx);
         }
-        let page = div().relative().flex_1().h_full().min_w_0().overflow_hidden();
-        let page = match &self.open {
-            Some(id) => self.thread_page(page, &id.clone(), window, cx),
-            None => self.landing_page(page, window, cx),
+        let on_press: OnPress = Rc::new(cx.listener(|this, press: &Press, window, cx| this.press(press, window, cx)));
+        // Files that leave the window are not reported as a move.
+        self.awaits_drop &= cx.has_active_drag();
+        let page = div()
+            .id("page")
+            .relative()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .overflow_hidden()
+            .on_drag_move(cx.listener(|this, drag: &DragMoveEvent<ExternalPaths>, _, cx| {
+                let is_over = this.overlay.is_none() && drag.bounds.contains(&drag.event.position);
+                if this.awaits_drop != is_over {
+                    this.awaits_drop = is_over;
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
+                this.awaits_drop = false;
+                this.attach_paths(this.open.clone(), dropped.paths().to_vec(), cx);
+            }));
+        let content = div().relative().size_full();
+        let (content, top) = match &self.open {
+            Some(id) => self.thread_page(content, &id.clone(), &on_press, window, cx),
+            None => self.landing_page(content, &on_press, window, cx),
         };
+        let page = page.child(content).when(self.awaits_drop, |page| page.child(drop_note()));
         div()
             .relative()
             .flex()
@@ -443,8 +647,53 @@ impl Render for Root {
             .font_family(Fonts::get(cx).text.clone())
             .child(div().flex_none().w(sidebar::width(window)).h_full().child(kept(&self.sidebar)))
             .child(page)
-            .children(self.viewer.clone())
+            .children(self.overlay(top, window, cx))
+            .on_action(cx.listener(|this, _: &NewThread, window, cx| {
+                this.overlay = None;
+                let thread = this.open.as_ref().and_then(|id| this.shell.thread(id));
+                match thread.and_then(|thread| thread.project_id.clone()) {
+                    Some(project) => this.start_in(Some(project), window, cx),
+                    None => this.open(None, window, cx),
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewThreadWithoutProject, window, cx| {
+                this.overlay = None;
+                this.start_in(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ChooseModel, window, cx| this.press(&Press::Model, window, cx)))
     }
+}
+
+/// Covers the page while files are dragged over it.
+fn drop_note() -> Div {
+    let note = div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(16.))
+        .py(px(10.))
+        .rounded(px(theme().circle(40.)))
+        .border_1()
+        .border_color(fade(theme().primary, 0.25))
+        .bg(fade(theme().background, 0.95))
+        .shadow_lg()
+        .text_size(px(14.))
+        .line_height(px(20.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(icon(Icon::Paperclip, 16., theme().primary))
+        .child("Drop files to attach");
+    div()
+        .absolute()
+        .inset(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(16.))
+        .border_2()
+        .border_dashed()
+        .border_color(fade(theme().primary, 0.6))
+        .bg(fade(theme().primary, 0.035))
+        .child(note)
 }
 
 /// Shows a view, and leaves it as it is for as long as nothing in it changes.

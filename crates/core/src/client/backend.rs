@@ -15,8 +15,10 @@ use tokio::{
 use super::{Asset, ImageRequest, Options, http, session, socket, socket::Socket};
 use crate::{
     PROTOCOL_VERSION,
+    attachment::{File, Kind},
     model::{Environment, Id, TurnItem},
     models::Models,
+    prompt::{Prompt, Uploaded},
     raster::{self, Pixels},
     shell::{Applied, Shell, ShellState},
     thread::ThreadState,
@@ -38,6 +40,12 @@ const TOLERATED_MISMATCHES: u32 = 2;
 const BRANCH_RANGE: &str = "branch-range";
 /// What the server names a project's image when there is none.
 const NO_FAVICON: &str = "project-favicon-missing";
+/// What a project says about itself.
+const PROJECT_FILE: &str = "t3.json";
+/// The branch new work starts from is among the first ones.
+const LISTED_BRANCHES: u32 = 100;
+/// The server's reasons can go on for pages.
+const LONGEST_REASON: usize = 200;
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -53,6 +61,19 @@ pub enum Command {
     },
     /// Counts what changed in a folder's repository.
     LoadChanges(Arc<str>),
+    /// Hands a file over, for a prompt that is still being written. A second time tries again.
+    Upload {
+        id: Id,
+        file: Arc<File>,
+    },
+    /// Forgets a file that no prompt needs.
+    Discard(Id),
+    /// Sends a prompt as soon as all its files are there.
+    Send(Arc<Prompt>),
+    /// Finds out what a new thread in this folder can start from.
+    LoadCheckout(Arc<str>),
+    /// Asks for the project of threads that belong to no project.
+    LoadScratch,
     /// Tries to connect now instead of a little later.
     Reconnect,
 }
@@ -76,6 +97,35 @@ pub enum Update {
         changes: Option<Changes>,
     },
     Models(Arc<Models>),
+    Uploaded {
+        id: Id,
+        result: Result<(), String>,
+    },
+    /// Whether the server took a prompt. For a new thread, it exists then.
+    Sent {
+        prompt: Arc<Prompt>,
+        result: Result<(), String>,
+    },
+    Checkout {
+        folder: Arc<str>,
+        checkout: Checkout,
+    },
+    Scratch(Result<Id, String>),
+}
+
+/// What a new thread in a folder can start from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Checkout {
+    /// Only repositories have worktrees.
+    pub is_repository: bool,
+    /// The branch the folder is on.
+    pub branch: Option<Arc<str>>,
+    /// The branch that new worktrees start from.
+    pub base: Option<Arc<str>>,
+    /// Whether the base also exists elsewhere, where others can change it.
+    pub has_remote: bool,
+    /// Whether the project itself wants worktrees, if it says so.
+    pub prefers_worktree: Option<bool>,
 }
 
 /// How many lines changed since the work left another branch.
@@ -253,9 +303,31 @@ enum Call {
         item: Id,
     },
     Changes(Arc<str>),
+    /// Asks where a file can go.
+    Upload(Id),
+    /// Removes a file that no prompt needs, by the server's name for it.
+    Remove(Arc<str>),
+    Prompt(Id),
+    Branches(Arc<str>),
+    /// Comes after the branches, to complete what is known about a folder.
+    ProjectFile(Arc<str>),
+    Scratch,
+}
+
+/// A file for a prompt.
+struct Upload {
+    file: Arc<File>,
+    state: Progress,
+}
+
+enum Progress {
+    OnItsWay,
+    Failed(String),
+    Done(Uploaded),
 }
 
 enum Finished {
+    Upload { id: Id, uploaded: Result<Uploaded, http::Error> },
     History { thread: Id, cursor: Arc<str>, page: Result<Bytes, http::Error> },
     Image(ImageRequest, Option<Pixels>),
 }
@@ -292,6 +364,11 @@ struct State {
     published_at: Instant,
     /// The answer is large, so it waits for everything that shows first.
     needs_configuration: bool,
+    uploads: FxHashMap<Id, Upload>,
+    /// Those the server has not taken yet.
+    prompts: Vec<Arc<Prompt>>,
+    /// Folders of which only the branches are known so far.
+    checkouts: FxHashMap<Arc<str>, Checkout>,
     offline_reason: Option<String>,
 }
 
@@ -311,6 +388,9 @@ impl State {
             threads: Vec::new(),
             published_at: Instant::now() - PUBLISH_INTERVAL,
             needs_configuration: false,
+            uploads: FxHashMap::default(),
+            prompts: Vec::new(),
+            checkouts: FxHashMap::default(),
             offline_reason: None,
         }
     }
@@ -344,9 +424,28 @@ impl State {
         match command {
             Command::Open(thread) => self.open(thread),
             Command::LoadHistory(thread) => self.load_history(&thread),
-            Command::LoadImage(request) => self.want(Call::Image(request)),
+            Command::LoadImage(request) => match &request.asset {
+                Asset::Upload(id) => self.draw_upload(id.clone(), request),
+                _ => self.want(Call::Image(request)),
+            },
             Command::LoadItem { thread, item } => self.want(Call::Item { thread, item }),
             Command::LoadChanges(folder) => self.want(Call::Changes(folder)),
+            Command::Upload { id, file } => {
+                self.uploads.insert(id.clone(), Upload { file, state: Progress::OnItsWay });
+                self.want(Call::Upload(id));
+            }
+            Command::Discard(id) => {
+                self.wanted.remove(&Call::Upload(id.clone()));
+                if let Some(Upload { state: Progress::Done(uploaded), .. }) = self.uploads.remove(&id) {
+                    self.call(Call::Remove(uploaded.id));
+                }
+            }
+            Command::Send(prompt) => {
+                self.prompts.push(prompt);
+                self.send_prompts();
+            }
+            Command::LoadCheckout(folder) => self.want(Call::Branches(folder)),
+            Command::LoadScratch => self.want(Call::Scratch),
             Command::Reconnect => {}
         }
     }
@@ -355,6 +454,41 @@ impl State {
         if self.wanted.insert(call.clone()) {
             self.call(call);
         }
+    }
+
+    /// Sends those that no longer wait for a file.
+    fn send_prompts(&mut self) {
+        for prompt in self.prompts.clone() {
+            let states = prompt.attachments.iter().map(|id| self.uploads.get(id).map(|upload| &upload.state));
+            let mut is_waiting = false;
+            let mut failure = None;
+            for state in states {
+                match state {
+                    Some(Progress::Done(_)) => {}
+                    Some(Progress::OnItsWay) => is_waiting = true,
+                    Some(Progress::Failed(reason)) => failure = Some(reason.clone()),
+                    None => failure = Some("An attachment is gone".to_owned()),
+                }
+            }
+            if failure.is_some() {
+                self.prompt_ended(&prompt.id, failure);
+            } else if !is_waiting {
+                self.want(Call::Prompt(prompt.id.clone()));
+            }
+        }
+    }
+
+    fn prompt_ended(&mut self, id: &Id, failure: Option<String>) {
+        self.wanted.remove(&Call::Prompt(id.clone()));
+        let Some(index) = self.prompts.iter().position(|prompt| prompt.id == *id) else { return };
+        let prompt = self.prompts.remove(index);
+        if failure.is_none() {
+            // They belong to the thread now.
+            for id in &prompt.attachments {
+                self.uploads.remove(id);
+            }
+        }
+        _ = self.updates.send(Update::Sent { prompt, result: failure.map_or(Ok(()), Err) });
     }
 
     fn open(&mut self, id: Option<Id>) {
@@ -443,6 +577,32 @@ impl State {
             ignore_whitespace: bool,
             metadata_only: bool,
         }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CreateUpload<'a> {
+            #[serde(rename = "type")]
+            kind: Kind,
+            name: &'a str,
+            mime_type: &'a str,
+            size_bytes: usize,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Delete<'a> {
+            attachment_id: &'a str,
+        }
+        #[derive(Serialize)]
+        struct ListBranches<'a> {
+            cwd: &'a str,
+            limit: u32,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ReadFile<'a> {
+            cwd: &'a str,
+            relative_path: &'a str,
+            allow_missing: bool,
+        }
 
         if self.server.is_none() {
             return;
@@ -475,6 +635,34 @@ impl State {
                     Compare { cwd: folder, source_kind: BRANCH_RANGE, ignore_whitespace: true, metadata_only: true };
                 request(&id, "review.getDiffPreview", payload)
             }
+            Call::Upload(upload) => {
+                let Some(Upload { file, .. }) = self.uploads.get(upload) else { return };
+                let payload = CreateUpload {
+                    kind: file.kind,
+                    name: &file.name,
+                    mime_type: file.mime_type,
+                    size_bytes: file.bytes.len(),
+                };
+                request(&id, "attachments.createUploadUrl", payload)
+            }
+            Call::Remove(attachment) => request(&id, "attachments.delete", Delete { attachment_id: attachment }),
+            Call::Prompt(prompt) => {
+                let Some(prompt) = self.prompts.iter().find(|known| known.id == *prompt) else { return };
+                let files = prompt.attachments.iter().filter_map(|id| match self.uploads.get(id)?.state {
+                    Progress::Done(ref uploaded) => Some(uploaded),
+                    _ => None,
+                });
+                let (tag, payload) = prompt.request(files.collect());
+                request(&id, tag, payload)
+            }
+            Call::Branches(folder) => {
+                request(&id, "vcs.listRefs", ListBranches { cwd: folder, limit: LISTED_BRANCHES })
+            }
+            Call::ProjectFile(folder) => {
+                let payload = ReadFile { cwd: folder, relative_path: PROJECT_FILE, allow_missing: true };
+                request(&id, "projects.readFile", payload)
+            }
+            Call::Scratch => request(&id, "projects.ensureScratch", Empty {}),
         };
         self.last_call = number;
         self.outbox.push(message);
@@ -563,7 +751,7 @@ impl State {
                 }
                 applied
             }
-            Call::Configuration | Call::Image(_) | Call::Item { .. } | Call::Changes(_) => Applied::Unchanged,
+            _ => Applied::Unchanged,
         }
     }
 
@@ -590,17 +778,55 @@ impl State {
             #[serde(default)]
             head_ref: Option<Arc<str>>,
             #[serde(default)]
-            files: Vec<File>,
+            files: Vec<Changed>,
         }
         #[derive(Deserialize)]
-        struct File {
+        struct Changed {
             additions: u64,
             deletions: u64,
         }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Place {
+            attachment_id: Arc<str>,
+            relative_url: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Branches {
+            is_repo: bool,
+            #[serde(default)]
+            has_primary_remote: bool,
+            refs: Vec<Branch>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Branch {
+            name: Arc<str>,
+            #[serde(default)]
+            is_remote: bool,
+            current: bool,
+            is_default: bool,
+        }
+        #[derive(Deserialize)]
+        struct Content {
+            contents: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ProjectFile {
+            default_thread_env_mode: Option<Box<str>>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Scratch {
+            project_id: Id,
+        }
 
-        let value = match exit {
-            Exit::Success(value) => *value,
-            Exit::Failure { .. } | Exit::Interrupted => None,
+        let (value, reason) = match exit {
+            Exit::Success(value) => (*value, String::new()),
+            Exit::Failure { message, .. } => (None, shortened(message)),
+            Exit::Interrupted => (None, "The server gave up on it".to_owned()),
         };
         match call {
             Call::Shell => return Err(socket::Error::Lost),
@@ -641,8 +867,90 @@ impl State {
                 self.wanted.remove(&Call::Changes(folder.clone()));
                 _ = self.updates.send(Update::Changes { folder, changes });
             }
+            Call::Upload(id) => match value.and_then(|value| serde_json::from_str::<Place>(value).ok()) {
+                Some(place) => self.upload(id, place.attachment_id, place.relative_url),
+                None => self.uploaded(id, Err(reason)),
+            },
+            Call::Remove(_) => {}
+            Call::Prompt(id) => {
+                let failure = (!matches!(exit, Exit::Success(_))).then_some(reason);
+                self.prompt_ended(&id, failure);
+            }
+            Call::Branches(folder) => {
+                let found = value.and_then(|value| serde_json::from_str::<Branches>(value).ok());
+                let checkout = found.map(|found| {
+                    let branch = found.refs.iter().find(|branch| branch.current);
+                    let base = found.refs.iter().find(|branch| branch.is_default).or(branch);
+                    Checkout {
+                        is_repository: found.is_repo,
+                        branch: branch.map(|branch| branch.name.clone()),
+                        base: base.map(|branch| branch.name.clone()),
+                        has_remote: found.has_primary_remote && base.is_some_and(|branch| !branch.is_remote),
+                        prefers_worktree: None,
+                    }
+                });
+                self.checkouts.insert(folder.clone(), checkout.unwrap_or_default());
+                self.call(Call::ProjectFile(folder));
+            }
+            Call::ProjectFile(folder) => {
+                self.wanted.remove(&Call::Branches(folder.clone()));
+                let Some(mut checkout) = self.checkouts.remove(&folder) else { return Ok(()) };
+                let file = value.and_then(|value| serde_json::from_str::<Content>(value).ok());
+                let file = file.and_then(|file| serde_json::from_str::<ProjectFile>(&file.contents).ok());
+                checkout.prefers_worktree =
+                    file.and_then(|file| file.default_thread_env_mode).map(|mode| &*mode == "worktree");
+                _ = self.updates.send(Update::Checkout { folder, checkout });
+            }
+            Call::Scratch => {
+                self.wanted.remove(&Call::Scratch);
+                let project = value.and_then(|value| serde_json::from_str::<Scratch>(value).ok());
+                _ = self.updates.send(Update::Scratch(project.map(|project| project.project_id).ok_or(reason)));
+            }
         }
         Ok(())
+    }
+
+    /// Hands a file over at the place the server named.
+    fn upload(&self, id: Id, attachment: Arc<str>, url: String) {
+        let (Some(server), Some(upload)) = (self.server.clone(), self.uploads.get(&id)) else { return };
+        let (finished, file) = (self.finished.clone(), upload.file.clone());
+        tokio::spawn(async move {
+            let result = http::post(&server.host, &url, file.mime_type, file.bytes.clone()).await;
+            let uploaded = result.map(|_| Uploaded {
+                kind: file.kind,
+                id: attachment,
+                name: file.name.clone(),
+                mime_type: file.mime_type,
+                size_bytes: file.bytes.len(),
+            });
+            _ = finished.send(Finished::Upload { id, uploaded });
+        });
+    }
+
+    /// Reads an image that was handed over. There is no need to be connected.
+    fn draw_upload(&self, id: Id, request: ImageRequest) {
+        let finished = self.finished.clone();
+        let file = self.uploads.get(&id).map(|upload| upload.file.clone());
+        tokio::spawn(async move {
+            let draw = move || raster::decode(&file?.bytes, request.space).ok();
+            let pixels = spawn_blocking(draw).await.ok().flatten();
+            _ = finished.send(Finished::Image(request, pixels));
+        });
+    }
+
+    fn uploaded(&mut self, id: Id, result: Result<Uploaded, String>) {
+        self.wanted.remove(&Call::Upload(id.clone()));
+        let Some(upload) = self.uploads.get_mut(&id) else {
+            // It was removed from the prompt in the meantime.
+            if let Ok(uploaded) = result {
+                self.call(Call::Remove(uploaded.id));
+            }
+            return;
+        };
+        let reported = result.as_ref().map(drop).map_err(Clone::clone);
+        upload.state = result.map_or_else(Progress::Failed, Progress::Done);
+        _ = self.updates.send(Update::Uploaded { id, result: reported });
+        self.send_prompts();
     }
 
     fn fetch_image(&self, request: ImageRequest, url: String) {
@@ -677,6 +985,9 @@ impl State {
                 self.wanted.remove(&Call::Image(request.clone()));
                 _ = self.updates.send(Update::Image(request, pixels));
             }
+            // The next connection starts over with files that were on their way.
+            Finished::Upload { uploaded: Err(http::Error::Unreachable), .. } if self.server.is_none() => {}
+            Finished::Upload { id, uploaded } => self.uploaded(id, uploaded.map_err(|error| error.to_string())),
         }
     }
 
@@ -735,6 +1046,15 @@ fn request(id: &str, tag: &str, payload: impl Serialize) -> String {
 
 fn retry_after(attempts: u32) -> Duration {
     (FIRST_RETRY * 2u32.pow(attempts.clamp(1, 6) - 1)).min(LAST_RETRY)
+}
+
+/// Keeps what fits on one line.
+fn shortened(reason: &str) -> String {
+    let line = reason.lines().find(|line| !line.trim().is_empty()).unwrap_or("The request failed").trim();
+    match line.char_indices().nth(LONGEST_REASON) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()),
+        None => line.to_owned(),
+    }
 }
 
 /// Escapes everything that has a meaning in a URL.
@@ -960,5 +1280,160 @@ mod tests {
     fn urls_are_escaped() {
         assert_eq!(percent_encode("import:claude/é a-1._~"), "import%3Aclaude%2F%C3%A9%20a-1._~");
         assert_eq!([1, 2, 5, 60].map(|n| retry_after(n).as_millis()), [250, 500, 4000, 5000]);
+    }
+
+    fn success(request: &Value, value: &Value) -> String {
+        json!({ "_tag": "Exit", "requestId": request["id"], "exit": { "_tag": "Success", "value": value } }).to_string()
+    }
+
+    fn failure(request: &Value, message: &str) -> String {
+        let cause = json!([{ "_tag": "Fail", "error": { "_tag": "SomeError", "message": message } }]);
+        json!({ "_tag": "Exit", "requestId": request["id"], "exit": { "_tag": "Failure", "cause": cause } }).to_string()
+    }
+
+    fn prompt(attachments: &[&str]) -> Arc<Prompt> {
+        Arc::new(Prompt {
+            id: "c".into(),
+            thread: "a".into(),
+            text: "Hello".into(),
+            attachments: attachments.iter().map(|&id| id.into()).collect(),
+            model: serde_json::from_str(r#"{"instanceId":"i","model":"m"}"#).unwrap(),
+            target: crate::prompt::Target::Thread { is_steer: false },
+        })
+    }
+
+    fn uploaded(id: &str) -> Uploaded {
+        Uploaded { kind: Kind::File, id: id.into(), name: "a.txt".into(), mime_type: "text/plain", size_bytes: 1 }
+    }
+
+    fn file() -> Arc<File> {
+        Arc::new(File::new("a.txt", b"a".to_vec()).unwrap())
+    }
+
+    /// How the last prompt ended, if one did since the last call.
+    fn end(updates: &mut UnboundedReceiver<Update>) -> Option<Result<(), String>> {
+        std::iter::from_fn(|| updates.try_recv().ok())
+            .filter_map(|update| match update {
+                Update::Sent { result, .. } => Some(result),
+                _ => None,
+            })
+            .last()
+    }
+
+    #[test]
+    fn prompts_wait_for_their_files() {
+        let (mut state, mut updates) = state();
+        connect(&mut state);
+        sent(&mut state);
+        for id in ["one", "two"] {
+            state.command(Command::Upload { id: id.into(), file: file() });
+        }
+        let requests = sent(&mut state);
+        assert_eq!(
+            (&requests[0]["tag"], &requests[0]["payload"]),
+            (
+                &"attachments.createUploadUrl".into(),
+                &json!({ "type": "file", "name": "a.txt", "mimeType": "text/plain", "sizeBytes": 1 })
+            )
+        );
+        state.finish(Finished::Upload { id: "one".into(), uploaded: Ok(uploaded("1")) });
+        state.command(Command::Send(prompt(&["one", "two"])));
+        assert!(state.outbox.is_empty(), "the second file is not there yet");
+        state.finish(Finished::Upload { id: "two".into(), uploaded: Ok(uploaded("2")) });
+        let request = sent(&mut state).pop().unwrap();
+        assert_eq!(request["tag"], "orchestration.dispatchCommand");
+        let ids = request["payload"]["attachments"].as_array().unwrap().iter().map(|file| &file["id"]);
+        assert!(ids.eq(["1", "2"]));
+
+        // A lost connection leaves open whether the server got it, so the same prompt goes out again.
+        state.disconnected(&socket::Error::Lost.into());
+        connect(&mut state);
+        let repeated = sent(&mut state).pop().unwrap();
+        assert_eq!(repeated["payload"], request["payload"]);
+        state.receive(&success(&repeated, &json!({ "sequence": 1 }))).unwrap();
+        assert_eq!(end(&mut updates), Some(Ok(())));
+        assert!(state.uploads.is_empty() && state.prompts.is_empty() && state.wanted.is_empty());
+    }
+
+    #[test]
+    fn a_failed_prompt_can_be_sent_again() {
+        let (mut state, mut updates) = state();
+        connect(&mut state);
+        state.command(Command::Upload { id: "one".into(), file: file() });
+        let request = sent(&mut state).pop().unwrap();
+        state.command(Command::Send(prompt(&["one"])));
+        state.receive(&failure(&request, "No space\nat line 1")).unwrap();
+        assert_eq!(end(&mut updates), Some(Err("No space".into())));
+
+        // Another try with the same file.
+        state.command(Command::Upload { id: "one".into(), file: file() });
+        state.finish(Finished::Upload { id: "one".into(), uploaded: Ok(uploaded("1")) });
+        sent(&mut state);
+        state.command(Command::Send(prompt(&["one"])));
+        let request = sent(&mut state).pop().unwrap();
+        state.receive(&failure(&request, &"x".repeat(5000))).unwrap();
+        let reason = end(&mut updates).unwrap().unwrap_err();
+        assert_eq!(reason.chars().count(), LONGEST_REASON + 1);
+        assert!(state.uploads.contains_key("one"), "the file is still there for the next attempt");
+        state.command(Command::Send(prompt(&["one"])));
+        assert_eq!(sent(&mut state).len(), 1);
+    }
+
+    #[test]
+    fn files_that_no_prompt_needs_are_removed() {
+        let (mut state, mut updates) = state();
+        connect(&mut state);
+        for id in ["one", "two"] {
+            state.command(Command::Upload { id: id.into(), file: file() });
+        }
+        state.finish(Finished::Upload { id: "one".into(), uploaded: Ok(uploaded("1")) });
+        sent(&mut state);
+        for (id, name) in [("one", "1"), ("two", "2")] {
+            state.command(Command::Discard(id.into()));
+            // The second one only arrives after it was removed.
+            state.finish(Finished::Upload { id: id.into(), uploaded: Ok(uploaded(name)) });
+            let messages = sent(&mut state);
+            assert_eq!(messages[0]["tag"], "attachments.delete");
+            assert_eq!(messages[0]["payload"], json!({ "attachmentId": name }));
+        }
+        assert!(state.wanted.is_empty());
+        state.command(Command::Send(prompt(&["one"])));
+        assert!(matches!(end(&mut updates), Some(Err(_))));
+    }
+
+    #[test]
+    fn new_threads_start_from_the_default_branch() {
+        let (mut state, mut updates) = state();
+        connect(&mut state);
+        let mut checkout = |refs: Value, file: Value| {
+            sent(&mut state);
+            state.command(Command::LoadCheckout("/w".into()));
+            let request = sent(&mut state).pop().unwrap();
+            assert_eq!((&request["tag"], &request["payload"]["cwd"]), (&"vcs.listRefs".into(), &"/w".into()));
+            state.receive(&success(&request, &refs)).unwrap();
+            let request = sent(&mut state).pop().unwrap();
+            assert_eq!(request["tag"], "projects.readFile");
+            state.receive(&success(&request, &file)).unwrap();
+            let found = std::iter::from_fn(|| updates.try_recv().ok()).find_map(|update| match update {
+                Update::Checkout { checkout, .. } => Some(checkout),
+                _ => None,
+            });
+            found.unwrap()
+        };
+        let branch = |name: &str, current: bool, is_default: bool| json!({ "name": name, "current": current, "isDefault": is_default, "worktreePath": null });
+        let refs = json!({ "isRepo": true, "hasPrimaryRemote": true, "refs": [branch("fix", true, false), branch("main", false, true)] });
+        assert_eq!(
+            checkout(refs, json!({ "contents": r#"{"defaultThreadEnvMode":"worktree"}"# })),
+            Checkout {
+                is_repository: true,
+                branch: Some("fix".into()),
+                base: Some("main".into()),
+                has_remote: true,
+                prefers_worktree: Some(true)
+            }
+        );
+        let refs = json!({ "isRepo": false, "hasPrimaryRemote": false, "refs": [] });
+        assert_eq!(checkout(refs, json!({ "contents": "", "exists": false })), Checkout::default());
+        assert!(state.wanted.is_empty() && state.checkouts.is_empty());
     }
 }

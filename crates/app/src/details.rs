@@ -14,6 +14,7 @@ use r3code_core::{
 use crate::{
     assets::{Icon, icon},
     header,
+    landing::Settings,
     theme::{Fonts, fade, styled, theme},
     ui::{self, grouped},
 };
@@ -97,9 +98,10 @@ fn place(environment: Option<&Arc<Environment>>, folder: Option<Div>) -> Div {
 }
 
 /// The card of a thread that does not exist yet.
-pub fn new_thread_card(environment: Option<&Arc<Environment>>) -> Div {
-    let folder = menu_row(Icon::FolderGit, "New worktree");
-    card([place(environment, Some(folder)), div().child(menu_row(Icon::GitBranch, "From main (remote)"))])
+pub fn new_thread_card(environment: Option<&Arc<Environment>>, settings: &Settings) -> Div {
+    let folder = settings.folder.clone().map(|(symbol, label)| menu_row(symbol, label));
+    let branch = settings.branch.clone().map(|label| div().child(menu_row(Icon::GitBranch, label)));
+    card([Some(place(environment, folder)), branch].into_iter().flatten())
 }
 
 pub fn thread_card(
