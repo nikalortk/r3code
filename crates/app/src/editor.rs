@@ -1,15 +1,17 @@
 //! The field that prompts are written in. It grows with the text up to a limit, and then scrolls.
+//! Searches use it too, with a single line.
 
 use std::{
     ops::Range,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    Action, App, Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Hsla, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Task, UTF16Selection, Window, actions, canvas, div,
-    fill, point, px, size,
+    Action, App, Bounds, ClipboardEntry, ClipboardItem, Context, DispatchPhase, ElementInputHandler,
+    EntityInputHandler, EventEmitter, FocusHandle, Hsla, InteractiveElement, IntoElement, KeyBinding, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Task,
+    UTF16Selection, Window, actions, canvas, div, fill, point, px, size,
 };
 use r3code_core::{
     draft::{Draft, Selection, Step},
@@ -140,6 +142,19 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+pub enum EditorEvent {
+    /// The user wants to send what is written.
+    Submit,
+    /// Something was pasted that is no text.
+    Files(Vec<Pasted>),
+}
+
+#[derive(Clone)]
+pub enum Pasted {
+    Path(PathBuf),
+    Image(gpui::Image),
+}
+
 /// Text up to a line end, laid out.
 struct Paragraph {
     /// Where it begins in the draft.
@@ -208,9 +223,24 @@ pub struct Editor {
     bounds: Bounds<Pixels>,
     has_caret: bool,
     _blink: Option<Task<()>>,
+    /// Whether there is only one line. Keys that need more go to whatever is around the field.
+    is_line: bool,
+    /// While a prompt is on its way, its text stays as it is.
+    is_locked: bool,
 }
 
+impl EventEmitter<EditorEvent> for Editor {}
+
 impl Editor {
+    /// A field for one short line, such as a search.
+    pub fn line(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self::new(window, cx);
+        editor.is_line = true;
+        // What does not fit is cut off instead of going to the next line.
+        editor.set_width(f32::from(i16::MAX), window, cx);
+        editor
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_activation(window, |this, window, cx| this.wake(window, cx)).detach();
         let mut editor = Self {
@@ -224,6 +254,8 @@ impl Editor {
             bounds: Bounds::default(),
             has_caret: false,
             _blink: None,
+            is_line: false,
+            is_locked: false,
         };
         editor.lay_out(window, cx);
         editor
@@ -231,6 +263,10 @@ impl Editor {
 
     pub fn draft(&self) -> &Draft {
         &self.draft
+    }
+
+    pub fn set_locked(&mut self, is_locked: bool) {
+        self.is_locked = is_locked;
     }
 
     pub fn set_width(&mut self, width: f32, window: &Window, cx: &mut Context<Self>) {
@@ -319,6 +355,11 @@ impl Editor {
     }
 
     fn write(&mut self, range: Range<usize>, text: &str, window: &Window, cx: &mut Context<Self>) {
+        if self.is_locked {
+            return;
+        }
+        let line = self.is_line.then(|| text.replace('\n', " "));
+        let text = line.as_deref().unwrap_or(text);
         self.draft.replace(range, text, Instant::now());
         self.changed(window, cx);
     }
@@ -375,6 +416,10 @@ impl Editor {
     }
 
     fn on_move(&mut self, &Move { to, selects }: &Move, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_line && matches!(to, Target::Up | Target::Down) {
+            cx.propagate();
+            return;
+        }
         let selection = self.draft.selection();
         let head = match to {
             // The caret first goes to the end of what is selected.
@@ -392,6 +437,10 @@ impl Editor {
     }
 
     fn on_erase(&mut self, &Erase { to }: &Erase, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_line && self.draft.text().is_empty() {
+            cx.propagate();
+            return;
+        }
         let mut selection = self.draft.selection();
         if selection.is_empty() {
             selection.anchor = self.find(to);
@@ -403,6 +452,14 @@ impl Editor {
         self.write(self.draft.selection().range(), "\n", window, cx);
     }
 
+    fn on_submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_line {
+            cx.propagate();
+        } else {
+            cx.emit(EditorEvent::Submit);
+        }
+    }
+
     fn on_select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
         self.draft.select(Selection { anchor: 0, head: self.draft.text().len() });
         window.notify_text_selection_changed(&self.focus);
@@ -411,13 +468,13 @@ impl Editor {
     }
 
     fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
-        if self.draft.undo() {
+        if !self.is_locked && self.draft.undo() {
             self.changed(window, cx);
         }
     }
 
     fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
-        if self.draft.redo() {
+        if !self.is_locked && self.draft.redo() {
             self.changed(window, cx);
         }
     }
@@ -435,7 +492,15 @@ impl Editor {
     }
 
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else { return };
+        if !self.is_line {
+            let files = pasted(&item);
+            if !files.is_empty() {
+                cx.emit(EditorEvent::Files(files));
+                return;
+            }
+        }
+        if let Some(text) = item.text() {
             self.write(self.draft.selection().range(), &text.replace("\r\n", "\n"), window, cx);
         }
     }
@@ -576,8 +641,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
-            // Prompts can't be sent yet.
-            .on_action(|_: &Submit, _, _| {})
+            .on_action(cx.listener(Self::on_submit))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
             .on_scroll(cx.listener(Self::on_wheel))
             .child(canvas(|_, _, _| (), paint).size_full());
@@ -585,6 +649,51 @@ impl Render for Editor {
         let field = field.on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_click));
         field
     }
+}
+
+/// The files in the clipboard. Copied files can also come as text that names them. Any other text
+/// is what the user wants, even if there is a picture of it.
+fn pasted(item: &ClipboardItem) -> Vec<Pasted> {
+    let text = item.text().unwrap_or_default();
+    if !text.trim().is_empty() {
+        return named_files(&text).into_iter().map(Pasted::Path).collect();
+    }
+    let files = item.entries().iter().flat_map(|entry| match entry {
+        ClipboardEntry::Image(image) => vec![Pasted::Image(image.clone())],
+        ClipboardEntry::ExternalPaths(paths) => paths.paths().iter().cloned().map(Pasted::Path).collect(),
+        ClipboardEntry::String(_) => Vec::new(),
+    });
+    files.collect()
+}
+
+/// The files that a text consists of, or none if there is anything else in it.
+fn named_files(text: &str) -> Vec<PathBuf> {
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'));
+    lines.map(|line| line.strip_prefix("file://").and_then(unescaped)).collect::<Option<_>>().unwrap_or_default()
+}
+
+/// Undoes the escapes of a URL. `None` when it is about a file on another computer.
+fn unescaped(path: &str) -> Option<PathBuf> {
+    let path = path.strip_prefix("localhost").unwrap_or(path);
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut rest = path.as_bytes();
+    while let [first, after @ ..] = rest {
+        let escape = after.get(..2).filter(|_| *first == b'%').and_then(|digits| std::str::from_utf8(digits).ok());
+        match escape.and_then(|digits| u8::from_str_radix(digits, 16).ok()) {
+            Some(byte) => {
+                bytes.push(byte);
+                rest = &after[2..];
+            }
+            None => {
+                bytes.push(*first);
+                rest = after;
+            }
+        }
+    }
+    String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
 impl EntityInputHandler for Editor {
@@ -651,6 +760,9 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_locked {
+            return;
+        }
         let range = self.range_to_replace(range);
         let start = self.draft.to_utf16(&range).start;
         self.draft.replace_and_mark(range, text, Instant::now());
@@ -692,6 +804,24 @@ impl Editor {
         match range {
             Some(range) => self.draft.from_utf16(&range),
             None => self.draft.marked().unwrap_or_else(|| self.draft.selection().range()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_files_are_recognized() {
+        let files = |text: &str| -> Vec<String> {
+            named_files(text).into_iter().map(|path| path.to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(files("file:///a/b.png\r\nfile://localhost/c%20d%C3%A9.txt\r\n"), ["/a/b.png", "/c dé.txt"]);
+        assert_eq!(files("file:///100%.txt"), ["/100%.txt"]);
+        // Text that only mentions a file stays text.
+        for text in ["", "/a/b.png", "see file:///a/b.png", "file:///a\nand more", "file://other/a"] {
+            assert!(files(text).is_empty(), "{text}");
         }
     }
 }

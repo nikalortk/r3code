@@ -47,6 +47,8 @@ const NOTE: (f32, f32) = (512., 192.);
 pub struct Gallery {
     pub shown: Vec<Shown>,
     pub index: usize,
+    /// Whether these belong to a prompt that is still being written.
+    pub is_draft: bool,
 }
 
 #[derive(Clone)]
@@ -148,7 +150,7 @@ enum Press {
     },
 }
 
-/// What the button for the prompt box does.
+/// What the button next to the one that closes the picture does.
 enum Tip {
     Hidden,
     Soon(#[expect(dead_code, reason = "the wait ends when this is dropped")] Task<()>),
@@ -402,7 +404,7 @@ impl Viewer {
     }
 
     fn bar(&self, frame: Rect, cx: &Context<Self>) -> Div {
-        let Gallery { shown, index } = &self.gallery;
+        let Gallery { shown, index, .. } = &self.gallery;
         let name = &self.shown().name;
         let title = match shown.len() {
             1 => name.clone(),
@@ -415,12 +417,17 @@ impl Viewer {
             .items_center()
             .gap(px(8.))
             .child(ui::cut_off(title).flex_1().font_weight(FontWeight::MEDIUM).text_color(fade(theme::WHITE, 0.9)))
-            .child(self.add_button(cx))
+            .child(self.tool(cx))
             .child(button("close-picture", Icon::X, 16.).on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))))
     }
 
-    /// Will put the picture into the prompt box. It does nothing yet.
-    fn add_button(&self, cx: &Context<Self>) -> Div {
+    /// Will put the picture into the prompt box, or draw on one that is there. It does nothing yet.
+    fn tool(&self, cx: &Context<Self>) -> Div {
+        let (id, symbol, label) = if self.gallery.is_draft {
+            ("draw-on-image", Icon::Pencil, "Draw on image")
+        } else {
+            ("add-to-chat", Icon::MessageSquarePlus, "Add to chat")
+        };
         let hover = cx.listener(|this, is_hovered: &bool, _, cx| {
             this.tip = Tip::Hidden;
             if *is_hovered {
@@ -434,17 +441,11 @@ impl Viewer {
             }
             cx.notify();
         });
-        let button = button("add-to-chat", Icon::MessageSquarePlus, 16.).on_hover(hover).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.tip = Tip::Hidden;
-                cx.notify();
-            },
-        ));
-        div()
-            .relative()
-            .flex_none()
-            .child(button)
-            .when(matches!(self.tip, Tip::Shown), |add| add.child(tip("Add to chat")))
+        let button = button(id, symbol, 16.).on_hover(hover).on_click(cx.listener(|this, _, _, cx| {
+            this.tip = Tip::Hidden;
+            cx.notify();
+        }));
+        div().relative().flex_none().child(button).when(matches!(self.tip, Tip::Shown), |tool| tool.child(tip(label)))
     }
 
     /// The button at the left or right edge for another picture.

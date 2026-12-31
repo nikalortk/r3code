@@ -14,8 +14,8 @@ use tokio::{process::Command, time::timeout};
 use super::Options;
 use crate::time::Ts;
 
-/// Only reading is allowed with these, whatever this client asks for.
-const SCOPES: [&str; 2] = ["orchestration:read", "filesystem:read"];
+/// What this app may do: read everything, start threads and send prompts.
+const SCOPES: [&str; 3] = ["orchestration:read", "orchestration:operate", "filesystem:read"];
 const RENEW_BEFORE_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +38,16 @@ pub struct Session {
     pub session_id: String,
     pub token: String,
     pub expires_at: Ts,
+    /// Sessions of earlier versions could only read, and don't say so.
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+impl Session {
+    fn is_enough(&self) -> bool {
+        self.expires_at.since(Ts::now()) > RENEW_BEFORE_MS
+            && SCOPES.iter().all(|scope| self.scopes.iter().any(|known| known == scope))
+    }
 }
 
 fn home() -> PathBuf {
@@ -82,7 +92,7 @@ pub async fn sign_in(options: &Options, environment_id: &str, renew: bool) -> Re
     if !renew
         && let Ok(session) =
             fs::read(&file).map_err(drop).and_then(|raw| serde_json::from_slice::<Session>(&raw).map_err(drop))
-        && session.expires_at.since(Ts::now()) > RENEW_BEFORE_MS
+        && session.is_enough()
     {
         return Ok(session.token);
     }
@@ -123,7 +133,10 @@ async fn issue() -> Result<Session, Error> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let json = text.find('{').map_or("", |start| &text[start..]);
-    serde_json::from_str(json).map_err(|_| Error::SignIn("the answer was not understood".into()))
+    let mut session: Session =
+        serde_json::from_str(json).map_err(|_| Error::SignIn("the answer was not understood".into()))?;
+    session.scopes = SCOPES.map(str::to_owned).into();
+    Ok(session)
 }
 
 #[cfg(test)]
@@ -136,12 +149,24 @@ mod tests {
         let folder = env::temp_dir().join(format!("r3code-session-{}", std::process::id()));
         let file = folder.join("r3code/sessions/a.json");
         for token in ["first", "second"] {
-            let session = Session { session_id: "s".into(), token: token.into(), expires_at: Ts(1) };
+            let session =
+                Session { session_id: "s".into(), token: token.into(), expires_at: Ts(1), scopes: Vec::new() };
             store(&file, &session).unwrap();
             let read: Session = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
             assert_eq!((read.token.as_str(), read.expires_at), (token, Ts(1)));
             assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         }
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn sessions_that_only_read_are_replaced() {
+        let session = |scopes: &str| {
+            let raw = format!(r#"{{"sessionId":"s","token":"t","expiresAt":"2999-01-01T00:00:00.000Z"{scopes}}}"#);
+            serde_json::from_str::<Session>(&raw).unwrap().is_enough()
+        };
+        assert!(!session(""));
+        assert!(!session(r#","scopes":["orchestration:read","filesystem:read"]"#));
+        assert!(session(r#","scopes":["orchestration:read","orchestration:operate","filesystem:read"]"#));
     }
 }

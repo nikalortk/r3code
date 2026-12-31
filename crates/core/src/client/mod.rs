@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-pub use self::backend::{Changes, Command, Connection, ThreadUpdate, Update};
+pub use self::backend::{Changes, Checkout, Command, Connection, ThreadUpdate, Update};
 use crate::{model::Id, raster::Space};
 
 /// An image the server can provide.
@@ -21,6 +21,9 @@ pub enum Asset {
     Attachment {
         attachment_id: Arc<str>,
     },
+    /// A file for a prompt that is still being written. It comes from this app, not from the server.
+    #[serde(skip)]
+    Upload(Id),
     /// A file an agent looked at or shows in its reply.
     MediaFile {
         thread_id: Id,

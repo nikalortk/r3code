@@ -1,18 +1,22 @@
-//! The box a prompt is written in. It does not send anything yet.
+//! The box a prompt is written in.
+
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    App, BoxShadow, Div, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
-    Styled, Svg, div, img, point, prelude::FluentBuilder, px,
+    Animation, AnimationExt, AnyElement, App, BoxShadow, Div, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Transformation, Window,
+    div, img, percentage, point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
-    model::ThreadShell,
+    model::{Id, ModelSelection},
     models::{Label, Models},
 };
 
 use crate::{
     assets::{Icon, Mark, icon, mark},
+    attachments::{self, Attached, attachments},
     editor::{self, Editor},
-    images::Picture,
+    images::{Images, Picture},
     theme::{self, fade},
     ui,
 };
@@ -25,10 +29,36 @@ pub const HEIGHT: f32 = AROUND + 46.;
 const AROUND: f32 = 66.;
 /// Between the edges of the box and the text.
 const PADDING: f32 = 16.;
+/// Between attached files and the text.
+const FILES_BELOW: f32 = 12.;
 /// The send button's side.
 pub const SEND: f32 = 32.;
 /// How far a notice stands out above the box.
 pub const NOTICE: f32 = 34.;
+/// Between the model button's right end and the box.
+pub const MODEL_RIGHT: f32 = 1. + 8. + 2. * (SEND + 8.);
+
+/// What the user can press in the box and around it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Press {
+    /// Picks files to attach.
+    Attach,
+    /// Shows an attached image in full.
+    Open(Id),
+    Remove(Id),
+    Retry(Id),
+    /// Shows the models there are.
+    Model,
+    /// The round button.
+    Act,
+    /// Picks another project for a new thread.
+    Project,
+    NoProject,
+    /// Closes the notice.
+    Dismiss,
+}
+
+pub type OnPress = Rc<dyn Fn(&Press, &mut Window, &mut App)>;
 
 /// What the round button will do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,14 +89,23 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn of(thread: &ThreadShell, models: &Models) -> Self {
-        let selection = thread.model_selection.as_ref();
-        let instance = selection.map(|selection| &selection.instance_id).or(thread.provider_instance_id.as_ref());
-        Self {
-            provider: instance.map(ui::shared),
-            label: selection.map(|selection| models.label(selection)).unwrap_or_default(),
-        }
+    pub fn of(selection: &ModelSelection, models: &Models) -> Self {
+        Self { provider: Some(ui::shared(&selection.instance_id)), label: models.label(selection) }
     }
+}
+
+/// Everything the box shows.
+pub struct Content<'a> {
+    pub editor: &'a Entity<Editor>,
+    pub files: &'a [Attached],
+    pub model: Model,
+    pub action: Action,
+    /// Whether the prompt is on its way.
+    pub is_sending: bool,
+    /// Whether files are being dragged over the page.
+    pub awaits_drop: bool,
+    pub sky: Option<&'a Picture>,
+    pub notice: Option<Div>,
 }
 
 /// The width that lines have in a box.
@@ -74,32 +113,49 @@ pub fn text_width(width: f32) -> f32 {
     width - 2. * (PADDING + 1.)
 }
 
-/// The height of the box, which grows with the text.
-pub fn height(editor: &Editor) -> f32 {
-    AROUND + editor.height()
+/// The height of a box of this width, which grows with the text and the files.
+pub fn height(width: f32, editor: &Editor, files: &[Attached]) -> f32 {
+    let files = if files.is_empty() { 0. } else { attachments::height(files, text_width(width)) + FILES_BELOW };
+    AROUND + files + editor.height()
 }
 
-/// A `notice` stands out above the space that the box itself takes up.
+/// A notice stands out above the space that the box itself takes up.
 pub fn composer(
     width: f32,
-    editor: &Entity<Editor>,
-    model: &Model,
-    action: Action,
-    sky: Option<&Picture>,
-    notice: Option<Div>,
-    cx: &App,
+    content: Content,
+    images: &Entity<Images>,
+    on_press: &OnPress,
+    window: &Window,
+    cx: &mut App,
 ) -> Div {
+    let Content { editor, files, model, action, is_sending, awaits_drop, sky, notice } = content;
+    let files_shown = (!files.is_empty()).then(|| attachments(files, text_width(width), images, on_press, window, cx));
     div()
         .relative()
         .flex_none()
         .w(px(width))
-        .h(px(height(editor.read(cx))))
+        .h(px(height(width, editor.read(cx), files)))
         .children(notice.map(|notice| notice.absolute().left(px(22.)).top(px(-NOTICE))))
-        .child(input(editor, model, action, sky, cx))
+        .child(
+            input(editor, files_shown, &model, action_button(action, is_sending, sky, on_press), on_press, cx)
+                .when(awaits_drop, |input| input.border_color(fade(theme::PRIMARY, 0.7))),
+        )
 }
 
-fn input(editor: &Entity<Editor>, model: &Model, action: Action, sky: Option<&Picture>, cx: &App) -> Div {
+fn input(
+    editor: &Entity<Editor>,
+    files: Option<impl IntoElement>,
+    model: &Model,
+    action: impl IntoElement,
+    on_press: &OnPress,
+    cx: &App,
+) -> Div {
     let is_empty = editor.read(cx).draft().text().is_empty();
+    let press = |press: Press| {
+        let on_press = on_press.clone();
+        move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| on_press(&press, window, cx)
+    };
+    let above = if files.is_some() { FILES_BELOW } else { PADDING };
     let placeholder = ui::cut_off("Ask anything. @ files, $ skills, / commands")
         .absolute()
         .top(px(editor::EDGE))
@@ -125,12 +181,13 @@ fn input(editor: &Entity<Editor>, model: &Model, action: Action, sky: Option<&Pi
         .text_size(px(14.))
         .line_height(px(22.75))
         .child(div().absolute().top_0().left(px(15.)).right(px(15.)).h(px(1.)).bg(fade(theme::WHITE, 0.03)))
+        .children(files.map(|files| div().flex_none().mt(px(PADDING)).mx(px(PADDING)).child(files)))
         .child(
             div()
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .mt(px(PADDING - editor::EDGE))
+                .mt(px(above - editor::EDGE))
                 .mx(px(PADDING - editor::EDGE))
                 .mb(px(-editor::EDGE))
                 .when(is_empty, |field| field.child(placeholder))
@@ -143,22 +200,34 @@ fn input(editor: &Entity<Editor>, model: &Model, action: Action, sky: Option<&Pi
                 .items_center()
                 .h(px(48.))
                 .px(px(8.))
-                .child(ui::icon_button("attach", Icon::Paperclip, 28., 16., theme::MUTED))
                 .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .justify_end()
-                        .when(!model.label.name.is_empty(), |space| space.child(model_button(model))),
+                    ui::icon_button("attach", Icon::Paperclip, 28., 16., theme::MUTED)
+                        .cursor_pointer()
+                        .on_click(press(Press::Attach)),
                 )
+                .child(div().flex().flex_1().min_w_0().justify_end().when(!model.label.name.is_empty(), |space| {
+                    space.child(model_button(model).cursor_pointer().on_click(press(Press::Model)))
+                }))
                 .child(ui::icon_button("dictate", Icon::Mic, SEND, 16., theme::MUTED).ml(px(8.)))
-                .child(action_button(action, sky).ml(px(8.))),
+                .child(div().flex_none().ml(px(8.)).child(action)),
         )
 }
 
-/// A line about the connection. Its lower end is behind the box.
-pub fn notice(width: f32, title: SharedString, reason: SharedString, action: Stateful<Div>) -> Div {
+/// How serious a notice is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// The connection is gone, but will come back.
+    Offline,
+    /// Something did not work.
+    Problem,
+}
+
+/// A line about what is wrong. Its lower end is behind the box.
+pub fn notice(width: f32, tone: Tone, title: SharedString, reason: SharedString, action: Stateful<Div>) -> Div {
+    let (symbol, color, border, background): (_, _, Hsla, Hsla) = match tone {
+        Tone::Offline => (Icon::WifiOff, theme::MUTED, theme::hex(0x533609), theme::hex(0x21190d)),
+        Tone::Problem => (Icon::CircleAlert, theme::ERROR, theme::hex(0x5a2224), theme::hex(0x211011)),
+    };
     div()
         .flex()
         .w(px(width - 44.))
@@ -169,15 +238,11 @@ pub fn notice(width: f32, title: SharedString, reason: SharedString, action: Sta
         .rounded_t(px(16.))
         .border_1()
         .border_b_0()
-        .border_color(theme::hex(0x533609))
-        .bg(theme::hex(0x21190d))
+        .border_color(border)
+        .bg(background)
         .text_size(px(12.))
         .line_height(px(24.))
-        .child(div().flex().flex_none().items_center().justify_center().size(px(24.)).child(icon(
-            Icon::WifiOff,
-            12.,
-            theme::MUTED,
-        )))
+        .child(div().flex().flex_none().items_center().justify_center().size(px(24.)).child(icon(symbol, 12., color)))
         .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(title))
         .child(ui::cut_off(reason).flex_1().text_color(theme::MUTED))
         .child(action)
@@ -199,9 +264,21 @@ pub fn notice_button(id: &'static str, label: &'static str) -> Stateful<Div> {
         .child(label)
 }
 
-fn action_button(action: Action, sky: Option<&Picture>) -> Div {
-    let button = div().relative().flex().flex_none().items_center().justify_center().size(px(SEND)).rounded_full();
-    let night = |symbol: Svg| {
+fn action_button(action: Action, is_sending: bool, sky: Option<&Picture>, on_press: &OnPress) -> Stateful<Div> {
+    let button = div()
+        .id("act")
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(SEND))
+        .rounded_full()
+        .on_click({
+            let on_press = on_press.clone();
+            move |_, window, cx| on_press(&Press::Act, window, cx)
+        });
+    let night = |symbol: AnyElement| {
         let art = sky.map(|sky| img(sky.image.clone()).absolute().inset_0().size(px(SEND)));
         div()
             .relative()
@@ -214,16 +291,25 @@ fn action_button(action: Action, sky: Option<&Picture>) -> Div {
             .children(art)
             .child(symbol)
     };
+    if is_sending {
+        let turning = icon(Icon::LoaderCircle, 16., theme::WHITE).with_animation(
+            "sending",
+            Animation::new(Duration::from_secs(1)).repeat(),
+            |mark, turned| mark.with_transformation(Transformation::rotate(percentage(turned))),
+        );
+        return button.opacity(0.64).child(night(turning.into_any_element()));
+    }
+    let button = if action == Action::Idle { button } else { button.cursor_pointer() };
     match action {
-        Action::Idle => button.opacity(0.64).child(night(mark(Mark::Send, 14., theme::WHITE))),
-        Action::Send => button.child(night(mark(Mark::Send, 14., theme::WHITE))),
-        Action::Steer => button.child(night(icon(Icon::CornerUpRight, 16., theme::WHITE))),
-        Action::Resume => button.child(night(mark(Mark::Resume, 16., theme::WHITE))),
+        Action::Idle => button.opacity(0.64).child(night(mark(Mark::Send, 14., theme::WHITE).into_any_element())),
+        Action::Send => button.child(night(mark(Mark::Send, 14., theme::WHITE).into_any_element())),
+        Action::Steer => button.child(night(icon(Icon::CornerUpRight, 16., theme::WHITE).into_any_element())),
+        Action::Resume => button.child(night(mark(Mark::Resume, 16., theme::WHITE).into_any_element())),
         Action::Stop => button.bg(theme::STOP).child(div().size(px(8.)).rounded(px(1.5)).bg(theme::WHITE)),
     }
 }
 
-fn model_button(model: &Model) -> impl IntoElement {
+fn model_button(model: &Model) -> Stateful<Div> {
     let Label { name, effort, is_fast, has_workflows, context } = model.label.clone();
     let traits = (effort.is_some() || is_fast || has_workflows || context.is_some()).then(|| {
         let traits = div()

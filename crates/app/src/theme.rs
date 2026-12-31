@@ -21,6 +21,8 @@ pub const CHECKED: Hsla = hex(0x99c8ff);
 pub const UNCHECKED: Hsla = hex(0x3b3b3b);
 pub const CHECKBOX_LINE: Hsla = hex(0x858585);
 
+/// Of what is chosen, and of places to drop files.
+pub const PRIMARY: Hsla = hex(0x346bf1);
 pub const LINK: Hsla = hex(0x51a2ff);
 pub const FILE_LINK: Hsla = hex(0x0d9ab4);
 pub const SUCCESS: Hsla = hex(0x00d492);

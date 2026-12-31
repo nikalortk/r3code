@@ -6,12 +6,17 @@
 use std::{borrow::Cow, sync::Arc};
 
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 
 use crate::time::Ts;
 
 pub type Id = Arc<str>;
+
+/// Makes up an id that nothing else has.
+pub fn new_id() -> Id {
+    uuid::Uuid::new_v4().to_string().into()
+}
 
 /// Reads `null` like an absent field.
 pub fn nullable<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
@@ -100,6 +105,15 @@ pub struct Project {
     pub repository_identity: Option<RepositoryIdentity>,
     #[serde(default, deserialize_with = "nullable")]
     pub scripts: Vec<serde::de::IgnoredAny>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub default_model_selection: Option<ModelSelection>,
+    /// Where new threads work: "worktree" or "local".
+    #[serde(default)]
+    pub default_thread_env_mode: Option<Arc<str>>,
+    #[serde(default)]
+    pub pinned_at: Option<Ts>,
+    #[serde(default)]
+    pub archived_at: Option<Ts>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -132,16 +146,16 @@ pub enum ProjectIcon {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSelection {
     pub instance_id: Arc<str>,
     pub model: Arc<str>,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<ModelOption>,
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ModelOption {
     pub id: Arc<str>,
     #[serde(default)]

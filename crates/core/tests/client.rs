@@ -4,7 +4,10 @@ use std::{io::Cursor, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use r3code_core::{
+    attachment::File,
     client::{Asset, Client, Command, Connection, ImageRequest, Options, Update, Updates},
+    model::ModelSelection,
+    prompt::{Prompt, Target, Workspace},
     raster::{Fit, Space},
     timeline::rows::{Kind, Open},
 };
@@ -21,6 +24,7 @@ use tokio_tungstenite::tungstenite::{
 };
 
 const AT: &str = "2026-01-01T00:00:00.000Z";
+const FILE: &[u8] = b"Some notes";
 
 fn item(id: &str, ordinal: u32, text: &str) -> Value {
     json!({ "visibility": "local", "sourceThreadId": "a", "item": {
@@ -47,6 +51,18 @@ fn answer(request: &str) -> (&'static str, Vec<u8>) {
     ("404 Not Found", Vec::new())
 }
 
+/// Accepts one certain file.
+async fn take_file(head: &str, stream: &mut TcpStream) -> (&'static str, Vec<u8>) {
+    let head = head.to_lowercase();
+    let mut file = vec![0; FILE.len()];
+    stream.read_exact(&mut file).await.unwrap();
+    let is_right = head.starts_with("post /api/attachments/upload/token ")
+        && head.contains("content-type: text/plain\r\n")
+        && head.contains(&format!("content-length: {}\r\n", FILE.len()))
+        && file == FILE;
+    (if is_right { "204 No Content" } else { "400 Bad Request" }, Vec::new())
+}
+
 async fn serve(mut stream: TcpStream, requests: mpsc::UnboundedSender<Value>) {
     let mut start = [0; 8];
     while stream.peek(&mut start).await.unwrap() < start.len() {}
@@ -55,7 +71,9 @@ async fn serve(mut stream: TcpStream, requests: mpsc::UnboundedSender<Value>) {
         while !request.ends_with(b"\r\n\r\n") {
             request.push(stream.read_u8().await.unwrap());
         }
-        let (status, body) = answer(std::str::from_utf8(&request).unwrap());
+        let head = String::from_utf8(request).unwrap();
+        let (status, body) =
+            if head.starts_with("POST ") { take_file(&head, &mut stream).await } else { answer(&head) };
         let head = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
         stream.write_all(head.as_bytes()).await.unwrap();
         stream.write_all(&body).await.unwrap();
@@ -85,6 +103,10 @@ async fn serve(mut stream: TcpStream, requests: mpsc::UnboundedSender<Value>) {
             }
             Some("assets.createUrl") => json!({ "relativeUrl": "/api/assets/token/image.png", "expiresAt": 1 }),
             Some("orchestration.getTurnItem") => json!({ "item": item("now", 2, "Everything")["item"] }),
+            Some("attachments.createUploadUrl") => {
+                json!({ "attachmentId": "stored", "relativeUrl": "/api/attachments/upload/token", "expiresAt": AT })
+            }
+            Some("orchestration.launchThread") => json!({ "threadId": request["payload"]["threadId"] }),
             _ => continue,
         };
         let is_stream = request["tag"].as_str().is_some_and(|tag| tag.contains("subscribe"));
@@ -127,24 +149,61 @@ async fn shows(updates: &mut Updates, expected: &[&str]) {
 async fn answer_to_request(updates: &mut Updates) -> Update {
     loop {
         match next(updates).await {
-            Update::Thread(_) | Update::Shell(_) => {}
+            Update::Thread(_) | Update::Shell(_) | Update::Models(_) => {}
             update => return update,
         }
     }
 }
 
-#[tokio::test]
-async fn follows_a_thread_across_connections() {
+/// A client of a new server, and the requests that arrive there.
+async fn start() -> (Client, Updates, mpsc::UnboundedReceiver<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = format!("http://{}", listener.local_addr().unwrap());
-    let (sender, mut requests) = mpsc::unbounded_channel();
+    let (sender, requests) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             tokio::spawn(serve(stream, sender.clone()));
         }
     });
+    let (client, updates) = Client::start(Options { server: Some(server), token: Some("secret".into()) });
+    (client, updates, requests)
+}
 
-    let (client, mut updates) = Client::start(Options { server: Some(server), token: Some("secret".into()) });
+#[tokio::test]
+async fn starts_a_thread_with_a_file() {
+    let (client, mut updates, mut requests) = start().await;
+    assert!(matches!(next(&mut updates).await, Update::Connection(Connection::Online(_))));
+    let file = File::new("notes.txt", FILE.to_vec()).unwrap();
+    client.send(Command::Upload { id: "file".into(), file: file.into() });
+    let prompt = Prompt {
+        id: "command".into(),
+        thread: "new".into(),
+        text: "Read this".into(),
+        attachments: vec!["file".into()],
+        model: ModelSelection { instance_id: "i".into(), model: "m".into(), options: Vec::new() },
+        target: Target::New {
+            project: "p".into(),
+            title: "Read this".into(),
+            workspace: Workspace::Folder,
+            runtime_mode: "full-access".into(),
+        },
+    };
+    // Nobody has to wait for the file before this.
+    client.send(Command::Send(prompt.into()));
+    let uploaded = answer_to_request(&mut updates).await;
+    assert!(matches!(uploaded, Update::Uploaded { result: Ok(()), .. }), "{uploaded:?}");
+    let sent = answer_to_request(&mut updates).await;
+    assert!(matches!(&sent, Update::Sent { prompt, result: Ok(()) } if &*prompt.thread == "new"), "{sent:?}");
+    let launch =
+        std::iter::from_fn(|| requests.try_recv().ok()).find(|request| request["tag"] == "orchestration.launchThread");
+    let message = &launch.unwrap()["payload"]["initialMessage"];
+    let file = json!({ "type": "file", "id": "stored", "name": "notes.txt", "mimeType": "text/plain", "sizeBytes": FILE.len() });
+    assert_eq!((&message["text"], &message["attachments"]), (&"Read this".into(), &json!([file])));
+}
+
+#[tokio::test]
+async fn follows_a_thread_across_connections() {
+    let (client, mut updates, mut requests) = start().await;
     client.send(Command::Open(Some("a".into())));
     assert!(matches!(next(&mut updates).await, Update::Connection(Connection::Online(_))));
     shows(&mut updates, &["Now"]).await;

@@ -47,6 +47,7 @@ pub enum SidebarEvent {
     Open(Id),
     /// Goes back to the thread that was not started yet.
     OpenDraft,
+    NewThread,
 }
 
 /// A thread that was not started yet, but already has some text.
@@ -135,8 +136,9 @@ impl SidebarView {
     }
 
     /// What the user began to write. It takes effect with the next change of the open thread.
-    pub fn set_drafts(&mut self, draft: Option<DraftCard>, unsent: FxHashSet<Id>) {
+    pub fn set_drafts(&mut self, draft: Option<DraftCard>, unsent: FxHashSet<Id>, cx: &mut Context<Self>) {
         (self.draft, self.unsent) = (draft, unsent);
+        cx.notify();
     }
 
     /// The open thread has no news for the user, as long as the window is in front.
@@ -560,7 +562,7 @@ impl Render for SidebarView {
             .children(grain)
             .when_some(forge, ParentElement::child)
             .child(title_bar(self.art.logo.as_ref()))
-            .child(search_row(window))
+            .child(search_row(window, cx))
             .child(self.list(window, cx))
             .child(footer())
     }
@@ -593,7 +595,7 @@ fn title_bar(logo: Option<&Picture>) -> impl IntoElement {
         .child(ui::icon_button("forward", Icon::ArrowRight, 28., 14., fade(bright, 0.55)))
 }
 
-fn search_row(window: &Window) -> impl IntoElement {
+fn search_row(window: &Window, cx: &Context<SidebarView>) -> impl IntoElement + use<> {
     div()
         .flex()
         .flex_none()
@@ -620,7 +622,11 @@ fn search_row(window: &Window) -> impl IntoElement {
                 .child("Search"),
         )
         .child(ui::icon_button("filter", Icon::ListFilter, 28., 16., theme::MUTED).ml(px(4.)))
-        .child(ui::icon_button("new-thread", Icon::SquarePen, 28., 16., theme::MUTED))
+        .child(
+            ui::icon_button("new-thread", Icon::SquarePen, 28., 16., theme::MUTED)
+                .cursor_pointer()
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewThread))),
+        )
 }
 
 fn footer() -> impl IntoElement {
