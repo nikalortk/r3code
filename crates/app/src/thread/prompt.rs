@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, linear_color_stop, linear_gradient,
     prelude::FluentBuilder, px, relative,
 };
@@ -240,12 +240,14 @@ impl ThreadView {
     ) -> Div {
         let corner = if is_last { RADIUS } else { JOINED_RADIUS };
         if let [image] = images {
-            return self.lone_image(row, image, corner, window, cx);
+            let id = SharedString::from(format!("attachment-{}", image.id));
+            let shown = self.lone_image(row, image, corner, window, cx).id(id).cursor_pointer();
+            return div().flex_none().child(shown.on_click(Self::opens_attachment(images, 0, cx)));
         }
         let places = collage(images.len());
         let height = places.iter().map(|place| place.y + place.height).fold(0., f32::max);
         let mut frame = div().relative().flex_none().w(px(COLLAGE)).h(px(height));
-        for (image, place) in images.iter().zip(places) {
+        for (index, (image, place)) in images.iter().zip(places).enumerate() {
             let (right, bottom) = (place.x + place.width >= COLLAGE, place.y + place.height >= height);
             let radius = |is_corner: bool, radius: f32| if is_corner { radius } else { 0. };
             let corners = [
@@ -254,7 +256,15 @@ impl ThreadView {
                 radius(right && bottom, corner),
                 radius(place.x == 0. && bottom, RADIUS),
             ];
-            let cell = div().absolute().left(px(place.x)).top(px(place.y)).w(px(place.width)).h(px(place.height));
+            let cell = div()
+                .id(SharedString::from(format!("attachment-{}", image.id)))
+                .absolute()
+                .left(px(place.x))
+                .top(px(place.y))
+                .w(px(place.width))
+                .h(px(place.height))
+                .cursor_pointer()
+                .on_click(Self::opens_attachment(images, index, cx));
             frame =
                 frame.child(match self.attachment(row, image, (place.width, place.height), Fit::Cover, window, cx) {
                     Loaded::Ready(picture) => {
@@ -416,7 +426,8 @@ fn file_card(index: usize, place: usize, file: &Attachment, is_joined: bool) -> 
         .child(small_button(("download", index * 100 + place), Icon::Download, theme::MUTED))
 }
 
-fn size(bytes: u64) -> String {
+/// Such as "1.5 KB".
+pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;
     let mut unit = 0;

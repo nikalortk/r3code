@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use gpui::{App, Context, EventEmitter, SharedString, Window};
+use gpui::{App, ClickEvent, Context, EventEmitter, SharedString, Window};
 use r3code_core::{
     client::{Asset, ImageRequest},
     markdown::{Block, images},
-    model::Dimensions,
+    model::{Attachment, Dimensions},
     raster::{Fit, Space},
     timeline::{Kind, RowId, ViewedImage},
 };
@@ -16,6 +16,7 @@ use crate::{
     composer,
     document::MAX_IMAGE,
     images::Loaded,
+    ui,
     viewer::{Gallery, Shown},
 };
 
@@ -69,7 +70,7 @@ impl ThreadView {
             _ => {}
         }
         if !shown.is_empty() {
-            cx.emit(Gallery { shown, index });
+            cx.emit(Gallery { shown, index, is_draft: false });
         }
     }
 
@@ -101,8 +102,25 @@ impl ThreadView {
             }
         }
         if !shown.is_empty() {
-            cx.emit(Gallery { shown, index: opened });
+            cx.emit(Gallery { shown, index: opened, is_draft: false });
         }
+    }
+
+    /// What clicking one of the images of a prompt does.
+    pub(super) fn opens_attachment(
+        images: &[Attachment],
+        index: usize,
+        cx: &Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static + use<> {
+        let shown = images.iter().map(|image| Shown {
+            asset: Asset::Attachment { attachment_id: image.id.clone() },
+            name: ui::shared(&image.name),
+            size: None,
+            preview: None,
+        });
+        let gallery = Gallery { shown: shown.collect(), index, is_draft: false };
+        let view = cx.weak_entity();
+        move |_, _, cx| _ = view.update(cx, |_, cx| cx.emit(gallery.clone()))
     }
 
     pub(super) fn viewed_asset(&self, image: &ViewedImage) -> Asset {

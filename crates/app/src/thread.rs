@@ -14,6 +14,8 @@ mod reply;
 mod scroll;
 mod steps;
 
+pub use self::prompt::size;
+
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
@@ -213,6 +215,12 @@ impl ThreadView {
         self.is_loading_history = false;
         self.timeline = Some(update.timeline);
         self.rebuild(cx);
+    }
+
+    /// Follows what happens from now on, as after sending a prompt.
+    pub fn show_end(&mut self, cx: &mut Context<Self>) {
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
     }
 
     /// What the composer offers to do.
@@ -540,7 +548,7 @@ fn small_button(id: impl Into<ElementId>, symbol: Icon, color: Hsla) -> Stateful
 
 /// The screen's pixels in an area. Images are made for the most room they ever get, or else every
 /// other width of the window would need new ones.
-fn space((width, height): (f32, f32), fit: Fit, window: &Window) -> Space {
+pub fn space((width, height): (f32, f32), fit: Fit, window: &Window) -> Space {
     let scale = window.scale_factor();
     Space { width: (width * scale).round() as u32, height: (height * scale).round() as u32, fit }
 }

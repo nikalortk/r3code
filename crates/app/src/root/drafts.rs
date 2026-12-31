@@ -1,0 +1,505 @@
+//! What is being written, and how it gets to the server.
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use gpui::{App, AppContext, Context, Entity, Image, PathPromptOptions, SharedString, Window};
+use r3code_core::{
+    attachment::{self, File, Kind},
+    client::{Asset, Checkout, Command},
+    model::{Id, ModelSelection, Project, ThreadShell, new_id},
+    prompt::{LONGEST_TEXT, Prompt, Target, Workspace, title},
+};
+
+use super::{Overlay, Root};
+use crate::{
+    assets::Icon,
+    attachments::{Attached, Progress},
+    composer::{Action, Press},
+    editor::{Editor, Pasted},
+    landing::Settings,
+    ui,
+    viewer::{Gallery, Shown},
+};
+
+/// Uploads that take longer say so.
+const PATIENCE: Duration = Duration::from_millis(400);
+
+/// A prompt that is being written.
+pub struct Draft {
+    pub editor: Entity<Editor>,
+    pub files: Vec<Attached>,
+    /// What the user chose. Without it, a thread keeps its model.
+    pub model: Option<ModelSelection>,
+    /// The prompt that is on its way to the server.
+    pub sending: Option<Id>,
+    pub problem: Option<Problem>,
+}
+
+/// Something that did not work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub title: &'static str,
+    pub reason: SharedString,
+}
+
+impl Problem {
+    fn new(title: &'static str, reason: impl Into<SharedString>) -> Self {
+        Self { title, reason: reason.into() }
+    }
+}
+
+impl Draft {
+    pub fn new(editor: Entity<Editor>) -> Self {
+        Self { editor, files: Vec::new(), model: None, sending: None, problem: None }
+    }
+
+    /// Whether there is nothing to send.
+    pub fn is_blank(&self, cx: &App) -> bool {
+        self.files.is_empty() && self.editor.read(cx).draft().is_blank()
+    }
+
+    /// Whether anything would be lost without it.
+    pub fn is_needed(&self, cx: &App) -> bool {
+        self.model.is_some() || self.sending.is_some() || !self.is_blank(cx)
+    }
+}
+
+impl Root {
+    pub(super) fn draft(&self) -> &Draft {
+        &self.drafts[&self.open]
+    }
+
+    fn draft_mut(&mut self) -> &mut Draft {
+        self.drafts.get_mut(&self.open).expect("whatever is open has a draft")
+    }
+
+    /// The thread that is open, if the server has listed it already.
+    fn open_thread(&self) -> Option<&Arc<ThreadShell>> {
+        self.shell.thread(self.open.as_ref()?)
+    }
+
+    /// The project of a new thread: what the user picked, or else where they wrote last.
+    pub(super) fn project(&self) -> Option<&Arc<Project>> {
+        match &self.new_project {
+            Some(id) => self.shell.project(id),
+            None => self.project_of(self.example.as_ref()?),
+        }
+    }
+
+    /// The model that the next prompt goes to.
+    pub(super) fn model(&self) -> Option<ModelSelection> {
+        if let Some(chosen) = &self.draft().model {
+            return Some(chosen.clone());
+        }
+        if self.open.is_some() {
+            return self.open_thread()?.model_selection.clone();
+        }
+        let example = self.example.as_ref().and_then(|thread| thread.model_selection.as_ref());
+        self.models.first_choice(self.project().map(|project| &**project), self.last_model.as_ref().or(example))
+    }
+
+    /// What the agent may do without asking.
+    pub(super) fn access(&self) -> Option<(Icon, SharedString)> {
+        let mode = match &self.open {
+            Some(_) => self.open_thread()?.runtime_mode.clone(),
+            None => Some(self.models.runtime_mode(self.project().filter(|_| self.models.is_known())?)),
+        };
+        Some(match &*mode? {
+            "approval-required" => (Icon::Lock, "Supervised".into()),
+            "auto-accept-edits" => (Icon::PenLine, "Auto-accept edits".into()),
+            "auto" => (Icon::ShieldCheck, "Auto".into()),
+            "full-access" => (Icon::ShieldOff, "Full access".into()),
+            other => (Icon::Shield, SharedString::new(other)),
+        })
+    }
+
+    /// Where a new thread works. `None` while that is not known yet.
+    fn workspace(&self) -> Option<Workspace> {
+        let project = self.project().filter(|_| self.models.is_known())?;
+        let checkout = self.checkouts.get(&project.workspace_root)?;
+        let is_worktree = checkout.is_repository
+            && checkout.base.is_some()
+            && !self.models.is_scratch(project)
+            && self.models.prefers_worktree(project, checkout.prefers_worktree);
+        Some(if is_worktree {
+            let start_from_origin = checkout.has_remote && self.models.starts_from_origin();
+            Workspace::Worktree { base_ref: checkout.base.clone(), start_from_origin }
+        } else {
+            Workspace::Folder
+        })
+    }
+
+    /// Describes how a new thread starts.
+    pub(super) fn settings(&self) -> Settings {
+        let access = self.access();
+        let checkout = self.project().and_then(|project| self.checkouts.get(&project.workspace_root));
+        let (Some(checkout), Some(workspace)) = (checkout, self.workspace()) else {
+            return Settings { access, ..Settings::default() };
+        };
+        match workspace {
+            Workspace::Worktree { base_ref, start_from_origin } => {
+                let remote = if start_from_origin { " (remote)" } else { "" };
+                Settings {
+                    folder: Some((Icon::FolderGit, "New worktree".into())),
+                    branch: base_ref.map(|base| format!("From {base}{remote}").into()),
+                    access,
+                }
+            }
+            Workspace::Folder if checkout.is_repository => Settings {
+                folder: Some((Icon::Folder, "Current checkout".into())),
+                branch: checkout.branch.as_ref().map(ui::shared),
+                access,
+            },
+            Workspace::Folder => Settings { access, ..Settings::default() },
+        }
+    }
+
+    /// Finds out what a new thread can start from, once its project is known.
+    pub(super) fn follow_project(&mut self) {
+        if self.open.is_some() {
+            self.asked_checkout = None;
+            return;
+        }
+        let folder = self.project().map(|project| project.workspace_root.clone());
+        if self.asked_checkout != folder {
+            if let Some(folder) = &folder {
+                self.client.send(Command::LoadCheckout(folder.clone()));
+            }
+            self.asked_checkout = folder;
+        }
+    }
+
+    pub(super) fn set_checkout(
+        &mut self,
+        folder: Arc<str>,
+        checkout: Checkout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.checkouts.insert(folder, checkout);
+        self.send_if_ready(window, cx);
+    }
+
+    /// Starts over with a new thread in this project, or in none. What was written stays.
+    pub(super) fn start_in(&mut self, project: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(None, window, cx);
+        match project {
+            Some(project) => self.set_project(project, cx),
+            None => {
+                self.awaits_scratch = true;
+                self.client.send(Command::LoadScratch);
+            }
+        }
+    }
+
+    pub(super) fn set_scratch(&mut self, project: Result<Id, String>, cx: &mut Context<Self>) {
+        // The user may have picked a project in the meantime.
+        if !std::mem::take(&mut self.awaits_scratch) {
+            return;
+        }
+        match project {
+            Ok(project) => self.set_project(project, cx),
+            Err(reason) => self.complain(&None, Problem::new("Couldn't start without a project", reason), cx),
+        }
+    }
+
+    fn set_project(&mut self, project: Id, cx: &mut Context<Self>) {
+        self.awaits_scratch = false;
+        self.new_project = Some(project);
+        self.follow_project();
+        self.tell_sidebar(cx);
+        cx.notify();
+    }
+
+    fn complain(&mut self, draft: &Option<Id>, problem: Problem, cx: &mut Context<Self>) {
+        if let Some(draft) = self.drafts.get_mut(draft) {
+            draft.problem = Some(problem);
+        }
+        self.fit_composer(cx);
+        cx.notify();
+    }
+
+    pub(super) fn press(&mut self, press: &Press, window: &mut Window, cx: &mut Context<Self>) {
+        match press {
+            Press::Attach => self.pick_files(window, cx),
+            Press::Open(id) => self.open_file(id, window, cx),
+            Press::Remove(id) => self.remove(id, cx),
+            Press::Retry(id) => self.retry(id, cx),
+            Press::Model => self.toggle_models(window, cx),
+            Press::Act => self.submit(window, cx),
+            Press::Project => self.pick_project(window, cx),
+            Press::NoProject => self.start_in(None, window, cx),
+            Press::Dismiss => {
+                self.draft_mut().problem = None;
+                self.fit_composer(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Lets the user choose files with the system's own dialog.
+    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.open.clone();
+        let options =
+            PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) };
+        let picked = cx.prompt_for_paths(options);
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = picked.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                match picked {
+                    Ok(Ok(Some(paths))) => this.attach_paths(draft, paths, cx),
+                    Ok(Err(error)) => {
+                        let reason = error.to_string().lines().next().unwrap_or_default().to_owned();
+                        this.complain(&draft, Problem::new("Couldn't open the file dialog", reason), cx);
+                    }
+                    // Nothing was picked.
+                    Ok(Ok(None)) | Err(_) => {}
+                }
+                this.draft().editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn attach_paths(&mut self, draft: Option<Id>, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let read = move || paths.iter().take(attachment::MOST + 1).map(|path| File::read(path)).collect();
+        self.attach_when_read(draft, read, cx);
+    }
+
+    pub(super) fn attach_pasted(&mut self, pasted: Vec<Pasted>, cx: &mut Context<Self>) {
+        let read = move || {
+            let read = |pasted: &Pasted| match pasted {
+                Pasted::Path(path) => File::read(path),
+                Pasted::Image(Image { format, bytes, .. }) => {
+                    // Drawings are "image/svg+xml".
+                    let ending = format.mime_type().split(['/', '+']).nth(1).unwrap_or("png");
+                    File::new(&format!("image.{ending}"), bytes.clone())
+                }
+            };
+            pasted.iter().map(read).collect()
+        };
+        self.attach_when_read(self.open.clone(), read, cx);
+    }
+
+    /// Reads files in the background, because they can be large or far away.
+    fn attach_when_read(
+        &mut self,
+        draft: Option<Id>,
+        read: impl FnOnce() -> Vec<Result<File, attachment::Error>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let files = cx.background_spawn(async move { read() });
+        cx.spawn(async move |this, cx| {
+            let files = files.await;
+            _ = this.update(cx, |this, cx| this.attach(&draft, files, cx));
+        })
+        .detach();
+    }
+
+    fn attach(&mut self, key: &Option<Id>, files: Vec<Result<File, attachment::Error>>, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts.get_mut(key).filter(|draft| draft.sending.is_none()) else { return };
+        draft.problem = None;
+        for file in files {
+            let checked = file.and_then(|file| {
+                attachment::check(draft.files.iter().map(|attached| &*attached.file), &file)?;
+                Ok(file)
+            });
+            match checked {
+                Ok(file) => {
+                    let (id, file) = (new_id(), Arc::new(file));
+                    self.client.send(Command::Upload { id: id.clone(), file: file.clone() });
+                    Self::watch(id.clone(), cx);
+                    draft.files.push(Attached { id, file, progress: Progress::Uploading { is_slow: false } });
+                }
+                Err(error) => draft.problem = Some(Problem::new("Not attached", error.to_string())),
+            }
+        }
+        self.fit_composer(cx);
+        cx.notify();
+    }
+
+    /// Says that a file is still on its way, if it takes long.
+    fn watch(id: Id, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PATIENCE).await;
+            _ = this.update(cx, |this, cx| {
+                if let Some(attached) = this.attached(&id)
+                    && matches!(attached.progress, Progress::Uploading { .. })
+                {
+                    attached.progress = Progress::Uploading { is_slow: true };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn attached(&mut self, id: &Id) -> Option<&mut Attached> {
+        self.drafts.values_mut().flat_map(|draft| &mut draft.files).find(|attached| attached.id == *id)
+    }
+
+    pub(super) fn uploaded(&mut self, id: &Id, result: Result<(), String>) {
+        if let Some(attached) = self.attached(id) {
+            attached.progress = result.map_or_else(|reason| Progress::Failed(reason.into()), |()| Progress::Done);
+        }
+    }
+
+    fn remove(&mut self, id: &Id, cx: &mut Context<Self>) {
+        let draft = self.draft_mut();
+        if draft.sending.is_none() {
+            draft.files.retain(|attached| attached.id != *id);
+            draft.problem = None;
+            self.client.send(Command::Discard(id.clone()));
+            self.fit_composer(cx);
+            cx.notify();
+        }
+    }
+
+    fn retry(&mut self, id: &Id, cx: &mut Context<Self>) {
+        if let Some(attached) = self.attached(id) {
+            attached.progress = Progress::Uploading { is_slow: false };
+            let file = attached.file.clone();
+            self.client.send(Command::Upload { id: id.clone(), file });
+            Self::watch(id.clone(), cx);
+            self.draft_mut().problem = None;
+            self.fit_composer(cx);
+            cx.notify();
+        }
+    }
+
+    /// Shows an attached image together with the others.
+    fn open_file(&mut self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        let images: Vec<_> = self.draft().files.iter().filter(|attached| attached.file.is_image()).collect();
+        let Some(index) = images.iter().position(|attached| attached.id == *id) else { return };
+        let shown = images.into_iter().map(|attached| Shown {
+            asset: Asset::Upload(attached.id.clone()),
+            name: ui::shared(&attached.file.name),
+            size: None,
+            preview: None,
+        });
+        let gallery = Gallery { shown: shown.collect(), index, is_draft: true };
+        self.view(&gallery, window, cx);
+    }
+
+    /// Sends what is written, if there is anything.
+    pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_eager = false;
+        let draft = self.draft();
+        if draft.sending.is_some() || draft.is_blank(cx) {
+            return;
+        }
+        if self.offline.is_some() {
+            // The notice says what is wrong, but may not show yet.
+            self.show_notice(true, cx);
+            return;
+        }
+        let text: Arc<str> = draft.editor.read(cx).draft().text().trim().into();
+        let has_failed = draft.files.iter().any(|attached| matches!(attached.progress, Progress::Failed(_)));
+        let key = self.open.clone();
+        if text.encode_utf16().count() > LONGEST_TEXT {
+            self.complain(&key, Problem::new("The prompt is too long", "It can have at most 120,000 characters."), cx);
+            return;
+        }
+        if has_failed {
+            let reason = "Try again with the failed ones, or remove them.";
+            self.complain(&key, Problem::new("Some attachments are missing", reason), cx);
+            return;
+        }
+        let model = self.model();
+        let (thread, target) = match &self.open {
+            Some(thread) => {
+                let is_steer = self.thread.read(cx).action() == Action::Stop;
+                (thread.clone(), Target::Thread { is_steer })
+            }
+            None => {
+                let Some(project) = self.project().cloned() else {
+                    self.pick_project(window, cx);
+                    return;
+                };
+                let Some(workspace) = self.workspace() else {
+                    // It goes out as soon as the server has said how threads start here.
+                    self.is_eager = true;
+                    return;
+                };
+                let files = self.draft().files.iter().map(|attached| (attached.file.kind, &*attached.file.name));
+                let target = Target::New {
+                    project: project.id.clone(),
+                    title: title(&text, files.collect::<Vec<(Kind, &str)>>()),
+                    workspace,
+                    runtime_mode: self.models.runtime_mode(&project),
+                };
+                (new_id(), target)
+            }
+        };
+        let Some(model) = model else {
+            let reason = "T3 Code has no model that is ready.";
+            self.complain(&key, Problem::new("Couldn't send the prompt", reason), cx);
+            return;
+        };
+        let draft = self.draft_mut();
+        let attachments = draft.files.iter().map(|attached| attached.id.clone()).collect();
+        let prompt = Prompt { id: new_id(), thread, text, attachments, model, target };
+        draft.sending = Some(prompt.id.clone());
+        draft.problem = None;
+        draft.editor.clone().update(cx, |editor, _| editor.set_locked(true));
+        self.client.send(Command::Send(prompt.into()));
+        self.fit_composer(cx);
+        cx.notify();
+    }
+
+    /// Sends a prompt that only waited for what the server says about its project.
+    pub(super) fn send_if_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_eager && self.open.is_none() {
+            self.submit(window, cx);
+        }
+    }
+
+    /// The server took a prompt, or did not.
+    pub(super) fn sent(
+        &mut self,
+        prompt: &Prompt,
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_new = matches!(prompt.target, Target::New { .. });
+        let key = (!is_new).then(|| prompt.thread.clone());
+        let Some(draft) = self.drafts.get_mut(&key).filter(|draft| draft.sending.as_ref() == Some(&prompt.id)) else {
+            return;
+        };
+        draft.sending = None;
+        draft.editor.clone().update(cx, |editor, _| editor.set_locked(false));
+        if let Err(reason) = result {
+            self.complain(&key, Problem::new("Couldn't send the prompt", reason), cx);
+            return;
+        }
+        self.last_model = Some(prompt.model.clone());
+        self.drafts.remove(&key);
+        if key == self.open {
+            if is_new {
+                self.new_project = None;
+                self.open(Some(prompt.thread.clone()), window, cx);
+            } else {
+                self.open_editor(window, cx);
+                self.thread.update(cx, |thread, cx| thread.show_end(cx));
+            }
+        } else {
+            // The user went on to something else.
+            self.tell_sidebar(cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(Overlay::Models(_))) {
+            self.close_overlay(window, cx);
+        } else if self.draft().sending.is_none() {
+            self.open_models(window, cx);
+        }
+    }
+
+    pub(super) fn set_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
+        self.draft_mut().model = Some(model);
+        cx.notify();
+    }
+}

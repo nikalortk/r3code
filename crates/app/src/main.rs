@@ -1,6 +1,7 @@
 //! R3 Code's window.
 
 mod assets;
+mod attachments;
 mod canvas;
 mod composer;
 mod details;
@@ -10,6 +11,8 @@ mod files;
 mod header;
 mod images;
 mod landing;
+mod model_picker;
+mod project_picker;
 mod root;
 mod sidebar;
 mod text;
@@ -45,6 +48,7 @@ fn main() {
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
         cx.on_action(|_: &Quit, cx| cx.quit());
         editor::bind_keys(cx);
+        root::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" }, Quit, None)]);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let options = WindowOptions {
