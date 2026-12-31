@@ -2,11 +2,13 @@
 //! that takes longer than a frame may: reading JSON and Markdown, and decoding images.
 
 mod backend;
+#[cfg(debug_assertions)]
+mod dev;
 mod http;
 mod session;
 mod socket;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -54,12 +56,36 @@ pub struct Options {
     /// Such as "http://127.0.0.1:3773".
     pub server: Option<String>,
     pub token: Option<String>,
+    /// Start a server of our own that only has fake models. Only debug builds can.
+    pub fake_models: bool,
 }
 
 impl Options {
+    /// Debug builds use fake models, unless they are given a server or `R3CODE_FAKE_MODELS=0`.
     pub fn from_env() -> Self {
         let read = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
-        Self { server: read("R3CODE_SERVER_URL"), token: read("R3CODE_TOKEN") }
+        let server = read("R3CODE_SERVER_URL");
+        let fake_models =
+            cfg!(debug_assertions) && server.is_none() && read("R3CODE_FAKE_MODELS").as_deref() != Some("0");
+        Self { server, token: read("R3CODE_TOKEN"), fake_models }
+    }
+
+    /// T3 Code's folder.
+    fn t3_home(&self) -> PathBuf {
+        #[cfg(debug_assertions)]
+        if self.fake_models {
+            return dev::home();
+        }
+        t3_home()
+    }
+
+    /// Makes sure that the server these options name runs.
+    async fn start_server(&self) -> Result<(), session::Error> {
+        #[cfg(debug_assertions)]
+        if self.fake_models {
+            return dev::start().await;
+        }
+        Ok(())
     }
 }
 

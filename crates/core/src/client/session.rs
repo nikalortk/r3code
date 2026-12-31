@@ -28,6 +28,8 @@ pub enum Error {
     NoCli,
     #[error("Couldn't sign in to T3 Code: {0}")]
     SignIn(String),
+    #[error("Couldn't start T3 Code with fake models: {0}")]
+    Dev(String),
 }
 
 /// Access to one server.
@@ -67,7 +69,8 @@ pub fn find_server(options: &Options) -> Result<String, Error> {
     let origin = match &options.server {
         Some(url) => url.clone(),
         None => {
-            let runtime = fs::read(t3_home().join("userdata/server-runtime.json")).map_err(|_| Error::NotRunning)?;
+            let runtime =
+                fs::read(options.t3_home().join("userdata/server-runtime.json")).map_err(|_| Error::NotRunning)?;
             serde_json::from_slice::<Runtime>(&runtime).map_err(|_| Error::NotRunning)?.origin
         }
     };
@@ -95,7 +98,7 @@ pub async fn sign_in(options: &Options, environment_id: &str, renew: bool) -> Re
     {
         return Ok(session.token);
     }
-    let session = issue().await?;
+    let session = issue(&options.t3_home()).await?;
     // Without the file the next start only signs in again.
     _ = store(&file, &session);
     Ok(session.token)
@@ -113,11 +116,14 @@ fn store(file: &Path, session: &Session) -> std::io::Result<()> {
     fs::rename(new, file)
 }
 
-async fn issue() -> Result<Session, Error> {
-    let bundled = t3_home().join("bin/t3");
+async fn issue(t3_home: &Path) -> Result<Session, Error> {
+    let bundled = t3_home.join("bin/t3");
     let program = if bundled.is_file() { bundled } else { PathBuf::from("t3") };
     let mut command = Command::new(program);
-    command.args(["auth", "session", "issue", "--label", "R3 Code", "--json"]).kill_on_drop(true);
+    command
+        .args(["auth", "session", "issue", "--label", "R3 Code", "--json"])
+        .env("T3CODE_HOME", t3_home)
+        .kill_on_drop(true);
     for scope in SCOPES {
         command.args(["--scope", scope]);
     }

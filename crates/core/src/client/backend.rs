@@ -227,6 +227,7 @@ async fn wait(
 }
 
 async fn connect(options: &Options) -> Result<(Arc<Server>, Environment, Socket), Error> {
+    options.start_server().await?;
     let host = session::find_server(options)?;
     let environment = http::get(&host, "/.well-known/t3/environment", None).await?;
     let environment: Environment = serde_json::from_slice(&environment).map_err(|_| http::Error::Unreachable)?;

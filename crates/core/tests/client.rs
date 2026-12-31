@@ -165,7 +165,8 @@ async fn start() -> (Client, Updates, mpsc::UnboundedReceiver<Value>) {
             tokio::spawn(serve(stream, sender.clone()));
         }
     });
-    let (client, updates) = Client::start(Options { server: Some(server), token: Some("secret".into()) });
+    let (client, updates) =
+        Client::start(Options { server: Some(server), token: Some("secret".into()), fake_models: false });
     (client, updates, requests)
 }
 
