@@ -43,13 +43,43 @@ const TOGGLE_LEFT: f32 = 10.;
 /// Where a title begins next to that button.
 pub const AFTER_TOGGLE: f32 = TOGGLE_LEFT + TOGGLE + 12.;
 
-/// The sidebar leaves some of its room to the thread in a narrow window.
-pub fn width(window: &Window) -> Pixels {
-    (window.viewport_size().width - px(640.)).floor().clamp(px(208.), px(256.))
+/// In a window that is narrower than this, the sidebar lies over the page. In T3 Code, it does so
+/// below 768 pixels of its page, which are larger on a desktop with larger text.
+const DOCKED_FROM: f32 = 768.;
+/// What the sidebar leaves free of the page that it lies over.
+const BESIDE_SHEET: f32 = 12.;
+
+/// Where the sidebar is in the window, and how wide it is there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// Next to the page.
+    Docked(f32),
+    /// Over the page, only for as long as the user needs it.
+    Sheet(f32),
 }
 
-fn row_width(window: &Window) -> Pixels {
-    width(window) - px(17.)
+impl Place {
+    /// A docked sidebar leaves some of its room to the thread before it becomes a sheet.
+    pub fn new(window_width: f32, text_scale: f32) -> Self {
+        if window_width < DOCKED_FROM * text_scale {
+            Self::Sheet((window_width - BESIDE_SHEET).max(0.))
+        } else {
+            Self::Docked((window_width - 640.).floor().clamp(208., 256.))
+        }
+    }
+
+    pub fn is_sheet(self) -> bool {
+        matches!(self, Self::Sheet(_))
+    }
+
+    pub fn width(self) -> f32 {
+        let (Self::Docked(width) | Self::Sheet(width)) = self;
+        width
+    }
+
+    fn row_width(self) -> Pixels {
+        px(self.width() - 17.)
+    }
 }
 
 pub enum SidebarEvent {
@@ -70,6 +100,8 @@ pub struct DraftCard {
 #[derive(Default)]
 pub struct Art {
     pub forge: Option<Picture>,
+    /// The forge from right to left. Side by side with the other, it goes on without an edge.
+    pub mirrored_forge: Option<Picture>,
     pub logo: Option<Picture>,
     pub grain: Option<Picture>,
 }
@@ -78,6 +110,7 @@ pub struct SidebarView {
     shell: Arc<Shell>,
     environment: Option<Arc<Environment>>,
     images: Entity<Images>,
+    place: Place,
     art: Art,
     sections: Sidebar,
     draft: Option<DraftCard>,
@@ -100,12 +133,13 @@ pub struct SidebarView {
 impl EventEmitter<SidebarEvent> for SidebarView {}
 
 impl SidebarView {
-    pub fn new(images: Entity<Images>, cx: &mut Context<Self>) -> Self {
+    pub fn new(images: Entity<Images>, place: Place, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         Self {
             shell: Arc::default(),
             environment: None,
             images,
+            place,
             art: Art::default(),
             sections: Sidebar::default(),
             draft: None,
@@ -150,6 +184,13 @@ impl SidebarView {
     pub fn set_open(&mut self, open: Option<Id>, window: &Window, cx: &mut Context<Self>) {
         self.open = open;
         self.visit(window, cx);
+    }
+
+    pub fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        if self.place != place {
+            self.place = place;
+            cx.notify();
+        }
     }
 
     pub fn set_steps(&mut self, back: bool, forward: bool, cx: &mut Context<Self>) {
@@ -252,32 +293,36 @@ impl SidebarView {
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Go(direction))))
                 })
         };
-        div()
+        let bar = div()
             .flex()
             .flex_none()
             .items_center()
             .h(px(header::HEIGHT))
             .pl(px(AFTER_TOGGLE))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-            .child(
-                div()
-                    .relative()
-                    .top(px(1.))
-                    .flex_none()
-                    .w(px(LOGO.0))
-                    .h(px(LOGO.1))
-                    .children(self.art.logo.as_ref().map(|logo| img(logo.image.clone()).size_full())),
-            )
-            .child(
-                div()
-                    .ml(px(4.))
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .text_color(theme().sidebar_title_muted)
-                    .child("Code"),
-            )
-            .child(button("back", Icon::ArrowLeft, Direction::Back, self.can_go_back).ml(px(4.)))
-            .child(button("forward", Icon::ArrowRight, Direction::Forward, self.can_go_forward))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move());
+        // As in T3 Code, a sidebar that is only there for a moment has no name and no arrows.
+        if self.place.is_sheet() {
+            return bar;
+        }
+        bar.child(
+            div()
+                .relative()
+                .top(px(1.))
+                .flex_none()
+                .w(px(LOGO.0))
+                .h(px(LOGO.1))
+                .children(self.art.logo.as_ref().map(|logo| img(logo.image.clone()).size_full())),
+        )
+        .child(
+            div()
+                .ml(px(4.))
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(theme().sidebar_title_muted)
+                .child("Code"),
+        )
+        .child(button("back", Icon::ArrowLeft, Direction::Back, self.can_go_back).ml(px(4.)))
+        .child(button("forward", Icon::ArrowRight, Direction::Forward, self.can_go_forward))
     }
 
     fn is_unsent(&self, thread: &ThreadShell) -> bool {
@@ -410,7 +455,7 @@ impl SidebarView {
             .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Open(id.clone()))))
     }
 
-    fn shelf_header(&self, label: &'static str, count: usize, expanded: bool, window: &Window) -> Stateful<Div> {
+    fn shelf_header(&self, label: &'static str, count: usize, expanded: bool) -> Stateful<Div> {
         let chevron = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
         div()
             .id(label)
@@ -418,7 +463,7 @@ impl SidebarView {
             .flex_none()
             .items_center()
             .ml(px(2.))
-            .w(row_width(window) - px(4.))
+            .w(self.place.row_width() - px(4.))
             .h(px(32.))
             .pl(px(8.))
             .pr(px(8.))
@@ -447,38 +492,38 @@ impl SidebarView {
         }
         rows.push(div().flex_1().into_any_element());
         if !working.is_empty() {
-            let header = self.shelf_header("Working", working.len(), self.working_expanded, window).on_click(
-                cx.listener(|this, _, _, cx| {
+            let header = self.shelf_header("Working", working.len(), self.working_expanded).on_click(cx.listener(
+                |this, _, _, cx| {
                     this.working_expanded = !this.working_expanded;
                     this._clock = Self::clock(cx);
                     cx.notify();
-                }),
-            );
+                },
+            ));
             rows.push(header.into_any_element());
             for thread in self.shown_working() {
                 rows.push(self.card(thread, window, cx));
             }
         }
         if !snoozed.is_empty() {
-            let header = self.shelf_header("Snoozed", snoozed.len(), self.snoozed_expanded, window).on_click(
-                cx.listener(|this, _, _, cx| {
+            let header = self.shelf_header("Snoozed", snoozed.len(), self.snoozed_expanded).on_click(cx.listener(
+                |this, _, _, cx| {
                     this.snoozed_expanded = !this.snoozed_expanded;
                     cx.notify();
-                }),
-            );
+                },
+            ));
             rows.push(header.into_any_element());
             for thread in snoozed.iter().filter(|thread| self.snoozed_expanded || self.is_open(thread)) {
                 rows.push(self.line(thread, wake_label(thread, now), false, window, cx));
             }
         }
         if !settled.is_empty() {
-            let header = self.shelf_header("Settled", settled.len(), self.settled_expanded, window).on_click(
-                cx.listener(|this, _, _, cx| {
+            let header = self.shelf_header("Settled", settled.len(), self.settled_expanded).on_click(cx.listener(
+                |this, _, _, cx| {
                     this.settled_expanded = !this.settled_expanded;
                     this.settled_shown = SETTLED_FIRST_PAGE;
                     cx.notify();
-                }),
-            );
+                },
+            ));
             rows.push(header.into_any_element());
             let shown = if self.settled_expanded { self.settled_shown } else { 0 };
             for (index, thread) in settled.iter().enumerate() {
@@ -497,7 +542,7 @@ impl SidebarView {
                 .flex_col()
                 .min_h_full()
                 .ml(px(8.))
-                .w(row_width(window))
+                .w(self.place.row_width())
                 .pt(px(6.))
                 .pb(px(4.))
                 .gap(px(1.))
@@ -614,15 +659,22 @@ fn status_label(status: Status, now: Ts) -> Div {
 
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let forge = self
-            .art
-            .forge
-            .as_ref()
-            .map(|forge| img(forge.image.clone()).absolute().top_0().left_0().w(px(FORGE.0)).h(px(FORGE.1)));
-        let tiles = (f32::from(window.viewport_size().height) / GRAIN).ceil() as usize;
+        let width = self.place.width();
+        // Whole pixels of the screen, or there would be a line between two parts.
+        let forge_width = (FORGE.0 * window.scale_factor()).round() / window.scale_factor();
+        // Next to the page, one part and the border fill the sidebar.
+        let parts = ((width - 1.) / forge_width).ceil() as usize;
+        let forges = [&self.art.forge, &self.art.mirrored_forge].into_iter().cycle().take(parts).enumerate();
+        let forge = forges.filter_map(|(part, forge)| {
+            let left = px(part as f32 * forge_width);
+            Some(img(forge.as_ref()?.image.clone()).absolute().top_0().left(left).w(px(forge_width)).h(px(FORGE.1)))
+        });
+        let tiles = |length: f32| 0..(length / GRAIN).ceil() as usize;
+        let places = tiles(window.viewport_size().height.into())
+            .flat_map(|row| tiles(width).map(move |column| [row, column].map(|tile| px(tile as f32 * GRAIN))));
         let grain = self.art.grain.iter().flat_map(|grain| {
-            (0..tiles)
-                .map(|tile| img(grain.image.clone()).absolute().top(px(tile as f32 * GRAIN)).left_0().size(px(GRAIN)))
+            let image = &grain.image;
+            places.clone().map(|[top, left]| img(image.clone()).absolute().top(top).left(left).size(px(GRAIN)))
         });
         let base = div().border_r_1().border_color(theme().sidebar_edge).bg(theme().sidebar);
         styled(base.text_color(theme().sidebar_text), Part::Sidebar)
@@ -632,9 +684,9 @@ impl Render for SidebarView {
             .size_full()
             .overflow_hidden()
             .children(grain)
-            .when_some(forge, ParentElement::child)
+            .children(forge)
             .child(self.title_bar(cx))
-            .child(search_row(window, cx))
+            .child(search_row(self.place, cx))
             .child(self.list(window, cx))
             .child(footer())
     }
@@ -658,14 +710,14 @@ fn title_button_colors() -> (Hsla, Hsla) {
     (theme().sidebar_title, if theme().has_artwork { fade(WHITE, 0.1) } else { theme().accent })
 }
 
-fn search_row(window: &Window, cx: &Context<SidebarView>) -> impl IntoElement + use<> {
+fn search_row(place: Place, cx: &Context<SidebarView>) -> impl IntoElement + use<> {
     div()
         .flex()
         .flex_none()
         .items_center()
         .mt(px(8.))
         .ml(px(8.))
-        .w(row_width(window))
+        .w(place.row_width())
         .h(px(32.))
         .child(
             div()
@@ -722,4 +774,21 @@ fn footer() -> impl IntoElement {
                         .bg(theme().sidebar_text),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_narrow_window_has_the_sidebar_over_its_page() {
+        assert_eq!(Place::new(767., 1.), Place::Sheet(755.));
+        assert_eq!(Place::new(768., 1.), Place::Docked(208.));
+        assert_eq!(Place::new(880., 1.), Place::Docked(240.));
+        assert_eq!(Place::new(1512., 1.), Place::Docked(256.));
+        // With larger text, a window needs more room.
+        assert_eq!(Place::new(794., 1.1875), Place::Sheet(782.));
+        assert_eq!(Place::new(911., 1.1875), Place::Sheet(899.));
+        assert_eq!(Place::new(912., 1.1875), Place::Docked(256.));
+    }
 }

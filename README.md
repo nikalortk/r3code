@@ -23,6 +23,8 @@ Click a picture in a reply or among an agent's steps to open it. Click it again 
 
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
 
+In a window narrower than 768 pixels, the list lies over the page instead of next to it, as in T3 Code. It is hidden at first, and closes when you open a thread, press Escape or click beside it. If your desktop has larger text, this already happens in wider windows: at a text scale of 1.25, below 960 pixels. R3 Code reads that scale when it starts.
+
 The arrows next to the logo go back to what was open before, and forward again. So do Ctrl+[ and Ctrl+], and the thumb buttons of a mouse.
 
 It looks like your T3 Code, too: see [Themes](#themes).
