@@ -1,0 +1,253 @@
+//! The card with a thread's computer, folder, branch and pull requests.
+
+use std::sync::Arc;
+
+use gpui::{Div, FontWeight, Hsla, ParentElement, SharedString, Styled, div, prelude::FluentBuilder, px};
+use r3code_core::{
+    client::Changes,
+    model::{Environment, Project, PullRequest, RunStatus, ThreadShell},
+    shell::Shell,
+    sidebar::shown_pull_request,
+};
+
+use crate::{
+    assets::{Icon, icon},
+    header,
+    theme::{self, Fonts, fade},
+    ui::{self, grouped},
+};
+
+pub const WIDTH: f32 = 280.;
+/// The card's distance from the window and the header.
+pub const GAP: f32 = 12.;
+/// In lower windows there is no card.
+pub const LOWEST_WINDOW: f32 = header::HEIGHT + 2. * GAP + 160.;
+
+const BACKGROUND: Hsla = theme::hex(0x0e0e0e);
+const LABEL: Hsla = fade(theme::FOREGROUND, 0.8);
+/// The space inside of the card's border, next to its icons.
+const INSET: f32 = 19.;
+/// Where labels start.
+const TEXT: f32 = 45.;
+
+/// Everything a card shows, in groups with a line between them.
+fn card(sections: impl IntoIterator<Item = Div>) -> Div {
+    let sections = sections.into_iter().enumerate().map(|(index, section)| {
+        section
+            .flex()
+            .flex_col()
+            .pt(px(8.))
+            .pb(px(10.))
+            .when(index > 0, |section| section.border_t_1().border_color(theme::DIVIDER))
+    });
+    let card = div()
+        .flex()
+        .flex_col()
+        .max_h_full()
+        .overflow_hidden()
+        .rounded(px(16.))
+        .border_1()
+        .border_color(fade(theme::FOREGROUND, 0.1))
+        .bg(BACKGROUND)
+        .text_size(px(13.))
+        .line_height(px(19.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(LABEL)
+        .children(sections);
+    div().absolute().top(px(header::HEIGHT + GAP)).right(px(GAP)).bottom(px(GAP)).w(px(WIDTH)).child(card)
+}
+
+fn row(symbol: Icon, color: Hsla, label: impl Into<SharedString>) -> Div {
+    // Computers are drawn a little larger, the plus a little smaller.
+    let (inset, side) = match symbol {
+        Icon::Laptop | Icon::Monitor | Icon::Server | Icon::Smartphone => (INSET - 1., 18.),
+        Icon::Plus => (INSET, 14.),
+        _ => (INSET, 16.),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(32.))
+        .pl(px(inset))
+        .pr(px(INSET))
+        .child(icon(symbol, side, color))
+        .child(ui::cut_off(label).flex_1().ml(px(TEXT - inset - side)))
+}
+
+fn menu_row(symbol: Icon, label: impl Into<SharedString>) -> Div {
+    row(symbol, theme::MUTED, label).pr(px(16.)).child(icon(Icon::ChevronDown, 16., theme::MUTED))
+}
+
+/// The computer and the folder that a thread works in, and what to do with it. Folders without
+/// git have no row of their own.
+fn place(environment: Option<&Arc<Environment>>, folder: Option<Div>) -> Div {
+    let computer = environment.map(|environment| {
+        let machine = ui::machine_icon(environment.platform.machine.as_deref());
+        row(machine, theme::MUTED, ui::shared(&environment.label))
+            .text_color(theme::MUTED)
+            .when(folder.is_none(), |row| row.child(icon(Icon::Folder, 16., theme::MUTED)))
+    });
+    div().children(computer).children(folder).child(menu_row(Icon::FolderClosed, "Open in Files")).child(row(
+        Icon::Plus,
+        LABEL,
+        "Add project script",
+    ))
+}
+
+/// The card of a thread that does not exist yet.
+pub fn new_thread_card(environment: Option<&Arc<Environment>>) -> Div {
+    let folder = menu_row(Icon::FolderGit, "New worktree");
+    card([place(environment, Some(folder)), div().child(menu_row(Icon::GitBranch, "From main (remote)"))])
+}
+
+pub fn thread_card(
+    thread: &ThreadShell,
+    project: Option<&Arc<Project>>,
+    shell: &Shell,
+    environment: Option<&Arc<Environment>>,
+    changes: Option<&Changes>,
+    fonts: &Fonts,
+) -> Div {
+    let worktree = thread.worktree_path.as_deref().and_then(|path| path.rsplit('/').find(|part| !part.is_empty()));
+    let has_git = thread.branch.is_some() || project.is_some_and(|project| project.repository_identity.is_some());
+    let folder = match worktree {
+        Some(name) => Some(row(Icon::FolderGit, theme::MUTED, SharedString::from(name.to_owned()))),
+        None => has_git.then(|| row(Icon::Folder, theme::MUTED, "Local checkout")),
+    };
+    let folder = folder.map(|folder| folder.text_color(theme::MUTED));
+    // The folder may be on another branch by now.
+    let branch = changes.and_then(|changes| changes.branch.as_ref()).or(thread.branch.as_ref());
+    let pull_request = shown_pull_request(thread);
+    let has_work = branch.is_some() || pull_request.is_some() || changes.is_some();
+    let work = has_work.then(|| {
+        div()
+            .when_some(branch, |work, branch| work.child(menu_row(Icon::GitBranch, ui::shared(branch))))
+            .when_some(pull_request, |work, pull_request| work.child(pull_request_row(pull_request)))
+            .when_some(changes, |work, changes| work.child(changes_row(changes, fonts)))
+    });
+    let mut side_chats = shell
+        .threads
+        .iter()
+        .filter(|other| {
+            other.lineage.side_chat == Some(true) && other.lineage.parent_thread_id.as_ref() == Some(&thread.id)
+        })
+        .filter(|other| other.archived_at.is_none() && other.deleted_at.is_none())
+        .map(|chat| side_chat_row(chat))
+        .peekable();
+    let chats = side_chats.peek().is_some().then(|| {
+        div()
+            .child(div().flex().flex_none().items_center().h(px(32.)).mb(px(4.)).pl(px(18.)).child(note("Side chats")))
+            .children(side_chats)
+    });
+    card([Some(place(environment, folder)), work, chats].into_iter().flatten())
+}
+
+fn note(text: impl Into<SharedString>) -> Div {
+    div().flex_none().text_size(px(11.)).line_height(px(16.)).text_color(theme::MUTED).child(text.into())
+}
+
+fn pull_request_row(pull_request: &PullRequest) -> Div {
+    let (symbol, color) = ui::pull_request_look(pull_request);
+    let title =
+        pull_request.snapshot.as_ref().map(|snapshot| ui::shared(&snapshot.title)).filter(|title| !title.is_empty());
+    let number = SharedString::from(format!("#{}", pull_request.number));
+    div().flex().flex_none().pl(px(INSET)).pr(px(18.)).pt(px(8.)).pb(px(6.)).child(icon(symbol, 16., color)).child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .ml(px(TEXT - INSET - 16.))
+            .line_height(px(18.))
+            .child(div().line_clamp(2).text_ellipsis().child(title.unwrap_or_else(|| number.clone())))
+            .child(
+                div()
+                    .ml(px(-1.))
+                    .text_size(px(12.))
+                    .line_height(px(20.))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(theme::MUTED)
+                    .child(number),
+            ),
+    )
+}
+
+fn changes_row(changes: &Changes, fonts: &Fonts) -> Div {
+    let base =
+        changes.base.as_ref().map_or_else(|| "Uncommitted".into(), |base| SharedString::from(format!("vs {base}")));
+    let count = |sign: char, count: u64, color| {
+        div()
+            .flex_none()
+            // Puts both fonts on one line.
+            .pt(px(1.))
+            .font_family(fonts.code.clone())
+            .text_color(if count > 0 { color } else { theme::MUTED })
+            .child(SharedString::from(format!("{sign}{}", grouped(count))))
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(32.))
+        .px(px(INSET))
+        .child(icon(Icon::FileDiff, 16., theme::MUTED))
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .ml(px(TEXT - INSET - 16.))
+                .child(div().flex_none().child("Changes"))
+                .child(ui::cut_off(base).flex_1().ml(px(6.)).font_weight(FontWeight::NORMAL).text_color(theme::MUTED))
+                .child(count('+', changes.additions, theme::SUCCESS).ml(px(14.)))
+                .child(count('-', changes.deletions, theme::ERROR).ml(px(8.))),
+        )
+}
+
+fn side_chat_row(chat: &ThreadShell) -> Div {
+    const IDLE: Hsla = fade(theme::MUTED, 0.45);
+    let (label, color) = match chat.activity_run_status.unwrap_or(chat.status) {
+        RunStatus::Preparing | RunStatus::Starting => ("Starting", IDLE),
+        RunStatus::Running => ("Running", theme::DOT_WORKING),
+        RunStatus::Queued => ("Queued", IDLE),
+        RunStatus::Waiting => ("Waiting", theme::DOT_WORKING),
+        RunStatus::Completed => ("Done", theme::DOT_DONE),
+        RunStatus::Failed => ("Failed", theme::DOT_FAILED),
+        RunStatus::Cancelled | RunStatus::Interrupted => ("Stopped", IDLE),
+        RunStatus::RolledBack => ("Reverted", IDLE),
+        RunStatus::Superseded => ("Superseded", IDLE),
+        RunStatus::Idle => ("Idle", IDLE),
+        RunStatus::Unknown => ("Unknown", IDLE),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(32.))
+        .px(px(INSET))
+        .child(
+            div().relative().flex_none().child(icon(Icon::MessagesSquare, 16., theme::MUTED)).child(
+                div()
+                    .absolute()
+                    .top(px(12.))
+                    .left(px(12.))
+                    .size(px(8.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(BACKGROUND)
+                    .bg(color),
+            ),
+        )
+        .child(
+            ui::cut_off(ui::shared(&chat.title))
+                .flex_1()
+                .ml(px(TEXT - INSET - 16.))
+                .mr(px(32.))
+                .text_size(px(14.))
+                .line_height(px(16.))
+                .text_color(fade(theme::FOREGROUND, 0.85)),
+        )
+        .child(note(label).when(label == "Failed", |note| note.text_color(theme::DOT_FAILED)))
+}

@@ -1,0 +1,20 @@
+//! Everything in R3 Code that does not draw: the T3 Code protocol, client and update rules, the
+//! rules that turn a thread into timeline rows, and Markdown.
+
+pub mod client;
+pub mod draft;
+pub mod file_link;
+pub mod highlight;
+pub mod markdown;
+pub mod model;
+pub mod models;
+pub mod raster;
+pub mod shell;
+pub mod sidebar;
+pub mod thread;
+pub mod time;
+pub mod timeline;
+pub mod wire;
+
+/// The version of T3 Code's orchestration protocol this app speaks.
+pub const PROTOCOL_VERSION: u32 = 2;

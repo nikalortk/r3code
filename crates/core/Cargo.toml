@@ -1,0 +1,37 @@
+[package]
+name = "r3code-core"
+description = "T3 Code protocol client, thread state and timeline rules for R3 Code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fast_image_resize = { version = "6", default-features = false, features = ["std", "only_u8x4"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+jiff = "0.2"
+memchr = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
+regex-lite = "0.1"
+resvg = { version = "0.49", default-features = false, features = ["memmap-fonts", "raster-images", "system-fonts", "text"] }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "process", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
+unicode-ident = "1"
+unicode-segmentation = "1"
+wasmi = { version = "2", default-features = false, features = ["auto-dispatch", "simd", "stable", "std", "validate"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net"] }
+
+[lints]
+workspace = true
