@@ -153,6 +153,23 @@ pub struct Table {
 
 pub use pulldown_cmark::Alignment as TableAlignment;
 
+/// All images in some blocks, from top to bottom.
+pub fn images(blocks: &[Arc<Block>]) -> Vec<&Image> {
+    fn collect<'a>(blocks: &'a [Arc<Block>], found: &mut Vec<&'a Image>) {
+        for block in blocks {
+            match &**block {
+                Block::Image(image) => found.push(image),
+                Block::Quote(blocks) => collect(blocks, found),
+                Block::List(list) => list.items.iter().for_each(|item| collect(&item.blocks, found)),
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(blocks, &mut found);
+    found
+}
+
 /// An image that stands by itself. Those on websites are links instead.
 #[derive(Debug)]
 pub struct Image {
@@ -306,21 +323,12 @@ impl Document {
 
     /// Passes on what the server knows about the images in the text.
     pub fn set_image_sizes(&self, sizes: &FxHashMap<Arc<str>, Dimensions>) {
-        fn visit(blocks: &[Arc<Block>], sizes: &FxHashMap<Arc<str>, Dimensions>) {
-            for block in blocks {
-                match &**block {
-                    Block::Image(image) => {
-                        let size = sizes.get(&image.source).filter(|size| size.width > 0.0 && size.height > 0.0);
-                        size.inspect(|size| _ = image.size.set(**size));
-                    }
-                    Block::Quote(blocks) => visit(blocks, sizes),
-                    Block::List(list) => list.items.iter().for_each(|item| visit(&item.blocks, sizes)),
-                    _ => {}
-                }
-            }
+        if sizes.is_empty() {
+            return;
         }
-        if !sizes.is_empty() {
-            visit(&self.blocks, sizes);
+        for image in images(&self.blocks) {
+            let size = sizes.get(&image.source).filter(|size| size.width > 0.0 && size.height > 0.0);
+            size.inspect(|size| _ = image.size.set(**size));
         }
     }
 
@@ -1160,6 +1168,14 @@ mod tests {
             other => panic!("{other:?}"),
         });
         assert_eq!(sizes.collect::<Vec<_>>(), [Some(size(30., 20.)), None], "a size of nothing is not known");
+    }
+
+    #[test]
+    fn images_are_found_wherever_they_stand() {
+        let document =
+            Document::parse(&"![a](a.png)\n\n- b\n\n  > ![c](c.png)\n\n![d](d.png)".into(), Flavor::Reply, None);
+        let sources = images(&document.blocks).into_iter().map(|image| &*image.source);
+        assert_eq!(sources.collect::<Vec<_>>(), ["a.png", "c.png", "d.png"]);
     }
 
     #[test]

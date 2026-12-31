@@ -8,6 +8,7 @@ mod detail;
 mod layouts;
 mod minimap;
 mod motion;
+mod pictures;
 mod prompt;
 mod reply;
 mod scroll;
@@ -351,7 +352,7 @@ impl ThreadView {
             Kind::Details { work, is_running, place } => {
                 self.details(index, row, work, *is_running, *place, window, cx)
             }
-            Kind::Images(images) => self.viewed_images(row, images, window, cx),
+            Kind::Images(images) => self.viewed_images(index, row, images, window, cx),
             Kind::Compaction(compaction) => {
                 let steps = compaction.is_active.then(|| self.steps(cx));
                 cards::compaction(compaction, steps, window, cx)

@@ -6,7 +6,7 @@ use gpui::{
     px,
 };
 use r3code_core::{
-    client::{Asset, ImageRequest},
+    client::ImageRequest,
     markdown::thought_line,
     model::ItemBody,
     raster::Fit,
@@ -199,6 +199,7 @@ impl ThreadView {
 
     pub(super) fn viewed_images(
         &mut self,
+        index: usize,
         row: &Row,
         images: &[ViewedImage],
         window: &Window,
@@ -208,20 +209,26 @@ impl ThreadView {
         let space = space((composer::WIDTH, HEIGHT), Fit::Contain, window);
         let most = (self.width - 2. * EDGE, HEIGHT);
         let mut strip = div().flex().flex_wrap().items_start().gap(px(8.)).px(px(2.));
-        for image in images {
+        for (place, image) in images.iter().enumerate() {
             let known = image.dimensions.map(|dimensions| fit((dimensions.width, dimensions.height), most));
-            let asset =
-                Asset::MediaFile { thread_id: self.thread.clone().unwrap_or_default(), path: image.path.clone() };
+            let asset = self.viewed_asset(image);
             let loaded =
                 if image.pending { Loaded::Pending } else { self.picture(&row.id, ImageRequest { asset, space }, cx) };
             strip = strip.child(match loaded {
                 Loaded::Ready(picture) => frame(fit(picture.natural, most))
                     .child(img(picture.image).size_full().rounded(px(8.)).object_fit(ObjectFit::Contain))
-                    .child(edge()),
-                Loaded::Pending => frame(known.unwrap_or(unknown(HEIGHT))).child(edge()),
+                    .child(edge())
+                    .id(("viewed-image", index * 100 + place))
+                    .cursor_pointer()
+                    .on_click({
+                        let image = image.clone();
+                        cx.listener(move |this, _, window, cx| this.open_viewed(index, &image, HEIGHT, window, cx))
+                    })
+                    .into_any_element(),
+                Loaded::Pending => frame(known.unwrap_or(unknown(HEIGHT))).child(edge()).into_any_element(),
                 Loaded::Missing => {
                     let name = image.path.rsplit('/').next().unwrap_or_default();
-                    frame(known.unwrap_or(unknown(HEIGHT))).child(edge()).child(missing(name))
+                    frame(known.unwrap_or(unknown(HEIGHT))).child(edge()).child(missing(name)).into_any_element()
                 }
             });
         }

@@ -30,6 +30,12 @@ impl Picture {
         Some(Self { image: Arc::new(RenderImage::new(smallvec![Frame::new(buffer)])), natural })
     }
 
+    /// Whether the original has other pixels than this, or none at all because it is a drawing.
+    pub fn is_scaled(&self) -> bool {
+        let size = self.image.size(0);
+        (size.width.0 as f32, size.height.0 as f32) != self.natural
+    }
+
     fn bytes(&self) -> usize {
         self.image.as_bytes(0).map_or(0, <[u8]>::len)
     }
@@ -66,6 +72,22 @@ impl Images {
         self.client.send(Command::LoadImage(request.clone()));
         self.entries.insert(request, (Loaded::Pending, Instant::now()));
         Loaded::Pending
+    }
+
+    /// Returns the image if it was asked for before.
+    pub fn known(&self, request: &ImageRequest) -> Option<&Loaded> {
+        self.entries.get(request).map(|(loaded, _)| loaded)
+    }
+
+    /// Frees the memory of an image that will hardly be needed again.
+    pub fn forget(&mut self, request: &ImageRequest, window: &mut Window) {
+        // One that is still to come would only be asked for twice.
+        if let Some((Loaded::Ready(_), _)) = self.entries.get(request)
+            && let Some((Loaded::Ready(picture), _)) = self.entries.remove(request)
+        {
+            self.bytes -= picture.bytes();
+            _ = window.drop_image(picture.image);
+        }
     }
 
     /// Returns a drawing of a project's letters, once it is there. `svg` describes it.
@@ -126,10 +148,7 @@ impl Images {
             return false;
         }
         let request = request.clone();
-        if let Some((Loaded::Ready(picture), _)) = self.entries.remove(&request) {
-            self.bytes -= picture.bytes();
-            _ = window.drop_image(picture.image);
-        }
+        self.forget(&request, window);
         true
     }
 }
