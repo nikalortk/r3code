@@ -42,7 +42,7 @@ impl ThreadView {
         let canvas = self.canvas(&row.id, std::slice::from_ref(&block.0), setting, window, cx);
         self.reply_part(index, reply, cx)
             .when(is_first, |part| part.pt(px(2.)))
-            .child(CanvasElement::new(canvas))
+            .child(CanvasElement::new(canvas).on_picture(self.opens_picture(&row.id, cx)))
             .into_any_element()
     }
 

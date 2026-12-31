@@ -15,6 +15,8 @@ All your coding agents in one native app that opens instantly and barely touches
 
 R3 Code connects to the T3 Code on your computer and shows its threads live: prompts, replies, code, images, plans, questions, and everything your agents do in between.
 
+Click a picture in a reply or among an agent's steps to open it. Click it again to zoom in, or use Ctrl and the wheel, and drag it around. The arrow keys go to the next one, and Escape closes it.
+
 For now it only reads. You can't send prompts or change anything yet, so buttons for that do nothing.
 
 ## Run it

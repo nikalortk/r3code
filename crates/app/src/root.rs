@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    AnyView, App, AppContext, Context, Div, Entity, IntoElement, ParentElement, Render, SharedString,
+    AnyView, App, AppContext, Context, DismissEvent, Div, Entity, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
@@ -29,6 +29,7 @@ use crate::{
     theme::{self, Fonts},
     thread::{COMPOSER_MARGIN, ThreadView},
     ui,
+    viewer::{Gallery, Viewer},
 };
 
 /// Most connections are back before anyone needs to know that they were gone.
@@ -52,6 +53,8 @@ pub struct Root {
     images: Entity<Images>,
     sidebar: Entity<SidebarView>,
     thread: Entity<ThreadView>,
+    /// A picture of the thread that was opened.
+    viewer: Option<Entity<Viewer>>,
     shell: Arc<Shell>,
     environment: Option<Arc<Environment>>,
     models: Arc<Models>,
@@ -88,6 +91,8 @@ impl Root {
             SidebarEvent::OpenDraft => this.open(None, window, cx),
         })
         .detach();
+        cx.subscribe_in(&thread, window, |this, _, gallery: &Gallery, window, cx| this.view(gallery, window, cx))
+            .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             this.sidebar.update(cx, |sidebar, cx| sidebar.visit(window, cx));
             this.follow_shell(cx);
@@ -99,6 +104,7 @@ impl Root {
             images,
             sidebar,
             thread,
+            viewer: None,
             shell: Arc::default(),
             environment: None,
             models: Arc::default(),
@@ -250,6 +256,18 @@ impl Root {
         cx.notify();
     }
 
+    fn view(&mut self, gallery: &Gallery, window: &mut Window, cx: &mut Context<Self>) {
+        let viewer = cx.new(|cx| Viewer::new(self.images.clone(), gallery.clone(), window, cx));
+        cx.subscribe_in(&viewer, window, |this, _, _: &DismissEvent, window, cx| {
+            this.viewer = None;
+            this.editor().clone().update(cx, |editor, cx| editor.focus(window, cx));
+            cx.notify();
+        })
+        .detach();
+        self.viewer = Some(viewer);
+        cx.notify();
+    }
+
     /// Goes on with what was already written to the open thread.
     fn open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editors.retain(|_, editor| !editor.read(cx).draft().is_blank());
@@ -368,6 +386,7 @@ impl Render for Root {
             None => self.landing_page(page, window, cx),
         };
         div()
+            .relative()
             .flex()
             .size_full()
             .bg(theme::BACKGROUND)
@@ -375,6 +394,7 @@ impl Render for Root {
             .font_family(Fonts::get(cx).text.clone())
             .child(div().flex_none().w(sidebar::width(window)).h_full().child(kept(&self.sidebar)))
             .child(page)
+            .children(self.viewer.clone())
     }
 }
 

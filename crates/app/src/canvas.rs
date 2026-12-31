@@ -40,7 +40,7 @@ impl Rect {
         Self { x: self.x + x, y: self.y + y, ..self }
     }
 
-    fn contains(self, (x, y): (f32, f32)) -> bool {
+    pub fn contains(self, (x, y): (f32, f32)) -> bool {
         (self.x..self.x + self.width).contains(&x) && (self.y..self.y + self.height).contains(&y)
     }
 
@@ -81,6 +81,8 @@ pub enum Item {
         rect: Rect,
         radius: f32,
         picture: Picture,
+        /// Where the document says that it is.
+        source: Arc<str>,
     },
     Code {
         x: f32,
@@ -225,7 +227,7 @@ impl Canvas {
                     gpui::BorderStyle::Solid,
                 )),
                 Item::Symbol { rect, symbol, color } => paint_symbol(*symbol, rect.at(origin), *color, window, cx),
-                Item::Picture { rect, radius, picture } => {
+                Item::Picture { rect, radius, picture, .. } => {
                     let bounds = rect.at(origin);
                     _ = window.paint_image(bounds, bounds, px(*radius).into(), picture.image.clone(), 0, false);
                 }
@@ -283,6 +285,21 @@ impl Canvas {
         })?;
         self.links[area.link].is_some().then_some(area.link)
     }
+
+    fn picture_at(&self, position: Point<Pixels>) -> Option<&Arc<str>> {
+        let position = (f32::from(position.x), f32::from(position.y));
+        self.items.iter().find_map(|item| match item {
+            Item::Picture { rect, source, .. } if rect.contains(position) => Some(source),
+            _ => None,
+        })
+    }
+}
+
+/// What a click would open.
+#[derive(Clone, PartialEq)]
+enum Target {
+    Link(usize),
+    Picture(Arc<str>),
 }
 
 /// `origin` is the top left corner of the letters' box.
@@ -423,11 +440,20 @@ impl CodeLines {
 /// Shows a canvas, and makes its links and scrolling parts work.
 pub struct CanvasElement {
     canvas: Rc<Canvas>,
+    on_picture: Option<OnPicture>,
 }
+
+/// Gets the source of the picture that was clicked.
+type OnPicture = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 impl CanvasElement {
     pub fn new(canvas: Rc<Canvas>) -> Self {
-        Self { canvas }
+        Self { canvas, on_picture: None }
+    }
+
+    /// Pictures can be clicked with this.
+    pub fn on_picture(self, open: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
+        Self { on_picture: Some(Rc::new(open)), ..self }
     }
 }
 
@@ -465,7 +491,11 @@ impl Element for CanvasElement {
         _: &mut App,
     ) -> Option<Hitbox> {
         let is_live = self.canvas.areas.iter().any(|area| self.canvas.links[area.link].is_some())
-            || self.canvas.items.iter().any(|item| matches!(item, Item::Scroll(_)));
+            || self.canvas.items.iter().any(|item| match item {
+                Item::Scroll(_) => true,
+                Item::Picture { .. } => self.on_picture.is_some(),
+                _ => false,
+            });
         is_live.then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal))
     }
 
@@ -484,34 +514,47 @@ impl Element for CanvasElement {
             return;
         };
         let origin = bounds.origin;
-        let link_below = move |canvas: &Canvas, hitbox: &Hitbox, window: &Window| {
-            hitbox.is_hovered(window).then(|| canvas.link_at(window.mouse_position() - origin)).flatten()
+        let opens_pictures = self.on_picture.is_some();
+        let target_at = move |canvas: &Canvas, position: Point<Pixels>| {
+            let picture = || canvas.picture_at(position - origin).filter(|_| opens_pictures).cloned();
+            canvas.link_at(position - origin).map(Target::Link).or_else(|| picture().map(Target::Picture))
         };
-        let hovered = link_below(&self.canvas, hitbox, window);
-        self.canvas.paint(origin, hovered, window, cx);
+        let target_below = move |canvas: &Canvas, hitbox: &Hitbox, window: &Window| {
+            hitbox.is_hovered(window).then(|| target_at(canvas, window.mouse_position())).flatten()
+        };
+        let hovered = target_below(&self.canvas, hitbox, window);
+        let link = match hovered {
+            Some(Target::Link(link)) => Some(link),
+            _ => None,
+        };
+        self.canvas.paint(origin, link, window, cx);
         if hovered.is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
         let view = window.current_view();
         window.on_mouse_event({
-            let (canvas, hitbox) = (self.canvas.clone(), hitbox.clone());
+            let (canvas, hitbox, hovered) = (self.canvas.clone(), hitbox.clone(), hovered.clone());
             move |_: &MouseMoveEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && link_below(&canvas, &hitbox, window) != hovered {
+                if phase == DispatchPhase::Bubble && target_below(&canvas, &hitbox, window) != hovered {
                     cx.notify(view);
                 }
             }
         });
-        if let Some(link) = hovered {
-            let canvas = self.canvas.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
-                if phase == DispatchPhase::Bubble
-                    && event.button == MouseButton::Left
-                    && canvas.link_at(event.position - origin) == Some(link)
-                    && let Some(url) = &canvas.links[link]
+        if let Some(target) = hovered {
+            let (canvas, on_picture) = (self.canvas.clone(), self.on_picture.clone());
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble
+                    || event.button != MouseButton::Left
+                    || target_at(&canvas, event.position).as_ref() != Some(&target)
                 {
-                    cx.open_url(url);
-                    cx.stop_propagation();
+                    return;
                 }
+                match (&target, &on_picture) {
+                    (Target::Link(link), _) => canvas.links[*link].iter().for_each(|url| cx.open_url(url)),
+                    (Target::Picture(source), Some(open)) => open(source, window, cx),
+                    (Target::Picture(_), None) => return,
+                }
+                cx.stop_propagation();
             });
         }
         for (index, item) in self.canvas.items.iter().enumerate() {

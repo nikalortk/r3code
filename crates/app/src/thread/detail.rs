@@ -7,7 +7,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::FluentBuilder, px,
 };
 use r3code_core::{
-    client::{Asset, Command, ImageRequest},
+    client::{Command, ImageRequest},
     markdown::{Block, CodeBlock, Document, Flavor},
     model::{Id, ItemBody, TurnItem},
     raster::Fit,
@@ -99,7 +99,7 @@ impl ThreadView {
             return Below { left: LABEL, above: 4., padding: 4., margin: 0. }.put(text, place, column);
         }
         if let Some(image) = &work.viewed_image {
-            let frame = self.viewed_image(row, image, window, cx);
+            let frame = self.viewed_image(index, row, image, window, cx);
             return Below { left: PANEL, above: 4., padding: 0., margin: 0. }.put(frame, place, column);
         }
         let width = width - PANEL;
@@ -327,24 +327,37 @@ impl ThreadView {
         ScrollBox::new(self.scroll(&row.id, 0), canvas, MAX_THOUGHT - 8., is_running).into_any_element()
     }
 
-    fn viewed_image(&mut self, row: &Row, image: &ViewedImage, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn viewed_image(
+        &mut self,
+        index: usize,
+        row: &Row,
+        image: &ViewedImage,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let space = space((composer::WIDTH, MAX_IMAGE), Fit::Contain, window);
         let most = (self.width - 40., MAX_IMAGE);
-        let asset = Asset::MediaFile { thread_id: self.thread.clone().unwrap_or_default(), path: image.path.clone() };
+        let asset = self.viewed_asset(image);
         let loaded =
             if image.pending { Loaded::Pending } else { self.picture(&row.id, ImageRequest { asset, space }, cx) };
         let known = image.dimensions.map(|dimensions| fit((dimensions.width, dimensions.height), most));
         match loaded {
             Loaded::Ready(picture) => frame(fit(picture.natural, most))
                 .child(img(picture.image).size_full().rounded(px(8.)).object_fit(ObjectFit::Contain))
-                .child(edge()),
-            Loaded::Pending => frame(known.unwrap_or(unknown(MAX_IMAGE))).child(edge()),
+                .child(edge())
+                .id(("step-image", index))
+                .cursor_pointer()
+                .on_click({
+                    let image = image.clone();
+                    cx.listener(move |this, _, window, cx| this.open_viewed(index, &image, MAX_IMAGE, window, cx))
+                })
+                .into_any_element(),
+            Loaded::Pending => frame(known.unwrap_or(unknown(MAX_IMAGE))).child(edge()).into_any_element(),
             Loaded::Missing => {
                 let name = image.path.rsplit('/').next().unwrap_or_default();
-                frame(known.unwrap_or(unknown(MAX_IMAGE))).child(edge()).child(missing(name))
+                frame(known.unwrap_or(unknown(MAX_IMAGE))).child(edge()).child(missing(name)).into_any_element()
             }
         }
-        .into_any_element()
     }
 
     /// A command as if it was typed in a terminal, with what it printed below.

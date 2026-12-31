@@ -16,6 +16,7 @@ mod text;
 mod theme;
 mod thread;
 mod ui;
+mod viewer;
 
 use gpui::{
     App, AppContext, Bounds, KeyBinding, TextRenderingMode, TitlebarOptions, WindowBounds, WindowDecorations,

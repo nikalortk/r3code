@@ -291,7 +291,7 @@ impl ThreadView {
         let canvas = self.canvas(&row.id, blocks, setting, window, cx);
         let is_long = canvas.height > TALLEST;
         let toggle = toggle.clone();
-        let text = CanvasElement::new(canvas);
+        let text = CanvasElement::new(canvas).on_picture(self.opens_picture(&row.id, cx));
         let text = if is_long && !open {
             let color = theme::PLAN;
             let fade_out = linear_gradient(180., linear_color_stop(fade(color, 0.), 0.), linear_color_stop(color, 1.));

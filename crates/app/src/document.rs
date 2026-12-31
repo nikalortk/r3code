@@ -318,7 +318,9 @@ impl Layouter<'_> {
         let shown = width.min(most).min(MAX_IMAGE * width / height);
         let rect = Rect::new(at.x, at.y, shown, shown * height / width);
         match loaded {
-            Loaded::Ready(picture) => canvas.push(Item::Picture { rect, radius: 8., picture }),
+            Loaded::Ready(picture) => {
+                canvas.push(Item::Picture { rect, radius: 8., picture, source: image.source.clone() });
+            }
             Loaded::Pending => {
                 canvas.is_waiting = true;
                 canvas.push(Item::Quad { rect, radius: 8., color: theme::FRAME });
