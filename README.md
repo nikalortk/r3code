@@ -33,6 +33,16 @@ On its first start, R3 Code asks T3 Code for a read-only session and keeps it in
 | `R3CODE_SERVER_URL` | Another server, such as `http://192.168.1.20:3773`. It needs a token, too. |
 | `R3CODE_TOKEN` | The token of a T3 Code session, instead of asking for one |
 
+## Work on it
+
+`cargo run --profile fast` is optimised too, but much quicker to rebuild.
+
+A new Git worktree starts without a build. Run `scripts/seed-target.sh` in it to copy the one from your main checkout, so that only R3 Code itself is compiled again. Keep that build fresh by running this in the main checkout after a pull:
+
+```sh
+cargo build --profile fast
+```
+
 ## License
 
 [MIT](./LICENSE). R3 Code also contains work by others: see the [third-party notices](./THIRD_PARTY_NOTICES.md).
