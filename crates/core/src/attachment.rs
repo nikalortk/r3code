@@ -72,7 +72,8 @@ impl File {
         Self::new(&name, bytes)
     }
 
-    pub fn new(name: &str, bytes: Vec<u8>) -> Result<Self, Error> {
+    pub fn new(name: &str, bytes: impl Into<Bytes>) -> Result<Self, Error> {
+        let bytes = bytes.into();
         if bytes.is_empty() {
             return Err(Error::Empty(name.to_owned()));
         }
@@ -92,7 +93,7 @@ impl File {
             kind: if is_image { Kind::Image } else { Kind::File },
             mime_type: image.unwrap_or_else(|| mime_type(name)),
             name: shortened(name).into(),
-            bytes: bytes.into(),
+            bytes,
         })
     }
 

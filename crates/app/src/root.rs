@@ -40,7 +40,7 @@ use crate::{
     theme::{Fonts, fade, theme},
     thread::{COMPOSER_MARGIN, ThreadView},
     ui,
-    viewer::{Gallery, Viewer},
+    viewer::{AddToChat, Gallery, Viewer},
 };
 
 /// Most connections are back before anyone needs to know that they were gone.
@@ -116,7 +116,7 @@ pub struct Root {
     checkouts: FxHashMap<Arc<str>, Checkout>,
     /// The folder that was asked about last.
     asked_checkout: Option<Arc<str>>,
-    /// Whether to send the prompt as soon as everything about the new thread is known.
+    /// Whether to send the prompt as soon as everything it needs is here.
     is_eager: bool,
     /// What changed in the folders of the threads that were open so far.
     changes: FxHashMap<Arc<str>, Changes>,
@@ -255,6 +255,7 @@ impl Root {
             Update::Image(request, pixels) => {
                 self.images.update(cx, |images, cx| images.insert(request, pixels, window, cx));
             }
+            Update::File { asset, file } => self.add_loaded(&asset, &file, window, cx),
             Update::Changes { folder, changes } => {
                 match changes {
                     Some(changes) => self.changes.insert(folder, changes),
@@ -433,6 +434,7 @@ impl Root {
     fn view(&mut self, gallery: &Gallery, window: &mut Window, cx: &mut Context<Self>) {
         let viewer = cx.new(|cx| Viewer::new(self.images.clone(), gallery.clone(), window, cx));
         cx.subscribe_in(&viewer, window, Self::dismiss).detach();
+        cx.subscribe(&viewer, |this, _, picture: &AddToChat, cx| this.add_picture(picture, cx)).detach();
         self.show_overlay(Overlay::Viewer(viewer), cx);
     }
 
