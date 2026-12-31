@@ -17,10 +17,11 @@ use crate::{
 
 pub const HEIGHT: f32 = 52.;
 
-/// `has_details` is for a window with the details card in it.
+/// `left` is where the project begins. `has_details` is for a window with the details card in it.
 pub fn header(
     project: Option<&Arc<Project>>,
     title: SharedString,
+    left: f32,
     has_details: bool,
     images: &Entity<Images>,
     window: &Window,
@@ -36,7 +37,7 @@ pub fn header(
         .items_center()
         .w_full()
         .h(px(HEIGHT))
-        .pl(px(20.))
+        .pl(px(left))
         .pr(px(13.))
         .gap(px(12.))
         .text_size(px(14.))

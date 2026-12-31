@@ -86,6 +86,7 @@ icons! {
     Minimize = "minimize-2",
     Monitor = "monitor",
     PanelBottom = "panel-bottom",
+    PanelLeft = "panel-left",
     PanelLeftClose = "panel-left-close",
     PanelRight = "panel-right",
     Paperclip = "paperclip",

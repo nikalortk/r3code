@@ -1,0 +1,78 @@
+//! What R3 Code itself remembers between two starts.
+
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Preferences {
+    pub sidebar_open: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self { sidebar_open: true }
+    }
+}
+
+impl Preferences {
+    /// Without a file that can be read, everything is as on the first start.
+    pub fn load() -> Self {
+        Self::read(&file())
+    }
+
+    pub fn store(&self) -> io::Result<()> {
+        self.write(&file())
+    }
+
+    fn read(file: &Path) -> Self {
+        fs::read(file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default()
+    }
+
+    fn write(&self, file: &Path) -> io::Result<()> {
+        if let Some(folder) = file.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        // Never half written, even if the app ends meanwhile.
+        let new = file.with_extension("new");
+        fs::write(&new, serde_json::to_vec(self)?)?;
+        fs::rename(new, file)
+    }
+}
+
+fn file() -> PathBuf {
+    folder().join("preferences.json")
+}
+
+/// Where R3 Code keeps its own files.
+pub(crate) fn folder() -> PathBuf {
+    let config = env::var_os("XDG_CONFIG_HOME").filter(|path| !path.is_empty()).map(PathBuf::from);
+    let home = || env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    config.unwrap_or_else(|| home().join(".config")).join("r3code")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_outlast_a_restart() {
+        let folder = env::temp_dir().join(format!("r3code-preferences-{}", std::process::id()));
+        let file = folder.join("r3code/preferences.json");
+        assert!(Preferences::read(&file).sidebar_open, "the first start shows everything");
+        for sidebar_open in [false, true] {
+            let preferences = Preferences { sidebar_open };
+            preferences.write(&file).unwrap();
+            assert_eq!(Preferences::read(&file), preferences);
+        }
+        for broken in ["", "{}", r#"{"sidebarOpen":3}"#] {
+            fs::write(&file, broken).unwrap();
+            assert_eq!(Preferences::read(&file), Preferences::default(), "{broken}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+}

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{process::Command, time::timeout};
 
 use super::Options;
-use crate::time::Ts;
+use crate::{preferences, time::Ts};
 
 /// What this app may do: read everything, start threads and send prompts.
 const SCOPES: [&str; 3] = ["orchestration:read", "orchestration:operate", "filesystem:read"];
@@ -77,9 +77,8 @@ pub fn find_server(options: &Options) -> Result<String, Error> {
 
 /// Every server has its own sessions.
 fn session_file(environment_id: &str) -> PathBuf {
-    let config = env::var_os("XDG_CONFIG_HOME").filter(|path| !path.is_empty()).map(PathBuf::from);
     let name: String = environment_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    config.unwrap_or_else(|| home().join(".config")).join(format!("r3code/sessions/{name}.json"))
+    preferences::folder().join(format!("sessions/{name}.json"))
 }
 
 /// Returns the token of the session from an earlier start, or asks T3 Code's own command line tool
