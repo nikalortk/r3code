@@ -6,11 +6,13 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     AnyElement, AnyView, App, AppContext, Context, DismissEvent, Div, DragMoveEvent, Entity, ExternalPaths, FontWeight,
-    InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, actions, div, prelude::FluentBuilder, px,
+    InteractiveElement, IntoElement, KeyBinding, MouseButton, NavigationDirection, ParentElement, Pixels, Render,
+    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, actions, div,
+    prelude::FluentBuilder, px,
 };
 use r3code_core::{
     client::{Changes, Checkout, Client, Command, Connection, Update, Updates},
+    history::{Direction, History},
     model::{Environment, Id, ModelSelection, Project, ThreadShell},
     models::Models,
     preferences::Preferences,
@@ -46,20 +48,24 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// Between a popup and what it belongs to, or the window's edge.
 const POPUP_GAP: f32 = 8.;
 
-actions!(root, [NewThread, NewThreadWithoutProject, ChooseModel, ToggleSidebar]);
+actions!(root, [NewThread, NewThreadWithoutProject, ChooseModel, ToggleSidebar, GoBack, GoForward]);
 
 /// T3 Code's shortcuts.
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    let [new, new_too, without, model, sidebar] = ["cmd-n", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m", "cmd-b"];
+    let [new, new_too, without, model, sidebar, back, forward] =
+        ["cmd-n", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m", "cmd-b", "cmd-[", "cmd-]"];
     #[cfg(not(target_os = "macos"))]
-    let [new, new_too, without, model, sidebar] = ["ctrl-n", "ctrl-shift-o", "ctrl-alt-n", "ctrl-shift-m", "ctrl-b"];
+    let [new, new_too, without, model, sidebar, back, forward] =
+        ["ctrl-n", "ctrl-shift-o", "ctrl-alt-n", "ctrl-shift-m", "ctrl-b", "ctrl-[", "ctrl-]"];
     cx.bind_keys([
         KeyBinding::new(new, NewThread, None),
         KeyBinding::new(new_too, NewThread, None),
         KeyBinding::new(without, NewThreadWithoutProject, None),
         KeyBinding::new(model, ChooseModel, None),
         KeyBinding::new(sidebar, ToggleSidebar, None),
+        KeyBinding::new(back, GoBack, None),
+        KeyBinding::new(forward, GoForward, None),
     ]);
 }
 
@@ -94,6 +100,8 @@ pub struct Root {
     offline: Option<Offline>,
     /// The open thread. Without one, there is the page for a new thread.
     open: Option<Id>,
+    /// What was open so far.
+    history: History<Option<Id>>,
     /// What is being written to each thread, and to the new one.
     drafts: FxHashMap<Option<Id>, Draft>,
     /// The new thread gets the project and model of this one, unless the user picks others.
@@ -139,6 +147,7 @@ impl Root {
             SidebarEvent::Open(id) => this.open(Some(id.clone()), window, cx),
             SidebarEvent::OpenDraft => this.open(None, window, cx),
             SidebarEvent::NewThread => this.pick_project(window, cx),
+            SidebarEvent::Go(direction) => this.go(*direction, window, cx),
         })
         .detach();
         cx.subscribe_in(&thread, window, |this, _, gallery: &Gallery, window, cx| this.view(gallery, window, cx))
@@ -186,6 +195,7 @@ impl Root {
             models: Arc::default(),
             offline: None,
             open: None,
+            history: History::new(open.clone()),
             drafts: FxHashMap::default(),
             example: None,
             new_project: None,
@@ -202,7 +212,7 @@ impl Root {
             _drawing: Task::ready(()),
             look,
         };
-        root.open(open, window, cx);
+        root.show(open, window, cx);
         root.fit_column(window, cx);
         // The server is often faster than the window. Its answers show in the first frame then.
         root.handle_ready(&mut updates, window, cx);
@@ -376,12 +386,49 @@ impl Root {
             draft.editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
             return;
         }
+        self.history.push(id.clone());
+        self.show(id, window, cx);
+    }
+
+    /// Goes to what was open before, or to what was open before going back.
+    fn go(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        while self.history.go(direction) {
+            // Instead of a thread that is gone by now, there is the page for a new one.
+            let gone = self.history.current().clone().filter(|id| self.is_gone(id));
+            if gone.is_some() {
+                self.history.replace(&gone, &None);
+            }
+            // If that page is already open, the step goes on to what comes after it.
+            if *self.history.current() != self.open {
+                self.overlay = None;
+                self.show(self.history.current().clone(), window, cx);
+                return;
+            }
+        }
+        self.follow_history(cx);
+    }
+
+    /// Whether a thread was archived or deleted. Nothing is, before the server has listed them.
+    fn is_gone(&self, id: &Id) -> bool {
+        !self.shell.projects.is_empty() && self.shell.thread(id).is_none()
+    }
+
+    /// Tells the sidebar's buttons whether they lead anywhere.
+    fn follow_history(&self, cx: &mut Context<Self>) {
+        let [back, forward] = [Direction::Back, Direction::Forward].map(|direction| self.history.can_go(direction));
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_steps(back, forward, cx));
+    }
+
+    /// Shows what is the current place in the history.
+    fn show(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_eager = false;
         self.client.send(Command::Open(id.clone()));
         self.thread.update(cx, |thread, cx| thread.show(id.clone(), cx));
         self.open = id;
         self.asked = None;
         self.open_editor(window, cx);
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_open(self.open.clone(), window, cx));
+        self.follow_history(cx);
         self.follow_shell(cx);
         self.follow_project();
         cx.notify();
@@ -704,6 +751,19 @@ impl Render for Root {
                 this.start_in(None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go(Direction::Back, window, cx)))
+            .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go(Direction::Forward, window, cx)))
+            .map(|root| {
+                let buttons =
+                    [(NavigationDirection::Back, Direction::Back), (NavigationDirection::Forward, Direction::Forward)];
+                buttons.into_iter().fold(root, |root, (button, direction)| {
+                    let button = MouseButton::Navigate(button);
+                    // Something on top of everything else keeps the pointer from the window itself.
+                    // The mouse's own buttons work there, too.
+                    root.on_mouse_up(button, cx.listener(move |this, _, window, cx| this.go(direction, window, cx)))
+                        .on_mouse_up_out(button, cx.listener(move |this, _, window, cx| this.go(direction, window, cx)))
+                })
+            })
             .on_action(cx.listener(|this, _: &ChooseModel, window, cx| this.press(&Press::Model, window, cx)))
     }
 }

@@ -10,7 +10,7 @@ use r3code_core::{
 
 use crate::{
     assets::{Icon, Symbol},
-    canvas::{Canvas, CodeLines, Header, Ink, Item, Rect, Scroll},
+    canvas::{Canvas, CodeLines, CopyButton, Header, Ink, Item, Rect, Scroll},
     files::{file_icon, language_icon},
     images::Loaded,
     text::{Align, Text, Type, wrap_code},
@@ -197,7 +197,14 @@ impl Layouter<'_> {
         canvas.push_code(self.next_leaf(), x, y, lines);
         let mut header = Canvas { width: at.width, height: HEADER, ..Canvas::default() };
         self.code_header(code, &mut header);
-        canvas.push(Item::Header(Header { x: at.x, y: at.y + BORDER, lowest: at.y + BORDER + body, canvas: header }));
+        let header = Header {
+            x: at.x,
+            y: at.y + BORDER,
+            lowest: at.y + BORDER + body,
+            canvas: header,
+            shown: Cell::new(at.y + BORDER),
+        };
+        canvas.push(Item::Header(header));
         if theme().code_edge.a > 0. {
             canvas.push(Item::Outline { rect, radius, color: theme().code_edge });
         }
@@ -229,8 +236,10 @@ impl Layouter<'_> {
             && !code.code.contains(char::is_control);
         let wrap = (Icon::TextWrap, theme().foreground);
         let mut right = header.width - 7.;
-        let buttons =
-            [Some((Icon::Copy, theme().muted)), is_command.then_some((Icon::Play, theme().muted)), Some(wrap)];
+        let button = CopyButton::new(code.code.clone());
+        header.push(Item::Copy { rect: Rect::new(right - BUTTON, 6., BUTTON, BUTTON), button, color: theme().muted });
+        right -= BUTTON + 2.;
+        let buttons = [is_command.then_some((Icon::Play, theme().muted)), Some(wrap)];
         for (icon, color) in buttons.into_iter().flatten() {
             let rect = Rect::new(right - BUTTON, 6., BUTTON, BUTTON);
             if icon == wrap.0 {

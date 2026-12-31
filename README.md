@@ -23,6 +23,8 @@ Click a picture in a reply or among an agent's steps to open it. Click it again 
 
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
 
+The arrows next to the logo go back to what was open before, and forward again. So do Ctrl+[ and Ctrl+], and the thumb buttons of a mouse.
+
 It looks like your T3 Code, too: see [Themes](#themes).
 
 Much is still missing: you can't answer an agent's questions, stop it, or draw on pictures yet, and new threads take their branch and permissions from T3 Code's settings. Buttons for such things are there, but do nothing.
@@ -53,7 +55,11 @@ A theme can bring its own CSS. R3 Code isn't a web page, so it takes over the co
 
 ## Work on it
 
-`cargo run --profile fast` is optimised too, but much quicker to rebuild.
+A debug build, from `cargo run`, has fake models, as T3 Code's own development mode does. It starts a T3 Code server just for this checkout, with its threads in `.t3`, apart from your own. That server's only agent is T3 Code's Replay (dev), which plays recorded turns: its models are scenarios, such as Showcase, Write approval or Question. Every real provider is off there, so nothing reaches a paid model. The server stops when the app does.
+
+The replay agent comes from T3 Code's source, so clone [T3 Code](https://github.com/pingdotgg/t3code) to `t3code` next to this repository, or set `T3CODE_SOURCE` to it. You also need Node.js and an installed `t3`, or `T3CODE_CLI` set to it. `R3CODE_FAKE_MODELS=0` makes a debug build use your own T3 Code instead.
+
+`cargo run --profile fast` and `--release` always use your own T3 Code. The fast profile is optimised too, but much quicker to rebuild.
 
 A new Git worktree starts without a build. Run `scripts/seed-target.sh` in it to copy the one from your main checkout, so that only R3 Code itself is compiled again. Keep that build fresh by running this in the main checkout after a pull:
 

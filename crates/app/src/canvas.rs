@@ -3,12 +3,18 @@
 //! Elements for all the lines, boxes and icons of a thread would have to be laid out again for
 //! every frame. A canvas is laid out once and then only painted.
 
-use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    App, AppContext, Bounds, ContentMask, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, IsZero, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    App, AppContext, Bounds, ClipboardItem, ContentMask, CursorStyle, DispatchPhase, Element, ElementId,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IsZero, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun,
     TransformationMatrix, Window, fill, point, px, quad, size, transparent_black,
 };
 use r3code_core::{
@@ -18,7 +24,7 @@ use r3code_core::{
 };
 
 use crate::{
-    assets::Symbol,
+    assets::{Icon, Symbol},
     images::Picture,
     selectable::Selectable,
     text,
@@ -105,6 +111,12 @@ pub enum Item {
         y: f32,
         code: CodeLines,
     },
+    /// A button of `BUTTON` pixels that puts text on the clipboard.
+    Copy {
+        rect: Rect,
+        button: CopyButton,
+        color: Hsla,
+    },
     Header(Header),
     Scroll(Scroll),
 }
@@ -119,7 +131,8 @@ impl Item {
             Self::Quad { rect, .. }
             | Self::Outline { rect, .. }
             | Self::Symbol { rect, .. }
-            | Self::Picture { rect, .. } => {
+            | Self::Picture { rect, .. }
+            | Self::Copy { rect, .. } => {
                 *rect = rect.moved(dx, dy);
             }
             Self::Header(header) => {
@@ -147,7 +160,8 @@ impl Item {
             Self::Quad { rect, .. }
             | Self::Outline { rect, .. }
             | Self::Symbol { rect, .. }
-            | Self::Picture { rect, .. } => (rect.y, rect.y + rect.height),
+            | Self::Picture { rect, .. }
+            | Self::Copy { rect, .. } => (rect.y, rect.y + rect.height),
             Self::Code { y, code, .. } => (*y, y + code.height()),
             Self::Header(header) => (header.y, header.lowest + header.canvas.height),
             Self::Scroll(scroll) => (scroll.rect.y, scroll.rect.y + scroll.rect.height),
@@ -162,6 +176,35 @@ pub struct Header {
     /// How far down it may move.
     pub lowest: f32,
     pub canvas: Canvas,
+    /// Where it was painted last, which is where its buttons are.
+    pub shown: Cell<f32>,
+}
+
+/// What a copy button copies, and when it last did.
+#[derive(Clone)]
+pub struct CopyButton {
+    pub text: Arc<str>,
+    copied: Rc<Cell<Option<Instant>>>,
+}
+
+impl CopyButton {
+    /// The button shows a check for this long after it copied.
+    const COPIED: Duration = Duration::from_secs(2);
+
+    pub fn new(text: Arc<str>) -> Self {
+        Self { text, copied: Rc::default() }
+    }
+
+    fn has_copied(&self) -> bool {
+        self.copied.get().is_some_and(|at| at.elapsed() < Self::COPIED)
+    }
+}
+
+/// The same button, not one with the same text.
+impl PartialEq for CopyButton {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.copied, &other.copied)
+    }
 }
 
 /// Something wide that scrolls sideways.
@@ -415,7 +458,7 @@ impl Canvas {
     pub fn paint(
         &self,
         origin: Point<Pixels>,
-        hovered: Option<usize>,
+        hovered: Option<&Target>,
         selected: Option<&Range<Spot>>,
         window: &mut Window,
         cx: &mut App,
@@ -456,11 +499,21 @@ impl Canvas {
                 Item::Code { x, y, code } => {
                     code.paint(origin + point(px(*x), px(*y)), top - y..bottom - y, marked, window, cx)
                 }
+                Item::Copy { rect, button, color } => {
+                    if hovered.is_some_and(|hovered| *hovered == Target::Copy(button.clone())) {
+                        let radius = theme().corner(r3code_core::theme::css::Part::Button, 6.);
+                        window.paint_quad(fill(rect.at(origin), theme().accent).corner_radii(px(radius)));
+                    }
+                    let icon = if button.has_copied() { Icon::Check } else { Icon::Copy };
+                    paint_symbol(Symbol::Icon(icon), rect.center(12.).at(origin), *color, window, cx);
+                }
                 Item::Header(header) => {
                     /// Rows fade out this far below the edge.
                     const FADE: f32 = 24.;
                     let y = (top + FADE).clamp(header.y, header.lowest.max(header.y));
-                    header.canvas.paint(origin + point(px(header.x), px(y)), None, None, window, cx);
+                    header.shown.set(y);
+                    let hovered = hovered.filter(|hovered| matches!(hovered, Target::Copy(_)));
+                    header.canvas.paint(origin + point(px(header.x), px(y)), hovered, None, window, cx);
                 }
                 Item::Scroll(scroll) => {
                     let bounds = scroll.rect.at(origin);
@@ -476,7 +529,7 @@ impl Canvas {
                 paint_selection(rect.at(origin), window);
             }
         }
-        if let Some(hovered) = hovered {
+        if let Some(&Target::Link(hovered)) = hovered {
             for area in self.areas.iter().filter(|area| area.link == hovered) {
                 let start = point(px(area.rect.x), px(area.underline));
                 match self.scroll_around(area) {
@@ -514,6 +567,23 @@ impl Canvas {
         self.links[area.link].is_some().then_some(area.link)
     }
 
+    /// Copy buttons are on top of everything else.
+    fn copy_at(&self, (x, y): (f32, f32)) -> Option<&CopyButton> {
+        self.items.iter().rev().find_map(|item| match item {
+            Item::Copy { rect, button, .. } if rect.contains((x, y)) => Some(button),
+            Item::Header(header) => header.canvas.copy_at((x - header.x, y - header.shown.get())),
+            _ => None,
+        })
+    }
+
+    fn has_copy(&self) -> bool {
+        self.items.iter().any(|item| match item {
+            Item::Copy { .. } => true,
+            Item::Header(header) => header.canvas.has_copy(),
+            _ => false,
+        })
+    }
+
     fn picture_at(&self, position: Point<Pixels>) -> Option<&Arc<str>> {
         let position = (f32::from(position.x), f32::from(position.y));
         self.items.iter().find_map(|item| match item {
@@ -523,11 +593,12 @@ impl Canvas {
     }
 }
 
-/// What a click would open.
+/// What a click would open or do.
 #[derive(Clone, PartialEq)]
-enum Target {
+pub enum Target {
     Link(usize),
     Picture(Arc<str>),
+    Copy(CopyButton),
 }
 
 /// `origin` is the top left corner of the letters' box.
@@ -777,7 +848,8 @@ impl Element for CanvasElement {
                 Item::Scroll(_) => true,
                 Item::Picture { .. } => self.on_picture.is_some(),
                 _ => false,
-            });
+            })
+            || self.canvas.has_copy();
         is_live.then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal))
     }
 
@@ -803,17 +875,15 @@ impl Element for CanvasElement {
         let opens_pictures = self.on_picture.is_some();
         let target_at = move |canvas: &Canvas, position: Point<Pixels>| {
             let picture = || canvas.picture_at(position - origin).filter(|_| opens_pictures).cloned();
-            canvas.link_at(position - origin).map(Target::Link).or_else(|| picture().map(Target::Picture))
+            let inside = position - origin;
+            let copy = canvas.copy_at((f32::from(inside.x), f32::from(inside.y))).cloned().map(Target::Copy);
+            copy.or_else(|| canvas.link_at(inside).map(Target::Link)).or_else(|| picture().map(Target::Picture))
         };
         let target_below = move |canvas: &Canvas, hitbox: &Hitbox, window: &Window| {
             hitbox.is_hovered(window).then(|| target_at(canvas, window.mouse_position())).flatten()
         };
         let hovered = target_below(&self.canvas, hitbox, window);
-        let link = match hovered {
-            Some(Target::Link(link)) => Some(link),
-            _ => None,
-        };
-        self.canvas.paint(origin, link, selected, window, cx);
+        self.canvas.paint(origin, hovered.as_ref(), selected, window, cx);
         if hovered.is_some() {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
@@ -828,14 +898,19 @@ impl Element for CanvasElement {
         });
         if hovered.is_some() {
             let (canvas, hovered) = (self.canvas.clone(), hovered.clone());
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                let is_button = matches!(hovered, Some(Target::Copy(_)));
                 // More clicks select what a link says.
                 if phase == DispatchPhase::Bubble
                     && event.button == MouseButton::Left
-                    && event.click_count == 1
+                    && (event.click_count == 1 || is_button)
                     && target_at(&canvas, event.position) == hovered
                 {
                     canvas.pressed.set(Some(event.position));
+                    if is_button {
+                        // What is selected stays selected.
+                        cx.stop_propagation();
+                    }
                 }
             });
         }
@@ -854,6 +929,16 @@ impl Element for CanvasElement {
             match (target, &on_picture) {
                 (Some(Target::Link(link)), _) => canvas.links[link].iter().for_each(|url| cx.open_url(url)),
                 (Some(Target::Picture(source)), Some(open)) => open(&source, window, cx),
+                (Some(Target::Copy(button)), _) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(button.text.to_string()));
+                    button.copied.set(Some(Instant::now()));
+                    cx.notify(view);
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(CopyButton::COPIED).await;
+                        cx.update(|cx| cx.notify(view));
+                    })
+                    .detach();
+                }
                 _ => {}
             }
         });
@@ -880,5 +965,30 @@ impl Element for CanvasElement {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_buttons_move_with_their_header() {
+        let button = CopyButton::new("clamp(12, 0, 10);".into());
+        let color = Hsla::default();
+        let mut inside = Canvas::default();
+        inside.push(Item::Copy { rect: Rect::new(100., 6., 24., 24.), button: button.clone(), color });
+        let mut canvas = Canvas::default();
+        let header = Header { x: 10., y: 0., lowest: 200., canvas: inside, shown: Cell::new(0.) };
+        canvas.push(Item::Header(header));
+        assert!(canvas.has_copy());
+        assert!(canvas.copy_at((120., 10.)) == Some(&button));
+        assert!(canvas.copy_at((105., 10.)).is_none());
+        // The header stays in view while the code below it scrolls by.
+        let Item::Header(header) = &canvas.items[0] else { unreachable!() };
+        header.shown.set(150.);
+        assert!(canvas.copy_at((120., 10.)).is_none());
+        assert!(canvas.copy_at((120., 160.)) == Some(&button));
+        assert!(button != CopyButton::new(button.text.clone()));
     }
 }
