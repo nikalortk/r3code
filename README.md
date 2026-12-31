@@ -11,6 +11,28 @@ All your coding agents in one native app that opens instantly and barely touches
 > [!NOTE]
 > R3 Code is an unofficial project. It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc. The original is [T3 Code](https://github.com/pingdotgg/t3code).
 
+## What works
+
+R3 Code connects to the T3 Code on your computer and shows its threads live: prompts, replies, code, images, plans, questions, and everything your agents do in between.
+
+For now it only reads. You can't send prompts or change anything yet, so buttons for that do nothing.
+
+## Run it
+
+You need [Rust](https://rustup.rs) 1.95 or newer and a running [T3 Code](https://github.com/pingdotgg/t3code). R3 Code only runs on Linux so far, on Wayland or X11.
+
+```sh
+cargo run --release
+```
+
+On its first start, R3 Code asks T3 Code for a read-only session and keeps it in `~/.config/r3code/sessions`. `t3 auth session list` shows it, and `t3 auth session revoke <id>` ends it.
+
+| Variable | Meaning |
+| --- | --- |
+| `T3CODE_HOME` | T3 Code's folder, if it isn't `~/.t3` |
+| `R3CODE_SERVER_URL` | Another server, such as `http://192.168.1.20:3773`. It needs a token, too. |
+| `R3CODE_TOKEN` | The token of a T3 Code session, instead of asking for one |
+
 ## License
 
-[MIT](./LICENSE)
+[MIT](./LICENSE). R3 Code also contains work by others: see the [third-party notices](./THIRD_PARTY_NOTICES.md).
