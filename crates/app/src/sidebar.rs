@@ -1,0 +1,628 @@
+//! The list of threads.
+
+use std::{sync::Arc, time::Duration};
+
+use gpui::{
+    AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Task,
+    Window, div, img, prelude::FluentBuilder, px, svg,
+};
+use r3code_core::{
+    model::{Environment, Id, Project, ThreadShell},
+    shell::Shell,
+    sidebar::{
+        SETTLED_FIRST_PAGE, SETTLED_PAGE, Sidebar, Status, Visits, shown_pull_request, shown_time, until_wake,
+        working_duration,
+    },
+    time::{Ts, compact_relative},
+};
+
+use rustc_hash::FxHashSet;
+
+use crate::{
+    assets::{Icon, icon},
+    images::{Images, Picture},
+    theme::{self, fade},
+    ui,
+};
+
+/// The night sky's size behind the name.
+pub const SKY: (f32, f32) = (255., 80.);
+const ROW_GROUP: &str = "row";
+/// The side of a tile with grain.
+pub const GRAIN: f32 = 256.;
+
+/// The sidebar leaves some of its room to the thread in a narrow window.
+pub fn width(window: &Window) -> Pixels {
+    (window.viewport_size().width - px(640.)).floor().clamp(px(208.), px(256.))
+}
+
+fn row_width(window: &Window) -> Pixels {
+    width(window) - px(17.)
+}
+
+pub enum SidebarEvent {
+    Open(Id),
+    /// Goes back to the thread that was not started yet.
+    OpenDraft,
+}
+
+/// A thread that was not started yet, but already has some text.
+pub struct DraftCard {
+    pub project: Option<Arc<Project>>,
+    pub text: SharedString,
+}
+
+pub struct SidebarView {
+    shell: Arc<Shell>,
+    environment: Option<Arc<Environment>>,
+    images: Entity<Images>,
+    sky: Option<Picture>,
+    grain: Option<Picture>,
+    sections: Sidebar,
+    draft: Option<DraftCard>,
+    /// Threads with something that was written, but not sent.
+    unsent: FxHashSet<Id>,
+    open: Option<Id>,
+    visits: Visits,
+    working_expanded: bool,
+    snoozed_expanded: bool,
+    settled_expanded: bool,
+    settled_shown: usize,
+    /// Keeps the times current.
+    _clock: Task<()>,
+}
+
+impl EventEmitter<SidebarEvent> for SidebarView {}
+
+impl SidebarView {
+    pub fn new(images: Entity<Images>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&images, |_, _, cx| cx.notify()).detach();
+        Self {
+            shell: Arc::default(),
+            environment: None,
+            images,
+            sky: None,
+            grain: None,
+            sections: Sidebar::default(),
+            draft: None,
+            unsent: FxHashSet::default(),
+            open: None,
+            visits: Visits::default(),
+            working_expanded: false,
+            snoozed_expanded: false,
+            settled_expanded: false,
+            settled_shown: SETTLED_FIRST_PAGE,
+            _clock: Self::clock(cx),
+        }
+    }
+
+    /// Starts over whenever other times show.
+    fn clock(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while let Ok(wait) = this.read_with(cx, |this, _| this.until_change()) {
+                cx.background_executor().timer(wait).await;
+                _ = this.update(cx, |this, cx| {
+                    this.sections = Sidebar::new(&this.shell, Ts::now());
+                    cx.notify();
+                });
+            }
+        })
+    }
+
+    pub fn set_shell(&mut self, shell: Arc<Shell>, window: &Window, cx: &mut Context<Self>) {
+        self.sections = Sidebar::new(&shell, Ts::now());
+        self.shell = shell;
+        self.visit(window, cx);
+    }
+
+    pub fn set_environment(&mut self, environment: Arc<Environment>, cx: &mut Context<Self>) {
+        self.environment = Some(environment);
+        cx.notify();
+    }
+
+    pub fn set_open(&mut self, open: Option<Id>, window: &Window, cx: &mut Context<Self>) {
+        self.open = open;
+        self.visit(window, cx);
+    }
+
+    /// What the user began to write. It takes effect with the next change of the open thread.
+    pub fn set_drafts(&mut self, draft: Option<DraftCard>, unsent: FxHashSet<Id>) {
+        (self.draft, self.unsent) = (draft, unsent);
+    }
+
+    /// The open thread has no news for the user, as long as the window is in front.
+    pub fn visit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let open = self.open.as_ref().and_then(|id| self.shell.thread(id));
+        if let Some(thread) = open.filter(|_| window.is_window_active()) {
+            self.visits.record(thread, Ts::now());
+        }
+        self._clock = Self::clock(cx);
+        cx.notify();
+    }
+
+    pub fn visits(&self) -> &Visits {
+        &self.visits
+    }
+
+    pub fn set_art(&mut self, sky: Option<Picture>, grain: Option<Picture>, cx: &mut Context<Self>) {
+        (self.sky, self.grain) = (sky, grain);
+        cx.notify();
+    }
+
+    /// Times change by the minute, except the seconds of work that just began.
+    fn until_change(&self) -> Duration {
+        let now = Ts::now();
+        let counts_seconds = |thread: &Arc<ThreadShell>| match Status::of(thread, &self.visits, now) {
+            Some(Status::Working(Some(since)) | Status::Waiting(Some(since))) => now.since(since) < 60_000,
+            _ => false,
+        };
+        let is_counting = self.sections.cards.iter().chain(self.shown_working()).any(counts_seconds);
+        Duration::from_secs(if is_counting { 1 } else { 15 })
+    }
+
+    /// A closed shelf still shows the thread that is open.
+    fn shown_working(&self) -> impl Iterator<Item = &Arc<ThreadShell>> {
+        self.sections.working.iter().filter(|thread| self.working_expanded || self.is_open(thread))
+    }
+
+    fn project_of(&self, thread: &ThreadShell) -> Option<&Arc<Project>> {
+        self.shell.project(thread.project_id.as_deref()?)
+    }
+
+    fn is_open(&self, thread: &ThreadShell) -> bool {
+        self.open.as_ref() == Some(&thread.id)
+    }
+
+    fn draft_card(&self, draft: &DraftCard, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let icon =
+            draft.project.as_ref().map(|project| ui::project_icon(project, 16., false, &self.images, window, cx));
+        card_surface("draft", 78., self.open.is_none(), true)
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenDraft)))
+            .px(px(10.))
+            .pt(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(16.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(theme::SIDEBAR_LABEL)
+                    .child(pen())
+                    .children(icon)
+                    .children(draft.project.as_ref().map(|project| ui::cut_off(ui::shared(&project.title)))),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .h(px(20.))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(fade(theme::FOREGROUND, 0.9))
+                    .truncate()
+                    .child(draft.text.clone()),
+            )
+    }
+
+    fn is_unsent(&self, thread: &ThreadShell) -> bool {
+        !self.is_open(thread) && self.unsent.contains(&thread.id)
+    }
+
+    /// A row with the thread's project, title, computer, pull request and provider.
+    fn card(&self, thread: &Arc<ThreadShell>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let now = Ts::now();
+        let status = Status::of(thread, &self.visits, now);
+        let is_open = self.is_open(thread);
+        let recedes = status.is_none_or(Status::recedes) && !is_open;
+        let is_busy = matches!(status, Some(Status::Working(_) | Status::SettingUp));
+        let project = self.project_of(thread).cloned();
+        let trailing = match status {
+            Some(status) => status_label(status, now).into_any_element(),
+            None => time_label(thread, now).into_any_element(),
+        };
+        let title_color = if recedes { fade(theme::SIDEBAR_FOREGROUND, 0.75) } else { theme::SIDEBAR_FOREGROUND };
+        let first_line = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(16.))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(theme::SIDEBAR_LABEL)
+            .when(self.is_unsent(thread), |line| line.child(pen()))
+            .when_some(project, |line, project| {
+                line.child(ui::project_icon(&project, 16., false, &self.images, window, cx))
+                    .child(ui::cut_off(ui::shared(&project.title)))
+            })
+            .child(div().flex_1())
+            .child(trailing);
+        let machine = self.environment.as_ref().and_then(|environment| environment.platform.machine.as_deref());
+        let label = self.environment.as_ref().map(|environment| ui::shared(&environment.label)).unwrap_or_default();
+        let pull_request = shown_pull_request(thread).map(|pull_request| {
+            let (symbol, color) = ui::pull_request_look(pull_request);
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .text_color(color)
+                .child(icon(symbol, 12., color))
+                .child(SharedString::from(pull_request.number.to_string()))
+        });
+        let last_line = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .mt(px(2.))
+            .h(px(16.))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(theme::SIDEBAR_LABEL)
+            .child(icon(ui::machine_icon(machine), 14., theme::MUTED))
+            .child(ui::cut_off(label).flex_1())
+            .when_some(pull_request, ParentElement::child)
+            .child(
+                div().flex_none().opacity(0.6).child(ui::provider_icon(thread.provider_instance_id.as_deref(), 14.)),
+            );
+        self.row(thread, 78., is_open, cx)
+            .when(recedes && is_busy, |row| row.opacity(0.7).hover(|style| style.opacity(1.)))
+            .px(px(10.))
+            .pt(px(10.))
+            .child(first_line)
+            .child(
+                div()
+                    .mt(px(6.))
+                    .h(px(20.))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(title_color)
+                    .truncate()
+                    .child(ui::shared(&thread.title)),
+            )
+            .child(last_line)
+            .into_any_element()
+    }
+
+    /// A project's icon, which may have no color before the pointer is on its row.
+    fn quiet_icon(&self, project: Option<&Project>, is_quiet: bool, window: &Window, cx: &mut App) -> Div {
+        let tile = div().relative().flex_none().size(px(16.));
+        let Some(project) = project else { return tile };
+        let icon = ui::project_icon(project, 16., false, &self.images, window, cx);
+        if !is_quiet {
+            return tile.child(icon);
+        }
+        let quiet = ui::project_icon(project, 16., true, &self.images, window, cx);
+        tile.child(quiet.absolute().inset_0().opacity(0.4).group_hover(ROW_GROUP, |style| style.invisible()))
+            .child(icon.absolute().inset_0().invisible().group_hover(ROW_GROUP, |style| style.visible()))
+    }
+
+    /// One line for a thread that is settled or snoozed.
+    fn line(
+        &self,
+        thread: &Arc<ThreadShell>,
+        time: Div,
+        is_settled: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_open = self.is_open(thread);
+        let project = self.project_of(thread).cloned();
+        let title_color = if is_open { theme::SIDEBAR_FOREGROUND } else { theme::SIDEBAR_LABEL };
+        self.row(thread, 36., is_open, cx)
+            .flex_row()
+            .items_center()
+            .px(px(10.))
+            .gap(px(10.))
+            .child(self.quiet_icon(project.as_deref(), is_settled || !is_open, window, cx))
+            .when(self.is_unsent(thread), |line| line.child(pen()))
+            .child(
+                ui::cut_off(ui::shared(&thread.title))
+                    .flex_1()
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(title_color)
+                    .when(is_open, |title| title.font_weight(FontWeight::MEDIUM)),
+            )
+            .child(time)
+            .into_any_element()
+    }
+
+    fn row(&self, thread: &Arc<ThreadShell>, height: f32, is_open: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = thread.id.clone();
+        card_surface(SharedString::from(thread.id.clone()), height, is_open, self.is_unsent(thread))
+            .group(ROW_GROUP)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Open(id.clone()))))
+    }
+
+    fn shelf_header(&self, label: &'static str, count: usize, expanded: bool, window: &Window) -> Stateful<Div> {
+        let chevron = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
+        div()
+            .id(label)
+            .flex()
+            .flex_none()
+            .items_center()
+            .ml(px(2.))
+            .w(row_width(window) - px(4.))
+            .h(px(32.))
+            .pl(px(8.))
+            .pr(px(8.))
+            .gap(px(8.))
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::MUTED)
+            .hover(|style| style.text_color(theme::SIDEBAR_FOREGROUND))
+            .child(div().flex_1().child(label))
+            .child(SharedString::from(count.to_string()))
+            .child(icon(chevron, 12., theme::MUTED))
+    }
+
+    fn list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Ts::now();
+        let Sidebar { cards, working, snoozed, settled } = &self.sections;
+        let mut rows = Vec::with_capacity(cards.len() + self.settled_shown + 8);
+        let draft = self.draft.as_ref().map(|draft| {
+            let line =
+                div().absolute().top(px(87.)).left(px(10.)).right(px(10.)).h(px(1.)).bg(fade(theme::WHITE, 0.047));
+            div().relative().flex_none().h(px(96.)).child(self.draft_card(draft, window, cx)).child(line)
+        });
+        for thread in cards {
+            rows.push(self.card(thread, window, cx));
+        }
+        rows.push(div().flex_1().into_any_element());
+        if !working.is_empty() {
+            let header = self.shelf_header("Working", working.len(), self.working_expanded, window).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.working_expanded = !this.working_expanded;
+                    this._clock = Self::clock(cx);
+                    cx.notify();
+                }),
+            );
+            rows.push(header.into_any_element());
+            for thread in self.shown_working() {
+                rows.push(self.card(thread, window, cx));
+            }
+        }
+        if !snoozed.is_empty() {
+            let header = self.shelf_header("Snoozed", snoozed.len(), self.snoozed_expanded, window).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.snoozed_expanded = !this.snoozed_expanded;
+                    cx.notify();
+                }),
+            );
+            rows.push(header.into_any_element());
+            for thread in snoozed.iter().filter(|thread| self.snoozed_expanded || self.is_open(thread)) {
+                rows.push(self.line(thread, wake_label(thread, now), false, window, cx));
+            }
+        }
+        if !settled.is_empty() {
+            let header = self.shelf_header("Settled", settled.len(), self.settled_expanded, window).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.settled_expanded = !this.settled_expanded;
+                    this.settled_shown = SETTLED_FIRST_PAGE;
+                    cx.notify();
+                }),
+            );
+            rows.push(header.into_any_element());
+            let shown = if self.settled_expanded { self.settled_shown } else { 0 };
+            for (index, thread) in settled.iter().enumerate() {
+                if index < shown || self.is_open(thread) {
+                    rows.push(self.line(thread, time_label(thread, now), true, window, cx));
+                }
+            }
+            let hidden = settled.len().saturating_sub(shown);
+            if self.settled_expanded && hidden > 0 {
+                rows.push(self.show_more(hidden.min(SETTLED_PAGE), cx).into_any_element());
+            }
+        }
+        div().id("threads").flex_1().min_h_0().mt(px(4.)).overflow_y_scroll().child(
+            div()
+                .flex()
+                .flex_col()
+                .min_h_full()
+                .ml(px(8.))
+                .w(row_width(window))
+                .pt(px(6.))
+                .pb(px(4.))
+                .gap(px(1.))
+                .children(draft)
+                .children(spaced(rows, cards.len())),
+        )
+    }
+
+    fn show_more(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("show-more")
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(36.))
+            .pl(px(12.))
+            .gap(px(12.))
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .text_color(theme::SIDEBAR_LABEL)
+            .hover(|style| style.bg(fade(theme::SIDEBAR_FOREGROUND, 0.08)))
+            .child(icon(Icon::ChevronDown, 12., theme::SIDEBAR_LABEL))
+            .child(SharedString::from(format!("Show {count} more")))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settled_shown += SETTLED_PAGE;
+                cx.notify();
+            }))
+    }
+}
+
+/// What a row is on. `is_unsent` is for what the user wrote and did not send.
+fn card_surface(id: impl Into<ElementId>, height: f32, is_open: bool, is_unsent: bool) -> Stateful<Div> {
+    let color = if is_unsent { theme::WARNING } else { theme::SIDEBAR_FOREGROUND };
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .flex_none()
+        .h(px(height))
+        .rounded(px(6.))
+        .when(is_unsent, |row| row.bg(fade(color, 0.04)))
+        .when(is_open, |row| row.bg(fade(theme::SIDEBAR_FOREGROUND, 0.11)))
+        .when(!is_open, |row| row.hover(|style| style.bg(fade(color, 0.08))))
+}
+
+fn pen() -> impl IntoElement {
+    icon(Icon::SquarePen, 12., theme::WARNING)
+}
+
+/// Cards stand further apart than the lines of the shelves.
+fn spaced(rows: Vec<AnyElement>, cards: usize) -> impl Iterator<Item = AnyElement> {
+    rows.into_iter().enumerate().map(move |(index, row)| {
+        if index < cards { div().flex_none().pb(px(4.)).child(row).into_any_element() } else { row }
+    })
+}
+
+fn time_label(thread: &ThreadShell, now: Ts) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(theme::SIDEBAR_LABEL)
+        .child(SharedString::from(compact_relative(shown_time(thread), now)))
+}
+
+/// How long a thread stays snoozed.
+fn wake_label(thread: &ThreadShell, now: Ts) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(theme::LINK)
+        .child(icon(Icon::AlarmClock, 12., theme::LINK))
+        .children(thread.snoozed_until.map(|until| SharedString::from(until_wake(until, now))))
+}
+
+fn status_label(status: Status, now: Ts) -> Div {
+    let (color, symbol) = ui::status_look(status);
+    let since = match status {
+        Status::Working(since) | Status::Waiting(since) => since,
+        _ => None,
+    };
+    let label = match since {
+        Some(since) => format!("{} {}", status.label(), working_duration(now.since(since))),
+        None => status.label().to_owned(),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(symbol)
+        .child(SharedString::from(label))
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sky =
+            self.sky.as_ref().map(|sky| img(sky.image.clone()).absolute().top_0().left_0().w(px(SKY.0)).h(px(SKY.1)));
+        let tiles = (f32::from(window.viewport_size().height) / GRAIN).ceil() as usize;
+        let grain = self.grain.iter().flat_map(|grain| {
+            (0..tiles)
+                .map(|tile| img(grain.image.clone()).absolute().top(px(tile as f32 * GRAIN)).left_0().size(px(GRAIN)))
+        });
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .border_r_1()
+            .border_color(theme::BORDER)
+            .bg(theme::BACKGROUND)
+            .overflow_hidden()
+            .children(grain)
+            .when_some(sky, ParentElement::child)
+            .child(title_bar())
+            .child(search_row(window))
+            .child(self.list(window, cx))
+            .child(footer())
+    }
+}
+
+fn title_bar() -> impl IntoElement {
+    let bright = theme::SIDEBAR_FOREGROUND;
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(52.))
+        .pl(px(10.))
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+        .child(ui::icon_button("toggle-sidebar", Icon::PanelLeftClose, 28., 16., bright))
+        .child(svg().path("brand/r3-wordmark").flex_none().ml(px(12.)).w(px(16.)).h(px(10.3)).text_color(theme::WHITE))
+        .child(
+            div().ml(px(4.)).text_size(px(14.)).line_height(px(20.)).text_color(fade(theme::WHITE, 0.7)).child("Code"),
+        )
+        .child(ui::icon_button("back", Icon::ArrowLeft, 28., 14., bright).ml(px(4.)))
+        .child(ui::icon_button("forward", Icon::ArrowRight, 28., 14., fade(bright, 0.55)))
+}
+
+fn search_row(window: &Window) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .mt(px(8.))
+        .ml(px(8.))
+        .w(row_width(window))
+        .h(px(32.))
+        .child(
+            div()
+                .id("search")
+                .flex()
+                .items_center()
+                .flex_1()
+                .h(px(32.))
+                .pl(px(8.))
+                .gap(px(8.))
+                .rounded(px(8.))
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(theme::MUTED)
+                .hover(|style| style.bg(fade(theme::SIDEBAR_FOREGROUND, 0.08)))
+                .child(icon(Icon::Search, 16., theme::MUTED))
+                .child("Search"),
+        )
+        .child(ui::icon_button("filter", Icon::ListFilter, 28., 16., theme::MUTED).ml(px(4.)))
+        .child(ui::icon_button("new-thread", Icon::SquarePen, 28., 16., theme::MUTED))
+}
+
+fn footer() -> impl IntoElement {
+    let button = |id, symbol| ui::icon_button(id, symbol, 32., 16., theme::SIDEBAR_ICON).flex_shrink(1.).min_w_0();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(48.))
+        .px(px(8.))
+        .gap(px(4.))
+        .child(button("settings", Icon::Settings))
+        .child(button("pull-requests", Icon::PullRequest))
+        .child(button("issues", Icon::CircleDot))
+        .child(button("usage", Icon::ChartColumn))
+        .child(button("whats-new", Icon::Gift))
+        .child(div().flex_1())
+        .child(
+            ui::icon_button("update", Icon::Download, 32., 16., theme::SIDEBAR_FOREGROUND)
+                .relative()
+                .rounded_full()
+                .bg(fade(theme::WHITE, 0.03))
+                .child(div().absolute().top(px(6.)).right(px(6.)).size(px(6.)).rounded_full().bg(theme::WHITE)),
+        )
+}

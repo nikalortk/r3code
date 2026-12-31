@@ -1,0 +1,135 @@
+//! Images from the server, decoded once for each size they show in.
+
+use std::{sync::Arc, time::Instant};
+
+use gpui::{AppContext, Context, RenderImage, Window};
+use image::{Frame, RgbaImage};
+use r3code_core::{
+    client::{Client, Command, ImageRequest},
+    raster::{self, Pixels},
+    sidebar::Monogram,
+};
+use rustc_hash::FxHashMap;
+use smallvec::smallvec;
+
+/// How much decoded images may take up before those seen least recently go.
+const BUDGET: usize = 96 << 20;
+
+#[derive(Clone)]
+pub struct Picture {
+    pub image: Arc<RenderImage>,
+    /// The original's width and height.
+    pub natural: (f32, f32),
+}
+
+impl Picture {
+    pub fn new(pixels: Pixels) -> Option<Self> {
+        let natural = (pixels.natural.0 as f32, pixels.natural.1 as f32);
+        // GPUI reads the buffer as BGRA, whatever its type says.
+        let buffer = RgbaImage::from_raw(pixels.width, pixels.height, pixels.bgra)?;
+        Some(Self { image: Arc::new(RenderImage::new(smallvec![Frame::new(buffer)])), natural })
+    }
+
+    fn bytes(&self) -> usize {
+        self.image.as_bytes(0).map_or(0, <[u8]>::len)
+    }
+}
+
+#[derive(Clone)]
+pub enum Loaded {
+    Pending,
+    /// The server has no such image, or it can't be read.
+    Missing,
+    Ready(Picture),
+}
+
+pub struct Images {
+    client: Client,
+    entries: FxHashMap<ImageRequest, (Loaded, Instant)>,
+    /// Drawings, by what they show and their side in pixels.
+    monograms: FxHashMap<(Monogram, u32), Loaded>,
+    bytes: usize,
+    arrived: u64,
+}
+
+impl Images {
+    pub fn new(client: Client) -> Self {
+        Self { client, entries: FxHashMap::default(), monograms: FxHashMap::default(), bytes: 0, arrived: 0 }
+    }
+
+    /// Returns the image, and asks for it when it is needed for the first time.
+    pub fn get(&mut self, request: ImageRequest) -> Loaded {
+        if let Some((loaded, seen_at)) = self.entries.get_mut(&request) {
+            *seen_at = Instant::now();
+            return loaded.clone();
+        }
+        self.client.send(Command::LoadImage(request.clone()));
+        self.entries.insert(request, (Loaded::Pending, Instant::now()));
+        Loaded::Pending
+    }
+
+    /// Returns a drawing of a project's letters, once it is there. `svg` describes it.
+    pub fn monogram(
+        &mut self,
+        monogram: Monogram,
+        side: u32,
+        svg: impl FnOnce(&Monogram) -> String,
+        cx: &mut Context<Self>,
+    ) -> Loaded {
+        let key = (monogram, side);
+        if let Some(loaded) = self.monograms.get(&key) {
+            return loaded.clone();
+        }
+        let svg = svg(&key.0);
+        // Text in drawings needs the system's fonts, which take a moment to find.
+        let drawing =
+            cx.background_spawn(async move { raster::draw(svg.as_bytes(), |size| side as f32 / size.0).ok() });
+        self.monograms.insert(key.clone(), Loaded::Pending);
+        cx.spawn(async move |this, cx| {
+            let loaded = drawing.await.and_then(Picture::new).map_or(Loaded::Missing, Loaded::Ready);
+            _ = this.update(cx, |this, cx| {
+                this.monograms.insert(key, loaded);
+                cx.notify();
+            });
+        })
+        .detach();
+        Loaded::Pending
+    }
+
+    /// Goes up with every image that arrives, after which layouts with images may be outdated.
+    pub fn arrived(&self) -> u64 {
+        self.arrived
+    }
+
+    pub fn insert(
+        &mut self,
+        request: ImageRequest,
+        pixels: Option<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loaded = pixels.and_then(Picture::new).map_or(Loaded::Missing, Loaded::Ready);
+        if let Loaded::Ready(picture) = &loaded {
+            self.bytes += picture.bytes();
+        }
+        self.entries.insert(request, (loaded, Instant::now()));
+        self.arrived += 1;
+        while self.bytes > BUDGET && self.forget_one(window) {}
+        cx.notify();
+    }
+
+    /// Drops the image that was not needed for the longest time, unless it shows now.
+    fn forget_one(&mut self, window: &mut Window) -> bool {
+        let ready = self.entries.iter().filter(|(_, (loaded, _))| matches!(loaded, Loaded::Ready(_)));
+        let Some((request, (_, seen_at))) = ready.min_by_key(|(_, (_, seen_at))| *seen_at) else { return false };
+        if seen_at.elapsed().as_secs() < 2 {
+            return false;
+        }
+        let request = request.clone();
+        if let Some((Loaded::Ready(picture), _)) = self.entries.remove(&request) {
+            self.bytes -= picture.bytes();
+            _ = window.drop_image(picture.image);
+        }
+        true
+    }
+}

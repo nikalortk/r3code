@@ -1,0 +1,20 @@
+[package]
+name = "r3code"
+description = "T3 Code, rewritten in Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
+image = { version = "0.25", default-features = false }
+r3code-core = { path = "../core" }
+rustc-hash = "2"
+smallvec = "1"
+unicode-linebreak = "0.1.5"
+
+[lints]
+workspace = true
