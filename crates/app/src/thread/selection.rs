@@ -4,7 +4,7 @@ use std::{cmp::Ordering, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     App, ClipboardItem, Context, DispatchPhase, EventEmitter, HitboxBehavior, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Styled, Task, Window, canvas, px,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Styled, Task, Window, canvas, px,
 };
 use r3code_core::{
     draft::{line_at, word_at},
@@ -24,6 +24,15 @@ const FRAME: Duration = Duration::from_millis(16);
 pub struct Selecting;
 
 impl EventEmitter<Selecting> for ThreadView {}
+
+/// The user has pressed the right mouse button in the thread.
+pub struct MenuRequest {
+    pub at: Point<Pixels>,
+    /// The address of the link there.
+    pub url: Option<SharedString>,
+}
+
+impl EventEmitter<MenuRequest> for ThreadView {}
 
 /// A place in the thread.
 #[derive(Clone, Debug, PartialEq)]
@@ -172,6 +181,7 @@ impl ThreadView {
         let (Some(first), Some(last)) = (self.rows.first(), self.rows.last()) else { return };
         let anchor = Caret { row: first.id.clone(), part: 0, spot: Spot::START };
         let head = Caret { row: last.id.clone(), part: usize::MAX, spot: Spot::END };
+        cx.emit(Selecting);
         let places = (0, 0, Spot::START)..(self.rows.len() - 1, usize::MAX, Spot::END);
         self.selection = Some(Selection { anchor, head, places, drag: None });
         cx.notify();
@@ -373,10 +383,18 @@ impl ThreadView {
                 window.on_mouse_event({
                     let view = view.clone();
                     move |event: &MouseDownEvent, phase, window, cx| {
-                        let is_left = event.button == MouseButton::Left;
-                        if phase == DispatchPhase::Bubble && is_left && hitbox.is_hovered(window) {
-                            _ = view.update(cx, |this, cx| this.press(event, window, cx));
+                        if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                            return;
                         }
+                        _ = view.update(cx, |this, cx| match event.button {
+                            MouseButton::Left => this.press(event, window, cx),
+                            MouseButton::Right => {
+                                let at = event.position;
+                                let url = this.regions.borrow().iter().find_map(|region| region.url_at(at));
+                                cx.emit(MenuRequest { at, url });
+                            }
+                            _ => {}
+                        });
                     }
                 });
                 window.on_mouse_event({

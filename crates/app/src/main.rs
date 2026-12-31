@@ -13,6 +13,7 @@ mod header;
 mod images;
 mod landing;
 mod look;
+mod menu;
 mod model_picker;
 mod project_picker;
 mod root;

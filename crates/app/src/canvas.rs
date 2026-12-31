@@ -567,6 +567,11 @@ impl Canvas {
         self.links[area.link].is_some().then_some(area.link)
     }
 
+    /// The address that a click there opens.
+    pub fn url_at(&self, position: Point<Pixels>) -> Option<&SharedString> {
+        self.links[self.link_at(position)?].as_ref()
+    }
+
     /// Copy buttons are on top of everything else.
     fn copy_at(&self, (x, y): (f32, f32)) -> Option<&CopyButton> {
         self.items.iter().rev().find_map(|item| match item {

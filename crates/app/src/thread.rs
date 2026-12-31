@@ -15,7 +15,11 @@ mod scroll;
 mod selection;
 mod steps;
 
-pub use self::{prompt::size, scroll::Scroll, selection::Selecting};
+pub use self::{
+    prompt::size,
+    scroll::Scroll,
+    selection::{MenuRequest, Selecting},
+};
 
 use std::{rc::Rc, sync::Arc, time::Duration};
 

@@ -40,6 +40,14 @@ enum Content {
 }
 
 impl Region {
+    /// The address of the link that a position is on.
+    pub fn url_at(&self, position: Point<Pixels>) -> Option<SharedString> {
+        match &self.content {
+            Content::Canvas(canvas) if self.shown.contains(&position) => canvas.url_at(position - self.origin).cloned(),
+            _ => None,
+        }
+    }
+
     /// The place in the text that is closest to a position, and how far away it is. With
     /// `is_before`, the letter at the position is behind the place.
     pub fn spot_at(
