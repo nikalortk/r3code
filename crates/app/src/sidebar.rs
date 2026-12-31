@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use gpui::{
     AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Task,
-    Window, div, img, prelude::FluentBuilder, px, svg,
+    Window, div, img, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     model::{Environment, Id, Project, ThreadShell},
@@ -26,8 +26,10 @@ use crate::{
     ui,
 };
 
-/// The night sky's size behind the name.
-pub const SKY: (f32, f32) = (255., 80.);
+/// The forge's size behind the name.
+pub const FORGE: (f32, f32) = (255., 80.);
+/// The logo's size in front of "Code".
+pub const LOGO: (f32, f32) = (17., 11.);
 const ROW_GROUP: &str = "row";
 /// The side of a tile with grain.
 pub const GRAIN: f32 = 256.;
@@ -53,12 +55,19 @@ pub struct DraftCard {
     pub text: SharedString,
 }
 
+/// Artwork drawn for the window's scale.
+#[derive(Default)]
+pub struct Art {
+    pub forge: Option<Picture>,
+    pub logo: Option<Picture>,
+    pub grain: Option<Picture>,
+}
+
 pub struct SidebarView {
     shell: Arc<Shell>,
     environment: Option<Arc<Environment>>,
     images: Entity<Images>,
-    sky: Option<Picture>,
-    grain: Option<Picture>,
+    art: Art,
     sections: Sidebar,
     draft: Option<DraftCard>,
     /// Threads with something that was written, but not sent.
@@ -82,8 +91,7 @@ impl SidebarView {
             shell: Arc::default(),
             environment: None,
             images,
-            sky: None,
-            grain: None,
+            art: Art::default(),
             sections: Sidebar::default(),
             draft: None,
             unsent: FxHashSet::default(),
@@ -145,8 +153,8 @@ impl SidebarView {
         &self.visits
     }
 
-    pub fn set_art(&mut self, sky: Option<Picture>, grain: Option<Picture>, cx: &mut Context<Self>) {
-        (self.sky, self.grain) = (sky, grain);
+    pub fn set_art(&mut self, art: Art, cx: &mut Context<Self>) {
+        self.art = art;
         cx.notify();
     }
 
@@ -530,10 +538,13 @@ fn status_label(status: Status, now: Ts) -> Div {
 
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sky =
-            self.sky.as_ref().map(|sky| img(sky.image.clone()).absolute().top_0().left_0().w(px(SKY.0)).h(px(SKY.1)));
+        let forge = self
+            .art
+            .forge
+            .as_ref()
+            .map(|forge| img(forge.image.clone()).absolute().top_0().left_0().w(px(FORGE.0)).h(px(FORGE.1)));
         let tiles = (f32::from(window.viewport_size().height) / GRAIN).ceil() as usize;
-        let grain = self.grain.iter().flat_map(|grain| {
+        let grain = self.art.grain.iter().flat_map(|grain| {
             (0..tiles)
                 .map(|tile| img(grain.image.clone()).absolute().top(px(tile as f32 * GRAIN)).left_0().size(px(GRAIN)))
         });
@@ -547,15 +558,15 @@ impl Render for SidebarView {
             .bg(theme::BACKGROUND)
             .overflow_hidden()
             .children(grain)
-            .when_some(sky, ParentElement::child)
-            .child(title_bar())
+            .when_some(forge, ParentElement::child)
+            .child(title_bar(self.art.logo.as_ref()))
             .child(search_row(window))
             .child(self.list(window, cx))
             .child(footer())
     }
 }
 
-fn title_bar() -> impl IntoElement {
+fn title_bar(logo: Option<&Picture>) -> impl IntoElement {
     let bright = theme::SIDEBAR_FOREGROUND;
     div()
         .flex()
@@ -565,7 +576,16 @@ fn title_bar() -> impl IntoElement {
         .pl(px(10.))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
         .child(ui::icon_button("toggle-sidebar", Icon::PanelLeftClose, 28., 16., bright))
-        .child(svg().path("brand/r3-wordmark").flex_none().ml(px(12.)).w(px(16.)).h(px(10.3)).text_color(theme::WHITE))
+        .child(
+            div()
+                .relative()
+                .top(px(1.))
+                .flex_none()
+                .ml(px(12.))
+                .w(px(LOGO.0))
+                .h(px(LOGO.1))
+                .children(logo.map(|logo| img(logo.image.clone()).size_full())),
+        )
         .child(
             div().ml(px(4.)).text_size(px(14.)).line_height(px(20.)).text_color(fade(theme::WHITE, 0.7)).child("Code"),
         )

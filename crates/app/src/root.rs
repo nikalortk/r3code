@@ -18,7 +18,7 @@ use r3code_core::{
 use rustc_hash::FxHashMap;
 
 use crate::{
-    assets::{GRAIN, NIGHT_BUTTON, NIGHT_SKY},
+    assets::{FORGE, GRAIN, LOGO, NIGHT_BUTTON},
     composer::{self, Action, Model, composer},
     details,
     editor::Editor,
@@ -290,20 +290,23 @@ impl Root {
         }
     }
 
-    /// Draws the night sky for the screen's exact pixels.
+    /// Draws the artwork for the screen's exact pixels.
     fn draw_art(&mut self, scale: f32, window: &mut Window, cx: &mut Context<Self>) {
         self.art_scale = scale;
         let art = cx.background_spawn(async move {
             let draw = |svg, width: f32| raster::draw(svg, |size| (width * scale).round() / size.0).ok();
-            (draw(NIGHT_SKY, sidebar::SKY.0), draw(GRAIN, sidebar::GRAIN), draw(NIGHT_BUTTON, composer::SEND))
+            let sidebar = sidebar::Art {
+                forge: draw(FORGE, sidebar::FORGE.0).and_then(Picture::new),
+                logo: draw(LOGO, sidebar::LOGO.0).and_then(Picture::new),
+                grain: draw(GRAIN, sidebar::GRAIN).and_then(Picture::new),
+            };
+            (sidebar, draw(NIGHT_BUTTON, composer::SEND).and_then(Picture::new))
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (sky, grain, button) = art.await;
+            let (sidebar_art, button) = art.await;
             _ = this.update(cx, |this, cx| {
-                this.sidebar.update(cx, |sidebar, cx| {
-                    sidebar.set_art(sky.and_then(Picture::new), grain.and_then(Picture::new), cx)
-                });
-                this.art.button = button.and_then(Picture::new);
+                this.sidebar.update(cx, |sidebar, cx| sidebar.set_art(sidebar_art, cx));
+                this.art.button = button;
                 cx.notify();
             });
         })
