@@ -6,6 +6,7 @@ pub mod client;
 pub mod draft;
 pub mod file_link;
 pub mod highlight;
+pub mod history;
 pub mod markdown;
 pub mod model;
 pub mod models;

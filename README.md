@@ -21,6 +21,8 @@ Click a picture in a reply or among an agent's steps to open it. Click it again 
 
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
 
+The arrows next to the logo go back to what was open before, and forward again. So do Ctrl+[ and Ctrl+], and the thumb buttons of a mouse.
+
 It looks like your T3 Code, too: see [Themes](#themes).
 
 Much is still missing: you can't answer an agent's questions, stop it, or draw on pictures yet, and new threads take their branch and permissions from T3 Code's settings. Buttons for such things are there, but do nothing.
