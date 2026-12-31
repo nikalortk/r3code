@@ -40,6 +40,8 @@ const STILL: f32 = 4.;
 const DETAIL: f32 = 4096.;
 /// How long the pointer rests on a button before it says what it does.
 const TIP_DELAY: Duration = Duration::from_millis(600);
+/// How long a check shows after a picture was added to the prompt.
+const CHECK: Duration = Duration::from_secs(2);
 /// The size of the note that a picture is not there.
 const NOTE: (f32, f32) = (512., 192.);
 
@@ -70,6 +72,20 @@ impl Shown {
             _ => false,
         }
     }
+
+    /// What the picture's file is called. Its name here may be a description.
+    fn file_name(&self) -> SharedString {
+        match &self.asset {
+            Asset::MediaFile { path, .. } => SharedString::new(path.rsplit('/').next().unwrap_or(path)),
+            _ => self.name.clone(),
+        }
+    }
+}
+
+/// The user wants a picture in the prompt.
+pub struct AddToChat {
+    pub asset: Asset,
+    pub name: SharedString,
 }
 
 /// What of a picture shows.
@@ -166,6 +182,8 @@ pub struct Viewer {
     window: (f32, f32),
     press: Option<Press>,
     tip: Tip,
+    /// Takes the check away again that says that the picture is in the prompt.
+    added: Option<Task<()>>,
     /// The picture in the size it has without zoom, or something close to it.
     whole: Option<Picture>,
     /// The picture with as many pixels as there are, for zooming in.
@@ -180,6 +198,7 @@ pub struct Viewer {
 }
 
 impl EventEmitter<DismissEvent> for Viewer {}
+impl EventEmitter<AddToChat> for Viewer {}
 
 impl Viewer {
     pub fn new(images: Entity<Images>, gallery: Gallery, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -199,6 +218,7 @@ impl Viewer {
             window: (0., 0.),
             press: None,
             tip: Tip::Hidden,
+            added: None,
             whole: None,
             detail: None,
             is_missing: false,
@@ -214,10 +234,26 @@ impl Viewer {
         self.gallery.index = index;
         self.view = WHOLE;
         self.press = None;
+        self.added = None;
         self.whole = self.shown().preview.clone();
         self.detail = None;
         self.is_missing = false;
         self.awaited = None;
+        cx.notify();
+    }
+
+    /// Says that a picture is in the prompt now, if it still shows.
+    pub fn confirm(&mut self, asset: &Asset, cx: &mut Context<Self>) {
+        if self.shown().asset != *asset {
+            return;
+        }
+        self.added = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CHECK).await;
+            _ = this.update(cx, |this, cx| {
+                this.added = None;
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -424,10 +460,13 @@ impl Viewer {
             .child(button("close-picture", Icon::X, 16.).on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))))
     }
 
-    /// Will put the picture into the prompt box, or draw on one that is there. It does nothing yet.
+    /// Puts the picture into the prompt box. For one that is there already, it will be for drawing
+    /// on it, which does nothing yet.
     fn tool(&self, cx: &Context<Self>) -> Div {
         let (id, symbol, label) = if self.gallery.is_draft {
             ("draw-on-image", Icon::Pencil, "Draw on image")
+        } else if self.added.is_some() {
+            ("add-to-chat", Icon::Check, "Added to chat")
         } else {
             ("add-to-chat", Icon::MessageSquarePlus, "Add to chat")
         };
@@ -444,10 +483,16 @@ impl Viewer {
             }
             cx.notify();
         });
-        let button = button(id, symbol, 16.).on_hover(hover).on_click(cx.listener(|this, _, _, cx| {
+        let click = cx.listener(|this, _, _, cx| {
             this.tip = Tip::Hidden;
+            if !this.gallery.is_draft && !this.is_missing {
+                let shown = this.shown();
+                cx.emit(AddToChat { asset: shown.asset.clone(), name: shown.file_name() });
+            }
             cx.notify();
-        }));
+        });
+        let button = button(id, symbol, 16.).on_hover(hover).on_click(click);
+        let button = button.when(self.is_missing, |button| button.opacity(0.5).cursor_default());
         div().relative().flex_none().child(button).when(matches!(self.tip, Tip::Shown), |tool| tool.child(tip(label)))
     }
 
@@ -584,6 +629,13 @@ mod tests {
             (view.offset.0 + at.0 - frame.x) / (stage.size.0 * view.zoom),
             (view.offset.1 + at.1 - frame.y) / (stage.size.1 * view.zoom),
         )
+    }
+
+    #[test]
+    fn files_keep_their_name() {
+        let name = |asset| Shown { asset, name: "A lantern".into(), size: None, preview: None }.file_name();
+        assert_eq!(name(Asset::MediaFile { thread_id: "a".into(), path: "/w/art/lantern.png".into() }), "lantern.png");
+        assert_eq!(name(Asset::Attachment { attachment_id: "b".into() }), "A lantern");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use gpui::{App, AppContext, Context, Entity, Image, PathPromptOptions, SharedString, Window};
 use r3code_core::{
     attachment::{self, File, Kind},
-    client::{Asset, Checkout, Command},
+    client::{Asset, Bytes, Checkout, Command},
     model::{Id, ModelSelection, Project, ThreadShell, new_id},
     prompt::{LONGEST_TEXT, Prompt, Target, Workspace, title},
 };
@@ -18,7 +18,7 @@ use crate::{
     editor::{Editor, Pasted},
     landing::Settings,
     ui,
-    viewer::{Gallery, Shown},
+    viewer::{AddToChat, Gallery, Shown},
 };
 
 /// Uploads that take longer say so.
@@ -28,6 +28,8 @@ const PATIENCE: Duration = Duration::from_millis(400);
 pub struct Draft {
     pub editor: Entity<Editor>,
     pub files: Vec<Attached>,
+    /// Pictures of the thread that will be among the files once they are here, with their names.
+    pub awaited: Vec<(Asset, SharedString)>,
     /// What the user chose. Without it, a thread keeps its model.
     pub model: Option<ModelSelection>,
     /// The prompt that is on its way to the server.
@@ -50,7 +52,7 @@ impl Problem {
 
 impl Draft {
     pub fn new(editor: Entity<Editor>) -> Self {
-        Self { editor, files: Vec::new(), model: None, sending: None, problem: None }
+        Self { editor, files: Vec::new(), awaited: Vec::new(), model: None, sending: None, problem: None }
     }
 
     /// Whether there is nothing to send.
@@ -60,7 +62,7 @@ impl Draft {
 
     /// Whether anything would be lost without it.
     pub fn is_needed(&self, cx: &App) -> bool {
-        self.model.is_some() || self.sending.is_some() || !self.is_blank(cx)
+        self.model.is_some() || self.sending.is_some() || !self.awaited.is_empty() || !self.is_blank(cx)
     }
 }
 
@@ -318,6 +320,57 @@ impl Root {
         cx.notify();
     }
 
+    /// Attaches a picture of the open thread, which the server has to hand over first.
+    pub(super) fn add_picture(&mut self, picture: &AddToChat, cx: &mut Context<Self>) {
+        let AddToChat { asset, name } = picture;
+        let draft = self.draft_mut();
+        if draft.sending.is_some() || draft.awaited.iter().any(|(awaited, _)| awaited == asset) {
+            return;
+        }
+        draft.awaited.push((asset.clone(), name.clone()));
+        draft.problem = None;
+        self.client.send(Command::LoadFile(asset.clone()));
+        self.fit_composer(cx);
+        cx.notify();
+    }
+
+    /// Attaches a picture that arrived to the prompts that wait for it.
+    pub(super) fn add_loaded(
+        &mut self,
+        asset: &Asset,
+        file: &Result<Bytes, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut waiting = Vec::new();
+        for (key, draft) in &mut self.drafts {
+            if let Some(index) = draft.awaited.iter().position(|(awaited, _)| awaited == asset) {
+                waiting.push((key.clone(), draft.awaited.remove(index).1));
+            }
+        }
+        for (key, name) in waiting {
+            match file {
+                Ok(bytes) => self.attach(&key, vec![File::new(&name, bytes.clone())], cx),
+                Err(reason) => self.complain(&key, Problem::new("Couldn't add the picture", reason.clone()), cx),
+            }
+            if key != self.open {
+                continue;
+            }
+            let has_failed = self.draft().problem.is_some();
+            // A prompt should not go out without a picture that belongs to it.
+            self.is_eager &= !has_failed;
+            if let Some(Overlay::Viewer(viewer)) = self.overlay.clone() {
+                if has_failed {
+                    // The notice could be behind the picture.
+                    self.close_overlay(window, cx);
+                } else {
+                    viewer.update(cx, |viewer, cx| viewer.confirm(asset, cx));
+                }
+            }
+        }
+        self.send_if_ready(window, cx);
+    }
+
     /// Says that a file is still on its way, if it takes long.
     fn watch(id: Id, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -385,12 +438,17 @@ impl Root {
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.is_eager = false;
         let draft = self.draft();
-        if draft.sending.is_some() || draft.is_blank(cx) {
+        if draft.sending.is_some() || draft.awaited.is_empty() && draft.is_blank(cx) {
             return;
         }
         if self.offline.is_some() {
             // The notice says what is wrong, but may not show yet.
             self.show_notice(true, cx);
+            return;
+        }
+        if !draft.awaited.is_empty() {
+            // It goes out as soon as these pictures are here.
+            self.is_eager = true;
             return;
         }
         let text: Arc<str> = draft.editor.read(cx).draft().text().trim().into();
@@ -447,9 +505,9 @@ impl Root {
         cx.notify();
     }
 
-    /// Sends a prompt that only waited for what the server says about its project.
+    /// Sends a prompt that only waited for something from the server.
     pub(super) fn send_if_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_eager && self.open.is_none() {
+        if self.is_eager {
             self.submit(window, cx);
         }
     }

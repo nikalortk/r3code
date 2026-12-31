@@ -10,6 +10,7 @@ mod socket;
 
 use std::{path::PathBuf, sync::Arc};
 
+pub use hyper::body::Bytes;
 use serde::Serialize;
 use tokio::sync::mpsc;
 

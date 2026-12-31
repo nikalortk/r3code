@@ -32,6 +32,13 @@ fn item(id: &str, ordinal: u32, text: &str) -> Value {
         "messageId": id, "text": text, "startedAt": AT, "completedAt": AT, "updatedAt": AT } })
 }
 
+fn picture() -> Vec<u8> {
+    let mut file = Vec::new();
+    let image = image::RgbaImage::from_pixel(40, 20, image::Rgba([1, 2, 3, 255]));
+    image.write_to(&mut Cursor::new(&mut file), image::ImageFormat::Png).unwrap();
+    file
+}
+
 fn answer(request: &str) -> (&'static str, Vec<u8>) {
     if request.starts_with("GET /.well-known/t3/environment ") {
         return ("200 OK", br#"{"environmentId":"test","label":"Test","orchestrationProtocolVersion":2}"#.to_vec());
@@ -43,10 +50,7 @@ fn answer(request: &str) -> (&'static str, Vec<u8>) {
         return ("200 OK", page.to_string().into());
     }
     if request.starts_with("GET /api/assets/token/image.png ") {
-        let mut file = Vec::new();
-        let image = image::RgbaImage::from_pixel(40, 20, image::Rgba([1, 2, 3, 255]));
-        image.write_to(&mut Cursor::new(&mut file), image::ImageFormat::Png).unwrap();
-        return ("200 OK", file);
+        return ("200 OK", picture());
     }
     ("404 Not Found", Vec::new())
 }
@@ -216,6 +220,14 @@ async fn follows_a_thread_across_connections() {
     client.send(Command::LoadImage(image.clone()));
     let Update::Image(answered, Some(pixels)) = answer_to_request(&mut updates).await else { panic!("no image") };
     assert_eq!((answered, pixels.width, pixels.height, pixels.natural), (image, 10, 5, (40, 20)));
+
+    // Its file comes as it is, whatever size it shows in.
+    let asset = Asset::Attachment { attachment_id: "image".into() };
+    client.send(Command::LoadFile(asset.clone()));
+    let Update::File { asset: answered, file: Ok(file) } = answer_to_request(&mut updates).await else {
+        panic!("no file")
+    };
+    assert_eq!((answered, &file[..]), (asset, &picture()[..]));
 
     client.send(Command::LoadItem { thread: "a".into(), item: "now".into() });
     let Update::Item { content: Some(content), .. } = answer_to_request(&mut updates).await else { panic!("no item") };

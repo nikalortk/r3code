@@ -54,6 +54,8 @@ pub enum Command {
     /// Loads what came before the oldest loaded turns.
     LoadHistory(Id),
     LoadImage(ImageRequest),
+    /// Loads the file behind an image, just as it is.
+    LoadFile(Asset),
     /// Loads everything about a step, which threads only outline.
     LoadItem {
         thread: Id,
@@ -85,6 +87,10 @@ pub enum Update {
     Thread(ThreadUpdate),
     /// `None` when there is no such image.
     Image(ImageRequest, Option<Pixels>),
+    File {
+        asset: Asset,
+        file: Result<Bytes, String>,
+    },
     /// `None` when the server no longer has it.
     Item {
         thread: Id,
@@ -299,6 +305,7 @@ enum Call {
     /// What the server is set up with, such as models.
     Configuration,
     Image(ImageRequest),
+    File(Asset),
     Item {
         thread: Id,
         item: Id,
@@ -331,6 +338,7 @@ enum Finished {
     Upload { id: Id, uploaded: Result<Uploaded, http::Error> },
     History { thread: Id, cursor: Arc<str>, page: Result<Bytes, http::Error> },
     Image(ImageRequest, Option<Pixels>),
+    File { asset: Asset, file: Result<Bytes, http::Error> },
 }
 
 /// A thread that was opened.
@@ -429,6 +437,7 @@ impl State {
                 Asset::Upload(id) => self.draw_upload(id.clone(), request),
                 _ => self.want(Call::Image(request)),
             },
+            Command::LoadFile(asset) => self.want(Call::File(asset)),
             Command::LoadItem { thread, item } => self.want(Call::Item { thread, item }),
             Command::LoadChanges(folder) => self.want(Call::Changes(folder)),
             Command::Upload { id, file } => {
@@ -628,6 +637,7 @@ impl State {
             }
             Call::Configuration => request(&id, "server.getConfig", Empty {}),
             Call::Image(image) => request(&id, "assets.createUrl", CreateUrl { resource: &image.asset }),
+            Call::File(asset) => request(&id, "assets.createUrl", CreateUrl { resource: asset }),
             Call::Item { thread, item } => {
                 request(&id, "orchestration.getTurnItem", GetItem { thread_id: thread, item_id: item })
             }
@@ -849,6 +859,10 @@ impl State {
                     None => self.finish(Finished::Image(image, None)),
                 }
             }
+            Call::File(asset) => match value.and_then(|value| serde_json::from_str::<Url>(value).ok()) {
+                Some(url) => self.fetch_file(asset, url.relative_url),
+                None => self.file_ended(asset, Err(reason)),
+            },
             Call::Item { thread, item } => {
                 let content = value.and_then(|value| serde_json::from_str::<Item>(value).ok()?.item);
                 let content = content.and_then(|raw| TurnItem::parse(raw.get())).map(Arc::new);
@@ -967,6 +981,20 @@ impl State {
         });
     }
 
+    fn fetch_file(&self, asset: Asset, url: String) {
+        let Some(server) = self.server.clone() else { return };
+        let finished = self.finished.clone();
+        tokio::spawn(async move {
+            let file = http::get(&server.host, &url, None).await;
+            _ = finished.send(Finished::File { asset, file });
+        });
+    }
+
+    fn file_ended(&mut self, asset: Asset, file: Result<Bytes, String>) {
+        self.wanted.remove(&Call::File(asset.clone()));
+        _ = self.updates.send(Update::File { asset, file });
+    }
+
     fn finish(&mut self, result: Finished) {
         match result {
             Finished::History { thread, cursor, page } => {
@@ -987,7 +1015,10 @@ impl State {
                 _ = self.updates.send(Update::Image(request, pixels));
             }
             // The next connection starts over with files that were on their way.
-            Finished::Upload { uploaded: Err(http::Error::Unreachable), .. } if self.server.is_none() => {}
+            Finished::Upload { uploaded: Err(http::Error::Unreachable), .. }
+            | Finished::File { file: Err(http::Error::Unreachable), .. }
+                if self.server.is_none() => {}
+            Finished::File { asset, file } => self.file_ended(asset, file.map_err(|error| error.to_string())),
             Finished::Upload { id, uploaded } => self.uploaded(id, uploaded.map_err(|error| error.to_string())),
         }
     }
@@ -1197,6 +1228,31 @@ mod tests {
         while let Ok(update) = updates.try_recv() {
             assert!(matches!(update, Update::Connection(_) | Update::Image(_, None)));
         }
+        assert!(state.wanted.is_empty());
+    }
+
+    #[test]
+    fn files_wait_for_a_connection_and_say_what_went_wrong() {
+        let (mut state, mut updates) = state();
+        let asset = Asset::Attachment { attachment_id: "image".into() };
+        state.command(Command::LoadFile(asset.clone()));
+        connect(&mut state);
+        let request = sent(&mut state).pop().unwrap();
+        let resource = json!({ "_tag": "attachment", "attachmentId": "image" });
+        assert_eq!((&request["tag"], &request["payload"]["resource"]), (&"assets.createUrl".into(), &resource));
+        // The connection goes away while the file is on its way.
+        state.disconnected(&socket::Error::Lost.into());
+        state.finish(Finished::File { asset: asset.clone(), file: Err(http::Error::Unreachable) });
+        connect(&mut state);
+        let request = sent(&mut state).pop().unwrap();
+        assert_eq!(request["payload"]["resource"], resource, "it is asked for again");
+        state.receive(&failure(&request, "It is gone")).unwrap();
+        let answers = std::iter::from_fn(|| updates.try_recv().ok());
+        let files: Vec<_> = answers.filter(|update| matches!(update, Update::File { .. })).collect();
+        assert!(
+            matches!(&files[..], [Update::File { asset: of, file: Err(reason) }] if *of == asset && reason == "It is gone"),
+            "{files:?}"
+        );
         assert!(state.wanted.is_empty());
     }
 
