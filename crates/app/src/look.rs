@@ -14,13 +14,15 @@ pub struct Look {
     later: Option<Choices>,
     system: Appearance,
     families: Families,
+    /// How much larger the desktop wants text to be.
+    pub text_scale: f32,
 }
 
 impl Look {
-    pub fn new(choice: Choice, later: Choices, families: Families) -> Self {
+    pub fn new(choice: Choice, later: Choices, families: Families, text_scale: f32) -> Self {
         // GPUI only finds out once the window is open.
         let system = if choice.follows_system() { system_appearance() } else { None };
-        Self { choice, later: Some(later), system: system.unwrap_or_default(), families }
+        Self { choice, later: Some(later), system: system.unwrap_or_default(), families, text_scale }
     }
 
     /// Gives everything that is drawn from now on this look.
@@ -64,6 +66,21 @@ fn system_appearance() -> Option<Appearance> {
         "0" | "2" => Some(Appearance::Light),
         _ => None,
     }
+}
+
+/// Asks the desktop how much larger it wants text to be. T3 Code makes its whole page larger by that.
+pub fn text_scale() -> f32 {
+    let output = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "text-scaling-factor"])
+        .stderr(Stdio::null())
+        .output();
+    output.ok().and_then(|output| scale_in(&String::from_utf8(output.stdout).ok()?)).unwrap_or(1.)
+}
+
+/// Chromium only knows scales in steps of 1/64.
+fn scale_in(answer: &str) -> Option<f32> {
+    let scale: f32 = answer.trim().parse().ok()?;
+    (0.5..=3.).contains(&scale).then(|| (scale * 64.).round() / 64.)
 }
 
 /// This computer's families for the names that stand for any font of a kind.
@@ -117,6 +134,17 @@ impl Families {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_scales_are_those_of_chromium() {
+        // Measured in T3 Code's Electron.
+        for (answer, scale) in [("1.0\n", 1.), ("1.1818\n", 1.1875), ("0.90000000000000002\n", 0.90625)] {
+            assert_eq!(scale_in(answer), Some(scale));
+        }
+        for answer in ["", "No such schema", "NaN", "0", "40"] {
+            assert_eq!(scale_in(answer), None, "{answer}");
+        }
+    }
 
     #[test]
     fn a_theme_brings_its_own_fonts() {

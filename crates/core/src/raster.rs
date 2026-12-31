@@ -28,6 +28,15 @@ pub struct Pixels {
     pub natural: (u32, u32),
 }
 
+impl Pixels {
+    /// The same image from right to left.
+    pub fn mirrored(&self) -> Self {
+        let (pixels, _) = self.bgra.as_chunks::<4>();
+        let rows = pixels.chunks_exact(self.width.max(1) as usize);
+        Self { bgra: rows.flat_map(|row| row.iter().rev().flatten().copied()).collect(), ..*self }
+    }
+}
+
 impl std::fmt::Debug for Pixels {
     fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(formatter, "Pixels({}x{} of {:?})", self.width, self.height, self.natural)
@@ -162,6 +171,17 @@ mod tests {
 
     const fn space(width: u32, height: u32, fit: Fit) -> Space {
         Space { width, height, fit }
+    }
+
+    #[test]
+    fn mirrored_images_keep_their_rows() {
+        let image = |pixels: [u8; 4]| Pixels {
+            width: 2,
+            height: 2,
+            bgra: pixels.into_iter().flat_map(|pixel| [pixel, 0, 1, 255]).collect(),
+            natural: (2, 2),
+        };
+        assert_eq!(image([1, 2, 3, 4]).mirrored(), image([2, 1, 4, 3]));
     }
 
     #[test]
