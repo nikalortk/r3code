@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["crates/core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/nikalortk/r3code"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+panic = "abort"
+strip = "debuginfo"
+
+# Optimised, but quick to rebuild. Use it while working on the app.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true
+strip = "none"
+
+# Tests run the lexers, which are slow in an interpreter that is not optimised.
+[profile.dev.package]
+wasmi.opt-level = 3
+wasmi_core.opt-level = 3
+wasmi_ir.opt-level = 3
