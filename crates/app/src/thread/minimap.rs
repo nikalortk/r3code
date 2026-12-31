@@ -12,7 +12,7 @@ use r3code_core::timeline::Kind;
 use super::{FADE, ThreadView};
 use crate::{
     header,
-    theme::{self, fade},
+    theme::{fade, theme},
 };
 
 /// Threads with fewer prompts need no map.
@@ -143,12 +143,12 @@ impl ThreadView {
             .filter(|answer| !answer.is_empty());
         let card = div()
             .p(px(12.))
-            .rounded(px(12.))
+            .rounded(px(theme().round(12.)))
             .border_1()
-            .border_color(fade(theme::FOREGROUND, 0.1))
-            .bg(theme::CARD)
+            .border_color(theme().popover_edge)
+            .bg(theme().preview)
             .shadow(vec![BoxShadow {
-                color: fade(theme::BACKGROUND, 0.25),
+                color: theme().popover_shadow,
                 offset: point(px(0.), px(20.)),
                 blur_radius: px(25.),
                 spread_radius: px(-5.),
@@ -165,7 +165,7 @@ impl ThreadView {
                         .mt(px(4.))
                         .line_clamp(3)
                         .text_ellipsis()
-                        .text_color(theme::MUTED)
+                        .text_color(theme().muted)
                         .child(SharedString::from(answer)),
                 )
             });
@@ -210,9 +210,9 @@ fn paint(bounds: Bounds<Pixels>, rail: Rail, in_view: &[bool], pointed: Option<u
         let origin = bounds.origin + point(px(0.), px(rail.offset_of(mark) - 1.));
         let mark = Bounds { origin, size: size(px(width), px(2.)) };
         let opacity = if distance == Some(0) { 0.6 } else { 0.25 };
-        window.paint_quad(fill(mark, fade(theme::MUTED, opacity)).corner_radii(px(1.)));
+        window.paint_quad(fill(mark, fade(theme().muted, opacity)).corner_radii(px(theme().fixed(1.))));
         if *is_in_view {
-            window.paint_quad(fill(mark, fade(theme::FOREGROUND, 0.55)).corner_radii(px(1.)));
+            window.paint_quad(fill(mark, fade(theme().foreground, 0.55)).corner_radii(px(theme().fixed(1.))));
         }
     }
 }

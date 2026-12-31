@@ -18,32 +18,32 @@ use super::{
     ThreadView,
     motion::{Light, lit, turned, width_of},
     small,
-    steps::{EDGE, ICON, LABEL, cell, line},
+    steps::{EDGE, LABEL, cell, icon_color, line},
 };
 use crate::{
     assets::{Icon, Mark, icon, log_icon, mark},
     canvas::CanvasElement,
     document::Setting,
     text::Type,
-    theme::{self, Fonts, fade},
+    theme::{Fonts, fade, theme},
     ui,
 };
 
 fn card() -> Div {
-    div().border_1().border_color(fade(theme::BORDER, 0.6)).bg(theme::CARD)
+    div().border_1().border_color(fade(theme().border, 0.6)).bg(theme().card)
 }
 
 /// Says that the agent now works with a summary of what came before.
 /// `steps` says how far the light on it has moved, while it goes on.
 pub(super) fn compaction(compaction: &Compaction, steps: Option<u32>, window: &Window, cx: &App) -> AnyElement {
     let symbol = if compaction.failed { Icon::CircleAlert } else { Icon::Minimize };
-    let color = if compaction.failed { theme::ERROR } else { theme::MUTED };
+    let color = if compaction.failed { theme().error } else { theme().muted };
     let tokens = compaction.tokens.as_ref().map(|(before, after)| {
-        small(SharedString::from(format!("({before}")), theme::MUTED)
+        small(SharedString::from(format!("({before}")), theme().muted)
             .flex()
             .items_center()
             .gap(px(2.))
-            .child(icon(Icon::ArrowRight, 12., theme::MUTED))
+            .child(icon(Icon::ArrowRight, 12., theme().muted))
             .child(SharedString::from(format!("{after} tokens)")))
     });
     let label = ui::shared(&compaction.label);
@@ -66,7 +66,7 @@ pub(super) fn compaction(compaction: &Compaction, steps: Option<u32>, window: &W
             compaction
                 .failure
                 .as_ref()
-                .map(|failure| div().pl(px(30.)).text_color(fade(theme::FOREGROUND, 0.8)).child(ui::shared(failure))),
+                .map(|failure| div().pl(px(30.)).text_color(fade(theme().foreground, 0.8)).child(ui::shared(failure))),
         )
         .into_any_element()
 }
@@ -86,7 +86,7 @@ pub(super) fn event(index: usize, item: &TurnItem, inherited: bool) -> AnyElemen
     };
     if event.is_question {
         return card()
-            .rounded(px(12.))
+            .rounded(px(theme().round(12.)))
             .p(px(4.))
             .child(
                 div()
@@ -96,19 +96,19 @@ pub(super) fn event(index: usize, item: &TurnItem, inherited: bool) -> AnyElemen
                     .px(px(10.))
                     .py(px(6.))
                     .gap(px(8.))
-                    .child(symbol(16., theme::WARNING))
+                    .child(symbol(16., theme().warning))
                     .child(
                         div().min_w_0().font_weight(FontWeight::MEDIUM).child(SharedString::from(event.label.clone())),
                     ),
             )
             .children(
                 event.detail.clone().map(|detail| {
-                    div().px(px(10.)).pb(px(8.)).text_color(theme::MUTED).child(SharedString::from(detail))
+                    div().px(px(10.)).pb(px(8.)).text_color(theme().muted).child(SharedString::from(detail))
                 }),
             )
             .into_any_element();
     }
-    let color = if event.failed { theme::ERROR } else { theme::MUTED };
+    let color = if event.failed { theme().error } else { theme().muted };
     let is_answered = matches!(item.body, ItemBody::Secret(_) | ItemBody::LinkRequest | ItemBody::HandoffRequest);
     let is_step = matches!(item.body, ItemBody::InterruptResult(_));
     // Only the end of a run is a step like the others.
@@ -119,7 +119,7 @@ pub(super) fn event(index: usize, item: &TurnItem, inherited: bool) -> AnyElemen
         .child(ui::cut_off(event.label.clone()).flex_none().max_w_full().text_color(color))
         .children(event.detail.clone().map(|detail| ui::cut_off(detail).text_color(fade(color, 0.7))))
         .when(matches!(item.body, ItemBody::ThreadCreated(_)), |line| {
-            line.child(small("Open chat", theme::MUTED).font_weight(FontWeight::MEDIUM).ml(px(4.)))
+            line.child(small("Open chat", theme().muted).font_weight(FontWeight::MEDIUM).ml(px(4.)))
         })
         .into_any_element()
 }
@@ -132,16 +132,16 @@ pub(super) fn is_busy(agent: &Agent) -> bool {
 /// `steps` says how far the mark of a busy one has turned.
 pub(super) fn subagent(index: usize, agent: &Agent, steps: u32) -> AnyElement {
     let has_failed = agent.status == ItemStatus::Failed;
-    let detail = if has_failed { theme::ERROR } else { theme::MUTED };
+    let detail = if has_failed { theme().error } else { theme().muted };
     let outcome = match agent.status {
-        ItemStatus::Failed => icon(Icon::X, 14., theme::ERROR),
-        ItemStatus::Completed => icon(Icon::Check, 14., theme::SUCCESS),
-        _ if is_busy(agent) => turned(icon(Icon::LoaderCircle, 14., theme::MUTED), steps),
-        _ => icon(Icon::CircleStop, 14., theme::MUTED),
+        ItemStatus::Failed => icon(Icon::X, 14., theme().error),
+        ItemStatus::Completed => icon(Icon::Check, 14., theme().success),
+        _ if is_busy(agent) => turned(icon(Icon::LoaderCircle, 14., theme().muted), steps),
+        _ => icon(Icon::CircleStop, 14., theme().muted),
     };
     line(("subagent", index))
         .my(px(2.))
-        .child(cell(log_icon(Icon::Bot, 16., ICON)))
+        .child(cell(log_icon(Icon::Bot, 16., icon_color())))
         .child(
             div()
                 .flex()
@@ -152,7 +152,7 @@ pub(super) fn subagent(index: usize, agent: &Agent, steps: u32) -> AnyElement {
                 .child(ui::cut_off(ui::shared(&agent.title)).flex_none().max_w_full().font_weight(FontWeight::MEDIUM))
                 .children(agent.detail.as_ref().map(|text| ui::cut_off(ui::shared(text)).flex_1().text_color(detail))),
         )
-        .children(agent.elapsed(Ts::now()).map(|elapsed| small(elapsed, theme::MUTED)))
+        .children(agent.elapsed(Ts::now()).map(|elapsed| small(elapsed, theme().muted)))
         .child(outcome)
         .into_any_element()
 }
@@ -166,15 +166,15 @@ pub(super) fn page(page: &Page) -> AnyElement {
         .px(px(12.))
         .py(px(10.))
         .gap(px(12.))
-        .rounded(px(12.))
-        .child(icon(Icon::LayoutGrid, 16., theme::MUTED))
+        .rounded(px(theme().round(12.)))
+        .child(icon(Icon::LayoutGrid, 16., theme().muted))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .min_w_0()
                 .child(ui::cut_off(ui::shared(&page.title)).font_weight(FontWeight::MEDIUM).line_height(px(20.)))
-                .child(small("Rendered page. Open the thread in T3 Code to see it.", theme::MUTED)),
+                .child(small("Rendered page. Open the thread in T3 Code to see it.", theme().muted)),
         )
         .into_any_element()
 }
@@ -201,7 +201,7 @@ pub(super) fn approval(work: &Work, fonts: &Fonts) -> AnyElement {
         .my(px(6.))
         .p(px(12.))
         .gap(px(10.))
-        .rounded(px(12.))
+        .rounded(px(theme().round(12.)))
         .text_size(px(12.))
         .line_height(px(16.))
         .child(
@@ -209,24 +209,24 @@ pub(super) fn approval(work: &Work, fonts: &Fonts) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(icon(Icon::Shield, 16., theme::WARNING))
+                .child(icon(Icon::Shield, 16., theme().warning))
                 .child(div().text_size(px(14.)).line_height(px(20.)).font_weight(FontWeight::MEDIUM).child(title)),
         )
         .child(
             div()
-                .rounded(px(8.))
+                .rounded(px(theme().round(8.)))
                 .border_1()
-                .border_color(theme::BORDER)
-                .bg(theme::BACKGROUND)
+                .border_color(theme().border)
+                .bg(theme().background)
                 .px(px(10.))
                 .py(px(8.))
                 .map(|request| match is_command {
-                    true => request.font_family(fonts.code.clone()).text_color(fade(theme::FOREGROUND, 0.85)),
-                    false => request.text_color(theme::MUTED),
+                    true => request.font_family(fonts.code.clone()).text_color(fade(theme().foreground, 0.85)),
+                    false => request.text_color(theme().muted),
                 })
                 .child(request),
         )
-        .child(div().text_color(theme::MUTED).child("Answer this in T3 Code."))
+        .child(div().text_color(theme().muted).child("Answer this in T3 Code."))
         .into_any_element()
 }
 
@@ -256,10 +256,10 @@ impl ThreadView {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::MUTED)
-                    .hover(|style| style.text_color(theme::FOREGROUND))
+                    .text_color(theme().muted)
+                    .hover(|style| style.text_color(theme().foreground))
                     .child(label)
-                    .child(icon(if open { Icon::ChevronUp } else { Icon::ChevronDown }, 14., theme::MUTED))
+                    .child(icon(if open { Icon::ChevronUp } else { Icon::ChevronDown }, 14., theme().muted))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggle, cx))),
             )
             .into_any_element()
@@ -287,17 +287,20 @@ impl ThreadView {
             },
             _ => ("Proposed plan".into(), &document.blocks[..]),
         };
-        let setting = Setting::new(self.width - 2. * (SIDE + PADDING + 1.), Type::BODY);
+        let setting = Setting::new(self.width - 2. * (SIDE + PADDING + 1.), Type::body());
         let canvas = self.canvas(&row.id, blocks, setting, window, cx);
         let is_long = canvas.height > TALLEST;
         let toggle = toggle.clone();
         let text = CanvasElement::new(canvas).on_picture(self.opens_picture(&row.id, cx));
         let text = if is_long && !open {
-            let color = theme::PLAN;
+            let color = theme().plan;
             let fade_out = linear_gradient(180., linear_color_stop(fade(color, 0.), 0.), linear_color_stop(color, 1.));
             div()
                 .relative()
                 .h(px(TALLEST))
+                // Numbers of lists can stand out on the left.
+                .ml(px(-PADDING))
+                .pl(px(PADDING))
                 .overflow_hidden()
                 .child(text)
                 .child(div().absolute().left_0().right_0().bottom_0().h(px(96.)).bg(fade_out))
@@ -314,8 +317,8 @@ impl ThreadView {
             .flex_none()
             .px(px(5.))
             .py(px(1.))
-            .rounded(px(4.))
-            .bg(fade(theme::WHITE, 0.06))
+            .rounded(px(theme().round(4.)))
+            .bg(theme().badge)
             .text_size(px(12.))
             .line_height(px(16.))
             .font_weight(FontWeight::MEDIUM)
@@ -325,10 +328,10 @@ impl ThreadView {
             .py(px(2.))
             .child(
                 div()
-                    .rounded(px(16.))
+                    .rounded(px(theme().round(16.)))
                     .border_1()
-                    .border_color(fade(theme::BORDER, 0.8))
-                    .bg(theme::PLAN)
+                    .border_color(fade(theme().border, 0.8))
+                    .bg(theme().plan)
                     .p(px(PADDING))
                     .child(
                         div()

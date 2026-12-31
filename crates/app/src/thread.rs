@@ -30,6 +30,7 @@ use r3code_core::{
     model::Id,
     raster::{Fit, Space},
     sidebar::Rest,
+    theme::css::Part,
     time::{Clock, Ts},
     timeline::{Kind, Open, Row, RowId, Timeline, Toggle},
 };
@@ -48,7 +49,7 @@ use crate::{
     composer::{self, Action},
     document::{Layouter, MAX_IMAGE, Setting},
     images::{Images, Loaded},
-    theme::{self, Fonts, fade},
+    theme::{Fonts, fade, theme},
     ui,
 };
 
@@ -187,6 +188,14 @@ impl ThreadView {
             self.list.remeasure();
         }
         self.left = left;
+        cx.notify();
+    }
+
+    /// Forgets everything that has the colors or the fonts of another theme in it.
+    pub fn lay_out_again(&mut self, cx: &mut Context<Self>) {
+        self.layouts = Layouts::default();
+        self.panels.clear();
+        self.list.remeasure();
         cx.notify();
     }
 
@@ -468,15 +477,15 @@ impl ThreadView {
                     .pl(px(8.))
                     .pr(px(8.))
                     .gap(px(5.))
-                    .rounded_full()
+                    .rounded(px(theme().circle(24.)))
                     .border_1()
-                    .border_color(fade(theme::BORDER, 0.6))
-                    .bg(fade(theme::BACKGROUND, 0.95))
-                    .hover(|style| style.bg(theme::hex(0x0a0a0a)))
+                    .border_color(fade(theme().border, 0.6))
+                    .bg(fade(theme().background, 0.95))
+                    .hover(|style| style.bg(theme().accent_on_background))
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .occlude()
-                    .child(icon(Icon::ChevronDown, 12., theme::MUTED))
+                    .child(icon(Icon::ChevronDown, 12., theme().muted))
                     .child("Scroll to end")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.list.set_follow_mode(FollowMode::Tail);
@@ -510,7 +519,7 @@ fn paint_fade(bounds: Bounds<Pixels>, window: &mut Window) {
     let scale = window.scale_factor();
     // Whole pixels, so that no line shows between the parts.
     let y_at = |position: f32| bounds.top() + px((position * f32::from(bounds.size.height) * scale).round() / scale);
-    let cover = |shown: f32| fade(theme::BACKGROUND, 1. - shown);
+    let cover = |shown: f32| fade(theme().background, 1. - shown);
     for part in CURVE.windows(2) {
         let [(start, above), (end, below)] = [part[0], part[1]];
         let area = Bounds::from_corners(point(bounds.left(), y_at(start)), point(bounds.right(), y_at(end)));
@@ -531,10 +540,10 @@ fn rest_line(rest: Rest) -> Div {
         .px(px(INSET))
         .pb(px(8.))
         .gap(px(6.))
-        .child(icon(symbol, 14., theme::MUTED))
-        .child(small(rest.label(Ts::now()), theme::MUTED))
-        .child(small("·", theme::MUTED))
-        .child(small(rest.action(), theme::FOREGROUND))
+        .child(icon(symbol, 14., theme().muted))
+        .child(small(rest.label(Ts::now()), theme().muted))
+        .child(small("·", theme().muted))
+        .child(small(rest.action(), theme().foreground))
 }
 
 /// Small text next to something else.
@@ -543,7 +552,7 @@ fn small(text: impl Into<SharedString>, color: Hsla) -> Div {
 }
 
 fn small_button(id: impl Into<ElementId>, symbol: Icon, color: Hsla) -> Stateful<Div> {
-    ui::icon_button(id, symbol, 24., 12., color).rounded(px(6.))
+    ui::icon_button(id, symbol, 24., 12., color).rounded(px(theme().corner(Part::Button, 6.)))
 }
 
 /// The screen's pixels in an area. Images are made for the most room they ever get, or else every

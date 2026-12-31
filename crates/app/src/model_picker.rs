@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::{
     assets::{Icon, icon},
     editor::{self, Editor},
-    theme::{self, fade},
+    theme::{fade, theme},
     ui,
 };
 
@@ -247,20 +247,23 @@ impl ModelPicker {
                         .items_center()
                         .justify_center()
                         .h(px(36.))
-                        .rounded(px(8.))
+                        .rounded(px(theme().round(8.)))
                         .child(symbol)
                         .when(is_ready, |button| {
                             let show = cx.listener(move |this, _, _, cx| this.show(shelf.clone(), cx));
-                            button.cursor_pointer().hover(|style| style.bg(fade(theme::WHITE, 0.06))).on_click(show)
+                            button
+                                .cursor_pointer()
+                                .hover(|style| style.bg(fade(theme().foreground, 0.06)))
+                                .on_click(show)
                         })
                         .when(!is_ready, |button| button.opacity(0.5)),
                 )
                 .when(is_shown, |button| {
                     let bar = div().absolute().right_0().top(px(8.)).w(px(3.)).h(px(20.));
-                    button.child(bar.rounded_full().bg(theme::PRIMARY))
+                    button.child(bar.rounded_full().bg(theme().primary))
                 })
         };
-        let star = icon(Icon::StarFilled, 20., theme::FOREGROUND).into_any_element();
+        let star = icon(Icon::StarFilled, 20., theme().foreground).into_any_element();
         let providers = self.models.providers().map(|provider| {
             let symbol = ui::provider_icon(Some(&provider.driver), 20.).into_any_element();
             let id = SharedString::from(format!("provider-{}", provider.id));
@@ -274,11 +277,11 @@ impl ModelPicker {
             .w(px(44.))
             .p(px(4.))
             .gap(px(4.))
-            .rounded_tl(px(11.))
-            .bg(fade(theme::WHITE, 0.02))
+            .rounded_tl(px(theme().round(11.)))
+            .bg(fade(theme().foreground, 0.02))
             .overflow_y_scroll()
             .child(button(Shelf::Favorites, "favorites".into(), star, true))
-            .child(div().flex_none().h(px(1.)).bg(fade(theme::BORDER, 0.7)))
+            .child(div().flex_none().h(px(1.)).bg(fade(theme().border, 0.7)))
             .children(providers)
     }
 
@@ -291,16 +294,16 @@ impl ModelPicker {
             .gap(px(8.))
             .h(px(ROW))
             .px(px(8.))
-            .rounded(px(8.))
+            .rounded(px(theme().round(8.)))
             .cursor_pointer()
-            .hover(|style| style.bg(fade(theme::FOREGROUND, 0.06)))
-            .when(is_active, |row| row.bg(fade(theme::FOREGROUND, 0.08)))
+            .hover(|style| style.bg(fade(theme().foreground, 0.06)))
+            .when(is_active, |row| row.bg(fade(theme().foreground, 0.08)))
             .on_click(cx.listener(move |this, _, _, cx| this.pick(index, cx)));
         let (provider, place) = match &self.rows[index] {
             Row::Model(provider, place) => (provider, *place),
             Row::Older => {
                 let label = if self.shows_older { "Show less" } else { "Show more" };
-                return row.text_color(theme::MUTED).child(label);
+                return row.text_color(theme().muted).child(label);
             }
         };
         let Some(provider) = self.models.provider(provider) else { return row };
@@ -308,18 +311,18 @@ impl ModelPicker {
         let is_favorite = self.models.is_favorite(provider, model) && self.shelf != Shelf::Favorites;
         row.child(ui::provider_icon(Some(&provider.driver), 16.))
             .child(ui::cut_off(ui::shared(&model.name)))
-            .when(self.is_chosen(&self.rows[index]), |row| row.child(icon(Icon::Check, 14., theme::FOREGROUND)))
+            .when(self.is_chosen(&self.rows[index]), |row| row.child(icon(Icon::Check, 14., theme().foreground)))
             .children(model.sub_provider.as_ref().map(|name| {
                 let name = ui::cut_off(ui::shared(name)).text_size(px(12.));
-                name.text_color(fade(theme::MUTED, 0.7))
+                name.text_color(fade(theme().muted, 0.7))
             }))
             .when(model.is_new(), |row| {
-                let badge = div().flex_none().px(px(2.)).py(px(1.)).rounded(px(4.)).border_1();
+                let badge = div().flex_none().px(px(2.)).py(px(1.)).rounded(px(theme().round(4.))).border_1();
                 row.child(
                     badge
-                        .border_color(fade(theme::LINK, 0.35))
-                        .bg(fade(theme::LINK, 0.15))
-                        .text_color(theme::CHECKED)
+                        .border_color(fade(theme().link, 0.35))
+                        .bg(fade(theme().link, 0.15))
+                        .text_color(theme().link)
                         .text_size(px(10.))
                         .line_height(px(10.))
                         .font_weight(FontWeight::BOLD)
@@ -327,7 +330,7 @@ impl ModelPicker {
                 )
             })
             .when(is_favorite, |row| {
-                row.child(div().flex_1()).child(icon(Icon::StarFilled, 12., fade(theme::MUTED, 0.7)))
+                row.child(div().flex_1()).child(icon(Icon::StarFilled, 12., fade(theme().muted, 0.7)))
             })
     }
 
@@ -346,7 +349,7 @@ impl ModelPicker {
 
     fn list(&self, cx: &mut Context<Self>) -> Div {
         let is_blank = self.search.read(cx).draft().text().is_empty();
-        let hint = div().absolute().left(px(editor::EDGE)).top(px((36. - 22.75) / 2.)).text_color(theme::MUTED);
+        let hint = div().absolute().left(px(editor::EDGE)).top(px((36. - 22.75) / 2.)).text_color(theme().muted);
         let search = div()
             .flex()
             .flex_none()
@@ -354,8 +357,8 @@ impl ModelPicker {
             .h(px(36.))
             .px(px(8.))
             .border_b_1()
-            .border_color(fade(theme::BORDER, 0.7))
-            .child(icon(Icon::Search, 16., theme::MUTED))
+            .border_color(fade(theme().border, 0.7))
+            .child(icon(Icon::Search, 16., theme().muted))
             .child(
                 div()
                     .relative()
@@ -374,7 +377,7 @@ impl ModelPicker {
         let list = div().flex_1().min_h_0().p(px(4.));
         let list = if self.rows.is_empty() {
             let note = div().size_full().flex().items_center().justify_center().px(px(16.));
-            list.child(note.text_color(theme::MUTED).child(self.emptiness()))
+            list.child(note.text_color(theme().muted).child(self.emptiness()))
         } else {
             list.child(uniform_list("models", self.rows.len(), rows).track_scroll(&self.scroll).size_full())
         };
@@ -389,9 +392,9 @@ impl ModelPicker {
             option_row(SharedString::from(format!("{id}-{index}")))
                 .child(ui::cut_off(ui::shared(&label)).flex_1())
                 .when(is_default && !is_chosen, |row| {
-                    row.child(div().text_size(px(12.)).text_color(theme::MUTED).child("Default"))
+                    row.child(div().text_size(px(12.)).text_color(theme().muted).child("Default"))
                 })
-                .when(is_chosen, |row| row.child(icon(Icon::Check, 14., theme::FOREGROUND)))
+                .when(is_chosen, |row| row.child(icon(Icon::Check, 14., theme().foreground)))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_option(&id, value.clone(), cx)))
         });
         div().flex().flex_col().flex_none().p(px(4.)).children(levels)
@@ -411,12 +414,12 @@ impl ModelPicker {
                 .h(px(33.))
                 .px(px(12.))
                 .text_size(px(12.))
-                .text_color(theme::MUTED)
+                .text_color(theme().muted)
                 .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(label))
                 .children(name.map(ui::cut_off))
         };
         let label = controls.effort.as_ref().map_or("Effort".into(), |effort| ui::shared(&effort.choice.label));
-        let divided = || div().flex().flex_col().flex_none().border_t_1().border_color(fade(theme::BORDER, 0.7));
+        let divided = || div().flex().flex_col().flex_none().border_t_1().border_color(fade(theme().border, 0.7));
         let has_effort = controls.effort.is_some();
         let has_switches = !controls.switches.is_empty();
         div()
@@ -427,14 +430,14 @@ impl ModelPicker {
             .w(px(CONTROLS))
             .h_full()
             .border_l_1()
-            .border_color(fade(theme::BORDER, 0.7))
-            .rounded_tr(px(11.))
-            .bg(fade(theme::WHITE, 0.025))
+            .border_color(fade(theme().border, 0.7))
+            .rounded_tr(px(theme().round(11.)))
+            .bg(fade(theme().foreground, 0.025))
             .overflow_y_scroll()
-            .child(header(label, name).border_b_1().border_color(fade(theme::BORDER, 0.7)))
+            .child(header(label, name).border_b_1().border_color(fade(theme().border, 0.7)))
             .children(controls.effort.as_ref().map(|effort| self.menu(effort, cx)))
             .when(!has_effort, |all| {
-                all.child(div().px(px(12.)).py(px(8.)).text_color(theme::MUTED).child("No effort levels"))
+                all.child(div().px(px(12.)).py(px(8.)).text_color(theme().muted).child("No effort levels"))
             })
             .children(controls.others.iter().map(|other| {
                 divided().child(header(ui::shared(&other.choice.label), None)).child(self.menu(other, cx))
@@ -448,7 +451,7 @@ impl ModelPicker {
         let (id, is_on) = (switch.choice.id.clone(), switch.is_on);
         option_row(SharedString::from(format!("switch-{id}")))
             .child(ui::cut_off(ui::shared(&switch.choice.label)).flex_1())
-            .when(is_on, |row| row.child(icon(Icon::Check, 14., theme::FOREGROUND)))
+            .when(is_on, |row| row.child(icon(Icon::Check, 14., theme().foreground)))
             .on_click(cx.listener(move |this, _, _, cx| this.set_option(&id, (!is_on).into(), cx)))
     }
 
@@ -464,17 +467,17 @@ impl ModelPicker {
                 .gap(px(4.))
                 .h(px(24.))
                 .px(px(8.))
-                .rounded(px(6.))
+                .rounded(px(theme().round(6.)))
                 .cursor_pointer()
-                .text_color(if is_on { theme::FOREGROUND } else { theme::MUTED })
-                .when(is_on, |segment| segment.bg(fade(theme::WHITE, 0.08)))
-                .hover(|style| style.text_color(theme::FOREGROUND))
+                .text_color(if is_on { theme().foreground } else { theme().muted })
+                .when(is_on, |segment| segment.bg(fade(theme().foreground, 0.08)))
+                .hover(|style| style.text_color(theme().foreground))
         };
         let speed = controls.speed.map(|speed| {
             let id = speed.choice.id.clone();
             let levels = speed.levels.into_iter().enumerate().map(|(index, level)| {
                 let id = id.clone();
-                let color = if level.is_chosen { theme::FOREGROUND } else { theme::MUTED };
+                let color = if level.is_chosen { theme().foreground } else { theme().muted };
                 segment(format!("speed-{index}").into(), level.is_chosen)
                     .when(!level.is_default, |segment| segment.child(icon(Icon::ZapFilled, 12., color)))
                     .child(ui::shared(&level.label))
@@ -484,7 +487,7 @@ impl ModelPicker {
         });
         let workflows = controls.workflows.map(|Switch { choice, is_on }| {
             let id = choice.id.clone();
-            let color = if is_on { theme::FOREGROUND } else { theme::MUTED };
+            let color = if is_on { theme().foreground } else { theme().muted };
             segment("workflows".into(), is_on)
                 .child(icon(Icon::Workflow, 12., color))
                 .child(ui::shared(&choice.label))
@@ -497,10 +500,10 @@ impl ModelPicker {
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
-                .text_color(theme::MUTED)
-                .child(icon(symbol, 12., theme::MUTED))
+                .text_color(theme().muted)
+                .child(icon(symbol, 12., theme().muted))
                 .child(label)
-                .child(icon(Icon::ChevronDown, 12., theme::MUTED))
+                .child(icon(Icon::ChevronDown, 12., theme().muted))
         });
         div()
             .flex()
@@ -510,7 +513,7 @@ impl ModelPicker {
             .px(px(12.))
             .gap(px(8.))
             .border_t_1()
-            .border_color(fade(theme::BORDER, 0.7))
+            .border_color(fade(theme().border, 0.7))
             .text_size(px(12.))
             .line_height(px(16.))
             .children(speed)
@@ -528,12 +531,12 @@ impl Render for ModelPicker {
             .flex()
             .flex_col()
             .size_full()
-            .rounded(px(12.))
+            .rounded(px(theme().round(12.)))
             .border_1()
-            .border_color(theme::BORDER)
-            .bg(theme::BACKGROUND)
+            .border_color(theme().popover_edge)
+            .bg(theme().popover)
             .shadow(vec![BoxShadow {
-                color: fade(theme::BACKGROUND, 0.6),
+                color: theme().dialog_shadow,
                 offset: point(px(0.), px(8.)),
                 blur_radius: px(32.),
                 spread_radius: px(0.),
@@ -556,7 +559,7 @@ fn option_row(id: SharedString) -> Stateful<Div> {
         .gap(px(8.))
         .h(px(ROW))
         .px(px(8.))
-        .rounded(px(8.))
+        .rounded(px(theme().round(8.)))
         .cursor_pointer()
-        .hover(|style| style.bg(fade(theme::FOREGROUND, 0.06)))
+        .hover(|style| style.bg(fade(theme().foreground, 0.06)))
 }

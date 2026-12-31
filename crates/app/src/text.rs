@@ -12,7 +12,7 @@ use crate::{
     assets::{Icon, Mark, Symbol},
     canvas::{Canvas, Item, LinkArea, Rect},
     files::link_look,
-    theme::{self, Fonts, fade},
+    theme::{Fonts, fade, theme},
 };
 
 /// How text looks where it has no style of its own.
@@ -24,10 +24,15 @@ pub struct Type {
     pub color: Hsla,
 }
 
+/// How far apart the lines of replies and prompts are.
+pub const BODY_LINE: f32 = 22.75;
+
 impl Type {
     /// What replies and prompts are set in.
-    pub const BODY: Self =
-        Self { size: 14., line_height: 22.75, weight: FontWeight::NORMAL, color: fade(theme::FOREGROUND, 0.9) };
+    pub fn body() -> Self {
+        let color = fade(theme().foreground, 0.9);
+        Self { size: 14., line_height: BODY_LINE, weight: FontWeight::NORMAL, color }
+    }
 
     /// Shapes a short text without styles.
     pub fn shape(&self, text: &str, window: &Window, fonts: &Fonts) -> ShapedLine {
@@ -115,6 +120,8 @@ pub struct Text {
     extent: (f32, f32),
     /// The same in lines with code, which stand further apart.
     code_extent: (f32, f32),
+    /// Behind code.
+    code_back: Hsla,
 }
 
 /// Text in one size, without line ends.
@@ -204,10 +211,12 @@ const ICON: f32 = 14.;
 const ICON_GAP: f32 = 0.2;
 
 impl Text {
-    pub fn new(rich: &RichText, base: Type, window: &Window, fonts: &Fonts) -> Self {
+    /// `is_prompt` is for text in a bubble.
+    pub fn new(rich: &RichText, base: Type, is_prompt: bool, window: &Window, fonts: &Fonts) -> Self {
         let mut shaper = Shaper {
             rich,
             base,
+            is_prompt,
             window,
             fonts,
             kerns_spaces: matches!(&*fonts.text, "Liberation Sans" | "Arial" | "Arimo" | "Helvetica"),
@@ -227,6 +236,7 @@ impl Text {
             links: rich.links.iter().map(|link| link.is_web.then(|| link.url.clone().into())).collect(),
             extent: text,
             code_extent: (text.0.max(code.0), text.1.max(code.1)),
+            code_back: if is_prompt { fade(theme().message_text, 0.1) } else { theme().inline_code },
         }
     }
 
@@ -358,7 +368,7 @@ impl Text {
                         let (over, under) = (ascent.round() + edge, descent.round() + edge);
                         let rect =
                             Rect::new(left - segment.lead, baseline - over, width + 2. * segment.lead, over + under);
-                        canvas.push(Item::Quad { rect, radius: 4., color: fade(theme::FOREGROUND, 0.1) });
+                        canvas.push(Item::Quad { rect, radius: theme().round(4.), color: self.code_back });
                     }
                     Look::Icon { symbol, color, .. } if part.start == segment.clusters.start => {
                         let icon_left = left - size * ICON_GAP - ICON;
@@ -418,6 +428,7 @@ fn space_kerning(letter: u8, is_after: bool, is_bold: bool) -> f32 {
 struct Shaper<'a> {
     rich: &'a RichText,
     base: Type,
+    is_prompt: bool,
     window: &'a Window,
     fonts: &'a Fonts,
     kerns_spaces: bool,
@@ -583,9 +594,13 @@ impl Shaper<'_> {
         let font = Font { weight, style: if style.italic { FontStyle::Italic } else { FontStyle::Normal }, ..family };
         let color = match style.kind {
             SpanKind::Text => self.base.color,
-            SpanKind::Code | SpanKind::Attachment => theme::FOREGROUND,
-            SpanKind::Link => theme::LINK,
-            SpanKind::File => link_look(self.rich.url(span)).2.unwrap_or(self.base.color),
+            SpanKind::Code | SpanKind::Attachment if self.is_prompt => theme().message_text,
+            SpanKind::Code | SpanKind::Attachment => theme().foreground,
+            SpanKind::Link => theme().link,
+            SpanKind::File => match theme().message_file {
+                Some(color) if self.is_prompt => color,
+                _ => link_look(self.rich.url(span)).2.unwrap_or(self.base.color),
+            },
         };
         let strikethrough = style.strike.then(|| StrikethroughStyle { thickness: px(1.), color: None });
         TextRun { strikethrough, ..run(len, font, color) }
@@ -624,17 +639,17 @@ impl Look {
         match span.icon {
             _ if span.style.kind == SpanKind::Code => Self::Code,
             None => Self::Plain,
-            Some(InlineIcon::GitHub) => icon(Symbol::Mark(Mark::GitHub), theme::LINK, 0.25),
-            Some(InlineIcon::Globe) => icon(Symbol::Icon(Icon::Globe), theme::LINK, 0.25),
+            Some(InlineIcon::GitHub) => icon(Symbol::Mark(Mark::GitHub), theme().link, 0.25),
+            Some(InlineIcon::Globe) => icon(Symbol::Icon(Icon::Globe), theme().link, 0.25),
             Some(InlineIcon::File) => {
                 let (symbol, color, _) = link_look(rich.url(span));
                 icon(symbol, color, 0.)
             }
             Some(InlineIcon::Image) if span.style.kind == SpanKind::Link => {
-                icon(Symbol::Icon(Icon::Image), theme::LINK, 0.25)
+                icon(Symbol::Icon(Icon::Image), theme().link, 0.25)
             }
-            Some(InlineIcon::Image) => icon(Symbol::Icon(Icon::Image), theme::MUTED, 0.),
-            Some(InlineIcon::Attachment) => icon(Symbol::Icon(Icon::File), theme::MUTED, 0.),
+            Some(InlineIcon::Image) => icon(Symbol::Icon(Icon::Image), theme().muted, 0.),
+            Some(InlineIcon::Attachment) => icon(Symbol::Icon(Icon::File), theme().muted, 0.),
         }
     }
 }
@@ -961,6 +976,7 @@ mod tests {
                 clusters,
                 links: vec![],
                 extent: (10., 5.),
+                code_back: theme().inline_code,
                 code_extent: (12., 8.),
             }
         };

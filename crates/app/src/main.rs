@@ -1,5 +1,6 @@
 //! R3 Code's window.
 
+mod art;
 mod assets;
 mod attachments;
 mod canvas;
@@ -11,6 +12,7 @@ mod files;
 mod header;
 mod images;
 mod landing;
+mod look;
 mod model_picker;
 mod project_picker;
 mod root;
@@ -30,7 +32,11 @@ use r3code_core::{
     model::Id,
 };
 
-use crate::{assets::Assets, root::Root, theme::Fonts};
+use crate::{
+    assets::Assets,
+    look::{Families, Look},
+    root::Root,
+};
 
 actions!(r3code, [Quit]);
 
@@ -40,11 +46,14 @@ fn main() {
     let (client, updates) = Client::start(Options::from_env());
     let thread: Option<Id> = std::env::args().nth(1).map(Into::into);
     client.send(Command::Open(thread.clone()));
-    let families = std::thread::spawn(theme::system_families);
+    let families = std::thread::spawn(Families::of_this_computer);
+    let mut themes = r3code_core::theme::follow();
     gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
-        let families = families.join().unwrap_or_default();
-        let fonts = Fonts::choose(families, cx);
-        cx.set_global(fonts);
+        // Reading the theme takes about a millisecond, and without it the window would open in
+        // other colors.
+        let choice = themes.blocking_recv().unwrap_or_default();
+        let look = Look::new(choice, themes, families.join().unwrap_or_default());
+        look.apply(cx);
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
         cx.on_action(|_: &Quit, cx| cx.quit());
         editor::bind_keys(cx);
@@ -63,7 +72,8 @@ fn main() {
             app_id: Some("r3code".into()),
             ..Default::default()
         };
-        cx.open_window(options, move |window, cx| cx.new(|cx| Root::new(client, updates, thread, window, cx))).detach();
+        cx.open_window(options, move |window, cx| cx.new(|cx| Root::new(client, updates, thread, look, window, cx)))
+            .detach();
         cx.activate(true);
     });
 }

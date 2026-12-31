@@ -22,17 +22,19 @@ use rustc_hash::FxHashMap;
 
 use self::drafts::Draft;
 use crate::{
-    assets::{FORGE, GRAIN, Icon, LOGO, NIGHT_BUTTON, icon},
+    art::Artwork,
+    assets::{Icon, icon},
     composer::{self, Action, Content, Model, OnPress, Press, Tone, composer},
     details,
     editor::{Editor, EditorEvent},
     header::{self, header},
     images::{Images, Picture},
     landing::{Place, landing},
+    look::Look,
     model_picker::{self, Chosen, ModelPicker},
     project_picker::{Picked, ProjectPicker},
     sidebar::{self, DraftCard, SidebarEvent, SidebarView},
-    theme::{self, Fonts, fade},
+    theme::{Fonts, fade, theme},
     thread::{COMPOSER_MARGIN, ThreadView},
     ui,
     viewer::{Gallery, Viewer},
@@ -64,12 +66,6 @@ struct Offline {
     reason: SharedString,
     is_shown: bool,
     _wait: Task<()>,
-}
-
-/// Artwork drawn for the window's scale.
-#[derive(Clone, Default)]
-pub struct Art {
-    pub button: Option<Picture>,
 }
 
 /// What is open on top of everything else.
@@ -116,9 +112,12 @@ pub struct Root {
     /// The folder whose changes were asked for last, and when the latest run in it had ended.
     asked: Option<(Arc<str>, Option<Ts>)>,
     column: Column,
-    art: Art,
-    /// The scale the artwork was drawn for.
-    art_scale: f32,
+    look: Look,
+    /// The sky on the send button.
+    sky: Option<Picture>,
+    /// The scale that the artwork is drawn for, unless it has to be drawn again.
+    art_scale: Option<f32>,
+    _drawing: Task<()>,
 }
 
 impl Root {
@@ -126,6 +125,7 @@ impl Root {
         client: Client,
         mut updates: Updates,
         open: Option<Id>,
+        mut look: Look,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -146,6 +146,26 @@ impl Root {
         })
         .detach();
         cx.observe_window_bounds(window, |this, window, cx| this.fit_column(window, cx)).detach();
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.look.set_system(window.appearance()) {
+                this.change_look(window, cx);
+            }
+        })
+        .detach();
+        if let Some(mut choices) = look.later() {
+            cx.spawn_in(window, async move |this, cx| {
+                while let Some(choice) = choices.recv().await {
+                    let change = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        this.look.choose(choice);
+                        this.change_look(window, cx);
+                    };
+                    if this.update_in(cx, change).is_err() {
+                        return;
+                    }
+                }
+            })
+            .detach();
+        }
         let mut root = Self {
             client,
             images,
@@ -169,8 +189,10 @@ impl Root {
             changes: FxHashMap::default(),
             asked: None,
             column: Column::default(),
-            art: Art::default(),
-            art_scale: 0.,
+            sky: None,
+            art_scale: None,
+            _drawing: Task::ready(()),
+            look,
         };
         root.open(open, window, cx);
         root.fit_column(window, cx);
@@ -467,27 +489,48 @@ impl Root {
         }
     }
 
+    /// Draws everything again, because T3 Code or the system has another look now.
+    fn change_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.look.apply(cx);
+        // Pictures and laid out text have their colors in them.
+        self.art_scale = None;
+        self.images.update(cx, |images, _| images.forget_monograms(window));
+        self.thread.update(cx, |thread, cx| thread.lay_out_again(cx));
+        for draft in self.drafts.values() {
+            draft.editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
+        }
+        self.fit_composer(cx);
+        cx.refresh_windows();
+    }
+
     /// Draws the artwork for the screen's exact pixels.
     fn draw_art(&mut self, scale: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.art_scale = scale;
+        self.art_scale = Some(scale);
+        let artwork = Artwork::new(theme());
         let art = cx.background_spawn(async move {
-            let draw = |svg, width: f32| raster::draw(svg, |size| (width * scale).round() / size.0).ok();
-            let sidebar = sidebar::Art {
-                forge: draw(FORGE, sidebar::FORGE.0).and_then(Picture::new),
-                logo: draw(LOGO, sidebar::LOGO.0).and_then(Picture::new),
-                grain: draw(GRAIN, sidebar::GRAIN).and_then(Picture::new),
+            let draw = |svg: &str, width: f32| {
+                let pixels = raster::draw(svg.as_bytes(), |size| (width * scale).round() / size.0).ok()?;
+                Picture::new(pixels)
             };
-            (sidebar, draw(NIGHT_BUTTON, composer::SEND).and_then(Picture::new))
+            let sidebar = sidebar::Art {
+                forge: artwork.forge.and_then(|svg| draw(&svg, sidebar::FORGE.0)),
+                logo: draw(&artwork.logo, sidebar::LOGO.0),
+                grain: draw(&artwork.grain, sidebar::GRAIN),
+            };
+            (sidebar, artwork.button.and_then(|svg| draw(&svg, composer::SEND)))
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let (sidebar_art, button) = art.await;
-            _ = this.update(cx, |this, cx| {
-                this.sidebar.update(cx, |sidebar, cx| sidebar.set_art(sidebar_art, cx));
-                this.art.button = button;
+        // Only the last drawings count.
+        self._drawing = cx.spawn_in(window, async move |this, cx| {
+            let (sidebar_art, sky) = art.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                let old = this.sidebar.update(cx, |sidebar, cx| sidebar.set_art(sidebar_art, cx));
+                let old_sky = std::mem::replace(&mut this.sky, sky);
+                for picture in [old.forge, old.logo, old.grain, old_sky].into_iter().flatten() {
+                    _ = window.drop_image(picture.image);
+                }
                 cx.notify();
             });
-        })
-        .detach();
+        });
     }
 
     fn project_of(&self, thread: &ThreadShell) -> Option<&Arc<Project>> {
@@ -504,7 +547,7 @@ impl Root {
             action: if draft.is_blank(cx) { action } else { action.with_text() },
             is_sending: draft.sending.is_some() || self.is_eager,
             awaits_drop: self.awaits_drop,
-            sky: self.art.button.as_ref(),
+            sky: self.sky.as_ref(),
             notice: self.notice(on_press),
         };
         composer(self.column.width, content, &self.images, on_press, window, cx)
@@ -565,7 +608,7 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scale = window.scale_factor();
-        if self.art_scale != scale {
+        if self.art_scale != Some(scale) {
             self.draw_art(scale, window, cx);
         }
         let on_press: OnPress = Rc::new(cx.listener(|this, press: &Press, window, cx| this.press(press, window, cx)));
@@ -599,8 +642,8 @@ impl Render for Root {
             .relative()
             .flex()
             .size_full()
-            .bg(theme::BACKGROUND)
-            .text_color(theme::FOREGROUND)
+            .bg(theme().background)
+            .text_color(theme().foreground)
             .font_family(Fonts::get(cx).text.clone())
             .child(div().flex_none().w(sidebar::width(window)).h_full().child(kept(&self.sidebar)))
             .child(page)
@@ -629,15 +672,15 @@ fn drop_note() -> Div {
         .gap(px(8.))
         .px(px(16.))
         .py(px(10.))
-        .rounded_full()
+        .rounded(px(theme().circle(40.)))
         .border_1()
-        .border_color(fade(theme::PRIMARY, 0.25))
-        .bg(fade(theme::BACKGROUND, 0.95))
+        .border_color(fade(theme().primary, 0.25))
+        .bg(fade(theme().background, 0.95))
         .shadow_lg()
         .text_size(px(14.))
         .line_height(px(20.))
         .font_weight(FontWeight::MEDIUM)
-        .child(icon(Icon::Paperclip, 16., theme::PRIMARY))
+        .child(icon(Icon::Paperclip, 16., theme().primary))
         .child("Drop files to attach");
     div()
         .absolute()
@@ -648,8 +691,8 @@ fn drop_note() -> Div {
         .rounded(px(16.))
         .border_2()
         .border_dashed()
-        .border_color(fade(theme::PRIMARY, 0.6))
-        .bg(fade(theme::PRIMARY, 0.035))
+        .border_color(fade(theme().primary, 0.6))
+        .bg(fade(theme().primary, 0.035))
         .child(note)
 }
 

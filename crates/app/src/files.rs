@@ -4,7 +4,7 @@ use gpui::Hsla;
 
 use crate::{
     assets::{Icon, Symbol},
-    theme::{self, hex},
+    theme::{Document, hex, theme},
 };
 
 macro_rules! file_icons {
@@ -19,7 +19,7 @@ macro_rules! file_icons {
             }
 
             fn color(self) -> Hsla {
-                match self { $(Self::$icon => const { hex($color) },)* }
+                hex(shade(match self { $(Self::$icon => $color,)* }))
             }
 
             fn by_name(name: &str) -> Option<Self> {
@@ -178,6 +178,29 @@ file_icons! {
     Zip "zip" 0xffa359 [] ["7z" "bz2" "gz" "jar" "rar" "tar" "tgz" "war" "xz" "zip"];
 }
 
+/// The colors of icons are written down for dark themes. Light ones need darker colors.
+fn shade(dark: u32) -> u32 {
+    match dark {
+        _ if theme().is_dark => dark,
+        0x5ecc71 => 0x199f43,
+        0x69b1ff => 0x1a85d4,
+        0x9d6afb => 0x693acf,
+        0xffd452 => 0xd5a910,
+        0xffa359 => 0xd47628,
+        0xd568ea => 0xa631be,
+        0xadadb1 => 0x84848a,
+        0xff678d => 0xd32a61,
+        0x68cdf2 => 0x1ca1c7,
+        0xff6762 => 0xd52c36,
+        0x64d1db => 0x17a5af,
+        0x79697b => 0x594c5b,
+        0xd5512f => 0xff8c5b,
+        0xff8c5b => 0xd5512f,
+        // The rest has one color for both.
+        _ => dark,
+    }
+}
+
 /// The icon for a file or a path to one.
 pub fn file_icon(path: &str) -> (Symbol, Hsla) {
     let icon = find(path).unwrap_or(FileIcon::Default);
@@ -187,18 +210,18 @@ pub fn file_icon(path: &str) -> (Symbol, Hsla) {
 /// The icon in a link to a file and the color of the link's text, if it is not the text's around it.
 pub fn link_look(path: &str) -> (Symbol, Hsla, Option<Hsla>) {
     if path.ends_with('/') {
-        return (Symbol::Icon(Icon::Folder), theme::MUTED, Some(theme::FILE_LINK));
+        return (Symbol::Icon(Icon::Folder), theme().muted, Some(theme().document(Document::Other)));
     }
     let (icon, color) = file_icon(path);
-    let document = |rgb| (icon, hex(rgb), Some(hex(rgb)));
+    let named = |document| (icon, theme().document(document), Some(theme().document(document)));
     match icon {
         // Red text would look like an error.
-        Symbol::File(FileIcon::Pdf) => (icon, hex(0xe46561), None),
-        Symbol::File(FileIcon::Word) => document(0x3e92da),
-        Symbol::File(FileIcon::Spreadsheet) => document(0x479e58),
-        Symbol::File(FileIcon::Slides) => document(0xcd7833),
-        Symbol::File(FileIcon::Epub) => document(0x937cea),
-        _ => (icon, color, Some(theme::FILE_LINK)),
+        Symbol::File(FileIcon::Pdf) => (icon, theme().document(Document::Pdf), None),
+        Symbol::File(FileIcon::Word) => named(Document::Word),
+        Symbol::File(FileIcon::Spreadsheet) => named(Document::Spreadsheet),
+        Symbol::File(FileIcon::Slides) => named(Document::Slides),
+        Symbol::File(FileIcon::Epub) => named(Document::Epub),
+        _ => (icon, color, Some(theme().document(Document::Other))),
     }
 }
 
@@ -254,10 +277,10 @@ mod tests {
     #[test]
     fn documents_color_their_links() {
         let text_color = |path| link_look(path).2;
-        assert_eq!(text_color("a/b.rs"), Some(theme::FILE_LINK));
-        assert_eq!(text_color("a/b/"), Some(theme::FILE_LINK));
+        assert_eq!(text_color("a/b.rs"), Some(theme().document(Document::Other)));
+        assert_eq!(text_color("a/b/"), Some(theme().document(Document::Other)));
         assert_eq!(text_color("a/b.pdf"), None);
-        assert_ne!(text_color("a/b.docx"), Some(theme::FILE_LINK));
+        assert_ne!(text_color("a/b.docx"), Some(theme().document(Document::Other)));
     }
 
     #[test]

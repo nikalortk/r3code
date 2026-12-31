@@ -21,7 +21,7 @@ use crate::{
     canvas::CanvasElement,
     document::Setting,
     text::Type,
-    theme::{self, Fonts, fade},
+    theme::{Fonts, fade, theme},
 };
 
 const FOLD: &str = "fold";
@@ -38,7 +38,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let setting = Setting::new(self.width - 2. * INSET, Type::BODY);
+        let setting = Setting::new(self.width - 2. * INSET, Type::body());
         let canvas = self.canvas(&row.id, std::slice::from_ref(&block.0), setting, window, cx);
         self.reply_part(index, reply, cx)
             .when(is_first, |part| part.pt(px(2.)))
@@ -72,11 +72,11 @@ impl ThreadView {
         let line = div().flex().items_center().h(px(24.)).gap(px(8.)).when(is_shown, |line| {
             line.children((item.status != ItemStatus::Completed).then(|| badge(status(item.status), Fonts::get(cx))))
                 .when(!reply.text.trim().is_empty() && !reply.streaming, |line| {
-                    line.child(small_button(("copy-reply", index), Icon::Copy, theme::FOREGROUND))
-                        .child(small_button(("fork", index), Icon::GitFork, theme::FOREGROUND))
-                        .child(small_button(("answer", index), Icon::Reply, theme::MUTED))
+                    line.child(small_button(("copy-reply", index), Icon::Copy, theme().foreground))
+                        .child(small_button(("fork", index), Icon::GitFork, theme().foreground))
+                        .child(small_button(("answer", index), Icon::Reply, theme().muted))
                 })
-                .when(!reply.streaming, |line| line.child(small(self.time(item.updated_at), theme::MUTED)))
+                .when(!reply.streaming, |line| line.child(small(self.time(item.updated_at), theme().muted)))
         });
         self.reply_part(index, id, cx).when(after_tools, |part| part.pt(px(2.))).child(line).into_any_element()
     }
@@ -107,7 +107,7 @@ impl ThreadView {
                 div()
                     .invisible()
                     .group_hover(FOLD, |style| style.visible())
-                    .child(small(self.time(created_at), theme::MUTED).mr(px(4.))),
+                    .child(small(self.time(created_at), theme().muted).mr(px(4.))),
             )
             .into_any_element()
     }
@@ -123,7 +123,7 @@ impl ThreadView {
         underlined()
             .justify_start()
             .child(self.disclosure(index, SharedString::new("Superseded attempt"), toggle, open, cx))
-            .child(small(SharedString::new(label), theme::MUTED))
+            .child(small(SharedString::new(label), theme().muted))
             .into_any_element()
     }
 
@@ -143,10 +143,10 @@ impl ThreadView {
             .gap(px(4.))
             .px(px(INSET))
             .cursor_pointer()
-            .text_color(theme::MUTED)
-            .hover(|style| style.text_color(theme::FOREGROUND))
+            .text_color(theme().muted)
+            .hover(|style| style.text_color(theme().foreground))
             .child(label)
-            .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 14., theme::MUTED))
+            .child(icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 14., theme().muted))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggle, cx)))
     }
 }
@@ -162,14 +162,14 @@ fn underlined() -> Div {
         .pr(px(2.))
         .pb(px(8.))
         .border_b_1()
-        .border_color(fade(theme::BORDER, 0.6))
+        .border_color(fade(theme().border, 0.6))
 }
 
 /// How long the agent has been at it. The time is worked out for every frame.
 /// `compacting` says how far the light on the line has moved, while the context is made smaller.
 pub(super) fn working(since: Option<Ts>, compacting: Option<u32>, window: &Window, cx: &App) -> AnyElement {
     let elapsed = since.map(|since| whole_seconds((Ts::now().0 - since.0).max(0)));
-    let line = underlined().justify_start().gap(px(6.)).px(px(INSET)).text_color(theme::MUTED);
+    let line = underlined().justify_start().gap(px(6.)).px(px(INSET)).text_color(theme().muted);
     let Some(steps) = compacting else {
         let label = elapsed.map_or("Working...".into(), |elapsed| format!("Working for {elapsed}"));
         return line.child(SharedString::from(label)).into_any_element();
@@ -178,7 +178,7 @@ pub(super) fn working(since: Option<Ts>, compacting: Option<u32>, window: &Windo
     /// From the line's start to its label.
     const START: f32 = 18.;
     let light = Light::over_line(steps, START + width_of(&label, window, cx));
-    line.child(icon(Icon::Minimize, 12., light.on(6., theme::MUTED)))
+    line.child(icon(Icon::Minimize, 12., light.on(6., theme().muted)))
         .child(lit(label, light.from(START), window, cx))
         .into_any_element()
 }
@@ -195,13 +195,13 @@ fn badge(label: &'static str, fonts: &Fonts) -> Div {
         .items_center()
         .px(px(6.))
         .py(px(2.))
-        .rounded_full()
+        .rounded(px(theme().circle(20.)))
         .border_1()
-        .border_color(fade(theme::BORDER, 0.7))
+        .border_color(fade(theme().border, 0.7))
         .font_family(fonts.code.clone())
         .text_size(px(10.))
         .line_height(px(14.))
-        .text_color(theme::MUTED)
+        .text_color(theme().muted)
         .child(label)
 }
 

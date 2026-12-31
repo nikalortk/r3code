@@ -13,11 +13,10 @@ use crate::{
     composer::{OnPress, Press},
     header,
     text::{Spaced, Type},
-    theme::{self, Fonts},
+    theme::{Fonts, theme},
     ui,
 };
 
-const HEADING: Type = Type { size: 30., line_height: 36., weight: FontWeight::NORMAL, color: theme::FOREGROUND };
 const SPACING: f32 = -0.75;
 /// The project's name when it has a line of its own, with the space above.
 const NAME: f32 = 32.;
@@ -63,12 +62,13 @@ pub fn landing(
     fonts: &Fonts,
 ) -> (Div, f32) {
     let viewport = window.viewport_size();
+    let look = Type { size: 30., line_height: 36., weight: FontWeight::NORMAL, color: theme().foreground };
     let project = if let Place::Project(project) = place { Some(*project) } else { None };
     let press = |press: Press| {
         let on_press = on_press.clone();
         move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut gpui::App| on_press(&press, window, cx)
     };
-    let heading = |text: &str| Spaced::new(text, HEADING, SPACING, window, fonts);
+    let heading = |text: &str| Spaced::new(text, look, SPACING, window, fonts);
     let whole = project.map(|project| heading(&format!("What should we build in {}?", project.title)));
     let whole = whole.filter(|heading| heading.width() <= width && viewport.width >= px(1024.));
     let name = project.filter(|_| whole.is_none());
@@ -97,12 +97,12 @@ pub fn landing(
             let name = ui::cut_off(ui::shared(&project.title));
             name.max_w_full().h(px(NAME)).pt(px(8.)).text_size(px(16.)).line_height(px(24.))
         }))
-        .child(div().mt(px(10.)).h(px(20.)).text_size(px(14.)).line_height(px(20.)).text_color(theme::MUTED).children(
+        .child(div().mt(px(10.)).h(px(20.)).text_size(px(14.)).line_height(px(20.)).text_color(theme().muted).children(
             choice.map(|(label, chosen)| {
                 div()
                     .id("other-project")
                     .cursor_pointer()
-                    .hover(|style| style.text_color(theme::FOREGROUND))
+                    .hover(|style| style.text_color(theme().foreground))
                     .on_click(press(chosen))
                     .child(label)
             }),
@@ -120,7 +120,7 @@ pub fn landing(
                 .gap(px(20.))
                 .text_size(px(12.))
                 .line_height(px(16.))
-                .text_color(theme::MUTED)
+                .text_color(theme().muted)
                 .children(settings.folder.map(|(symbol, label)| setting(symbol, label)))
                 .child(div().flex_1())
                 .children(settings.branch.map(|label| setting(Icon::GitBranch, label).flex_shrink(1.).min_w_0()))
@@ -135,6 +135,6 @@ fn setting(symbol: Icon, label: SharedString) -> Div {
         .flex_none()
         .items_center()
         .gap(px(6.))
-        .child(icon(symbol, 12., theme::MUTED).flex_none())
+        .child(icon(symbol, 12., theme().muted).flex_none())
         .child(ui::cut_off(label))
 }

@@ -18,7 +18,7 @@ use crate::{
     composer::{OnPress, Press},
     files::file_icon,
     images::{Images, Loaded},
-    theme::{self, fade},
+    theme::{BLACK, WHITE, fade, theme},
     thread::{size, space},
     ui,
 };
@@ -103,9 +103,13 @@ fn tile(
     let id = &attached.id;
     let request = ImageRequest { asset: Asset::Upload(id.clone()), space: space((SIDE, SIDE), Fit::Cover, window) };
     let picture = match images.update(cx, |images, _| images.get(request)) {
-        Loaded::Ready(picture) => {
-            Some(img(picture.image).size_full().rounded(px(RADIUS)).object_fit(ObjectFit::Fill).into_any_element())
-        }
+        Loaded::Ready(picture) => Some(
+            img(picture.image)
+                .size_full()
+                .rounded(px(theme().round(RADIUS)))
+                .object_fit(ObjectFit::Fill)
+                .into_any_element(),
+        ),
         Loaded::Pending => None,
         Loaded::Missing => {
             Some(ui::cut_off(attached.file.name.clone()).px(px(4.)).text_size(px(10.)).into_any_element())
@@ -121,15 +125,15 @@ fn tile(
             .items_center()
             .justify_center()
             .size(px(26.))
-            .rounded(px(8.))
+            .rounded(px(theme().round(8.)))
             .border_1()
-            .border_color(fade(theme::WHITE, 0.2))
-            .bg(fade(theme::BACKGROUND, 0.65))
-            .hover(|style| style.bg(fade(theme::BACKGROUND, 0.8)))
+            .border_color(fade(WHITE, 0.2))
+            .bg(fade(BLACK, 0.65))
+            .hover(|style| style.bg(fade(BLACK, 0.8)))
             .cursor_pointer()
             // The picture below would open.
             .occlude()
-            .child(icon(symbol, size, theme::WHITE))
+            .child(icon(symbol, size, WHITE))
     };
     div()
         .id(("attached-image", place))
@@ -139,15 +143,15 @@ fn tile(
         .items_center()
         .justify_center()
         .size(px(SIDE))
-        .rounded(px(RADIUS))
-        .bg(theme::MESSAGE)
+        .rounded(px(theme().round(RADIUS)))
+        .bg(theme().message)
         .cursor_pointer()
         .on_click(pressed(on_press, Press::Open(id.clone())))
         .children(picture)
-        .child(div().absolute().inset_0().rounded(px(RADIUS)).border_1().border_color(if has_failed {
-            fade(theme::ERROR, 0.7)
+        .child(div().absolute().inset_0().rounded(px(theme().round(RADIUS))).border_1().border_color(if has_failed {
+            fade(theme().error, 0.7)
         } else {
-            fade(theme::BORDER, 0.8)
+            fade(theme().border, 0.8)
         }))
         .when(is_slow, |tile| {
             tile.child(
@@ -159,8 +163,8 @@ fn tile(
                     .flex()
                     .justify_center()
                     .py(px(2.))
-                    .rounded_b(px(RADIUS - 1.))
-                    .bg(fade(theme::BACKGROUND, 0.85))
+                    .rounded_b(px(theme().round(RADIUS - 1.)))
+                    .bg(fade(theme().background, 0.85))
                     .text_size(px(10.))
                     .line_height(px(12.))
                     .child("Uploading"),
@@ -188,7 +192,7 @@ fn line(attached: &Attached, on_press: &OnPress) -> impl IntoElement + use<> {
     };
     let has_failed = matches!(progress, Progress::Failed(_));
     let button = |name: &str, symbol, size| {
-        ui::icon_button(SharedString::from(format!("{name}-{id}")), symbol, 24., size, theme::MUTED).cursor_pointer()
+        ui::icon_button(SharedString::from(format!("{name}-{id}")), symbol, 24., size, theme().muted).cursor_pointer()
     };
     div()
         .flex()
@@ -198,9 +202,9 @@ fn line(attached: &Attached, on_press: &OnPress) -> impl IntoElement + use<> {
         .child(symbol(picture, 16., color))
         .child(ui::cut_off(file.name.clone()).flex_shrink(1.))
         .child(ui::cut_off(about).flex_shrink(4.).text_size(px(12.)).text_color(if has_failed {
-            theme::ERROR
+            theme().error
         } else {
-            theme::MUTED
+            theme().muted
         }))
         .when(has_failed, |line| {
             line.child(button("retry", Icon::RefreshCw, 12.).on_click(pressed(on_press, Press::Retry(id.clone()))))

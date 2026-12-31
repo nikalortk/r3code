@@ -30,13 +30,12 @@ use crate::{
     document::{Setting, code_lines},
     images::Loaded,
     text::Type,
-    theme::{self, Fonts, fade},
+    theme::{Fonts, fade, theme},
     ui::{self, grouped},
 };
 
 /// The space on the left of what a line opens.
 const PANEL: f32 = 4.;
-const TEXT: Type = Type { color: theme::FOREGROUND, ..Type::BODY };
 const CODE_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = CODE_SIZE * 1.625;
 /// Lines of a terminal stand closer.
@@ -116,7 +115,7 @@ impl ThreadView {
             let height = if panel.command.is_some() { COMMAND_LINE } else { LINE_HEIGHT };
             div()
                 .italic()
-                .text_color(theme::MUTED)
+                .text_color(theme().muted)
                 .font_family(code)
                 .text_size(px(CODE_SIZE))
                 .line_height(px(height))
@@ -158,28 +157,28 @@ impl ThreadView {
                 ScrollBox::new(self.scroll(&row.id, place), canvas.clone(), MAX_TEXT, false).into_any_element()
             }
             Section::File { folder, name, lines, text } => {
-                let edge = fade(theme::BORDER, 0.7);
+                let edge = fade(theme().border, 0.7);
                 div()
                     .w(px(width))
-                    .rounded(px(6.))
+                    .rounded(px(theme().round(6.)))
                     .border_1()
                     .border_color(edge)
-                    .bg(fade(theme::WHITE, 0.0135))
+                    .bg(theme().well)
                     .child(
                         div()
                             .flex()
                             .px(px(10.))
                             .py(px(6.))
                             .border_b_1()
-                            .border_color(fade(theme::BORDER, 0.6))
+                            .border_color(fade(theme().border, 0.6))
                             .font_family(code)
                             .text_size(px(CODE_SIZE))
                             .line_height(px(LINE_HEIGHT))
-                            .child(ui::cut_off(folder.clone()).text_color(fade(theme::MUTED, 0.7)))
-                            .child(div().flex_none().text_color(fade(theme::FOREGROUND, 0.9)).child(name.clone()))
+                            .child(ui::cut_off(folder.clone()).text_color(fade(theme().muted, 0.7)))
+                            .child(div().flex_none().text_color(fade(theme().foreground, 0.9)).child(name.clone()))
                             .child(div().flex_1().min_w(px(8.)))
                             .children(
-                                lines.clone().map(|lines| div().flex_none().text_color(theme::MUTED).child(lines)),
+                                lines.clone().map(|lines| div().flex_none().text_color(theme().muted).child(lines)),
                             ),
                     )
                     .child(ScrollBox::new(self.scroll(&row.id, place), text.clone(), MAX_FILE, false))
@@ -195,10 +194,10 @@ impl ThreadView {
                     .gap(px(8.))
                     .text_size(px(12.))
                     .line_height(px(16.))
-                    .child(div().flex().gap(px(4.)).child(count('+', *additions, theme::SUCCESS)).child(count(
+                    .child(div().flex().gap(px(4.)).child(count('+', *additions, theme().success)).child(count(
                         '-',
                         *deletions,
-                        theme::ERROR,
+                        theme().error,
                     )))
                     .child(ui::outline_button(("open-diff", index), "Open diff"))
                     .into_any_element()
@@ -214,7 +213,7 @@ impl ThreadView {
                     .when_some(url.clone(), |line, url| {
                         line.cursor_pointer()
                             .hover(|style| style.underline())
-                            .child(icon(Icon::ExternalLink, 12., theme::FOREGROUND))
+                            .child(icon(Icon::ExternalLink, 12., theme().foreground))
                             .on_click(move |_, _, cx| cx.open_url(&url))
                     });
                 div()
@@ -225,7 +224,7 @@ impl ThreadView {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .child(title)
-                    .children(snippet.clone().map(|snippet| div().text_color(theme::MUTED).child(snippet)))
+                    .children(snippet.clone().map(|snippet| div().text_color(theme().muted).child(snippet)))
                     .into_any_element()
             }
             Section::Answer(Answered { question, answer, files }) => {
@@ -235,10 +234,10 @@ impl ThreadView {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .text_color(theme::MUTED)
+                    .text_color(theme().muted)
                     .children(question.as_deref().map(text))
                     .when(has_answer, |part| part.child(text(answer).pl(px(12.))))
-                    .children(files.iter().map(|name| text(name).text_color(theme::FOREGROUND)))
+                    .children(files.iter().map(|name| text(name).text_color(theme().foreground)))
                     .into_any_element()
             }
         }
@@ -311,8 +310,8 @@ impl ThreadView {
         let (item, is_loading) = self.whole(&work.item);
         let text = match &item.body {
             ItemBody::Reasoning(reasoning) if !reasoning.text.trim().is_empty() => reasoning.text.clone(),
-            _ if is_loading => return small("Loading output…", theme::MUTED).italic().into_any_element(),
-            _ => return small("Output is no longer available.", theme::MUTED).italic().into_any_element(),
+            _ if is_loading => return small("Loading output…", theme().muted).italic().into_any_element(),
+            _ => return small("Output is no longer available.", theme().muted).italic().into_any_element(),
         };
         let known = self.thoughts.get(&item.id);
         let document = match known.filter(|document| *document.source() == text) {
@@ -323,7 +322,13 @@ impl ThreadView {
                 document
             }
         };
-        let canvas = self.canvas(&row.id, &document.blocks, Setting::new(width, TEXT), window, cx);
+        let canvas = self.canvas(
+            &row.id,
+            &document.blocks,
+            Setting::new(width, Type { color: theme().foreground, ..Type::body() }),
+            window,
+            cx,
+        );
         ScrollBox::new(self.scroll(&row.id, 0), canvas, MAX_THOUGHT - 8., is_running).into_any_element()
     }
 
@@ -343,7 +348,7 @@ impl ThreadView {
         let known = image.dimensions.map(|dimensions| fit((dimensions.width, dimensions.height), most));
         match loaded {
             Loaded::Ready(picture) => frame(fit(picture.natural, most))
-                .child(img(picture.image).size_full().rounded(px(8.)).object_fit(ObjectFit::Contain))
+                .child(img(picture.image).size_full().rounded(px(theme().round(8.))).object_fit(ObjectFit::Contain))
                 .child(edge())
                 .id(("step-image", index))
                 .cursor_pointer()
@@ -380,9 +385,9 @@ impl ThreadView {
                 .mt(px(4.))
                 .font_family(Fonts::get(cx).text.clone())
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::MUTED)
+                .text_color(theme().muted)
                 .cursor_pointer()
-                .hover(|style| style.text_color(theme::FOREGROUND))
+                .hover(|style| style.text_color(theme().foreground))
                 .child(if is_open { "Show less" } else { "Show more" })
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_part(index, &toggle, cx)))
         });
@@ -394,8 +399,8 @@ impl ThreadView {
             .py(px(6.))
             .rounded_t(px(7.))
             .when(!has_output, |typed| typed.rounded_b(px(7.)))
-            .bg(fade(theme::FOREGROUND, 0.05))
-            .child(div().flex_none().text_color(theme::MUTED).child("$"))
+            .bg(fade(theme().foreground, 0.05))
+            .child(div().flex_none().text_color(theme().muted).child("$"))
             .child(
                 div()
                     .flex()
@@ -407,16 +412,16 @@ impl ThreadView {
                     .children(button),
             )
             .children(command.exit_code.map(|code| {
-                div().flex_none().text_color(theme::ERROR).child(SharedString::from(format!("exit {code}")))
+                div().flex_none().text_color(theme().error).child(SharedString::from(format!("exit {code}")))
             }));
         // Shows where the height could be changed.
         let handle = output.is_some().then(|| {
-            let pill = div().w(px(32.)).h(px(2.)).rounded_full().bg(fade(theme::MUTED, 0.35));
+            let pill = div().w(px(32.)).h(px(2.)).rounded(px(theme().circle(2.))).bg(fade(theme().muted, 0.35));
             div().flex().items_center().justify_center().h(px(12.)).child(pill)
         });
         let printed = div()
             .border_t_1()
-            .border_color(theme::BORDER)
+            .border_color(theme().border)
             .px(px(12.))
             .pt(px(6.))
             .when(handle.is_none(), |printed| printed.pb(px(6.)))
@@ -426,10 +431,10 @@ impl ThreadView {
         div()
             .flex()
             .flex_col()
-            .rounded(px(8.))
+            .rounded(px(theme().round(8.)))
             .border_1()
-            .border_color(theme::BORDER)
-            .bg(theme::CODE_HEADER)
+            .border_color(theme().border)
+            .bg(theme().output)
             .font_family(Fonts::get(cx).code.clone())
             .text_size(px(CODE_SIZE))
             .line_height(px(COMMAND_LINE))
@@ -487,9 +492,9 @@ impl Panel {
             sections.push(match part {
                 Part::Text { text, tone } => {
                     let color = match tone {
-                        Tone::Bright => fade(theme::FOREGROUND, 0.85),
-                        Tone::Muted => theme::MUTED,
-                        Tone::Error => theme::ERROR,
+                        Tone::Bright => fade(theme().foreground, 0.85),
+                        Tone::Muted => theme().muted,
+                        Tone::Error => theme().error,
                     };
                     let ink = (text, Ink::Plain(color));
                     Section::Text(Rc::new(if is_command {
@@ -588,10 +593,10 @@ impl Layout<'_> {
             }
             text.push_str(&name);
             text.push(' ');
-            pieces.push((text.len(), theme::MUTED));
+            pieces.push((text.len(), theme().muted));
             text.push_str(&r3code_core::markdown::expand_tabs(&value));
             // The line's end belongs to the value.
-            pieces.push((text.len() + 1, fade(theme::FOREGROUND, 0.85)));
+            pieces.push((text.len() + 1, fade(theme().foreground, 0.85)));
         }
         Some(Section::Text(Rc::new(self.lines((text.into(), Ink::Pieces(pieces)), width, LINE_HEIGHT))))
     }
@@ -612,7 +617,7 @@ impl Layout<'_> {
         let mut items = Vec::new();
         if let Some(first) = file.first_line {
             let (text, numbers) = numbers(&code, &lines, first, digits);
-            let ink = Ink::Plain(fade(theme::MUTED, 0.8));
+            let ink = Ink::Plain(fade(theme().muted, 0.8));
             let code = CodeLines::new(text.into(), ink, CODE_SIZE, LINE_HEIGHT, numbers);
             items.push(Item::Code { x: PADDING.0, y: PADDING.1, code });
         }

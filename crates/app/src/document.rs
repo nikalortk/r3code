@@ -3,7 +3,10 @@
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{FontWeight, Window, px};
-use r3code_core::markdown::{Block, CodeBlock, Image, List, ListItem, RichText, Table, TableAlignment};
+use r3code_core::{
+    markdown::{Block, CodeBlock, Image, List, ListItem, RichText, Table, TableAlignment},
+    theme::css::Part,
+};
 
 use crate::{
     assets::{Icon, Symbol},
@@ -11,7 +14,7 @@ use crate::{
     files::{file_icon, language_icon},
     images::Loaded,
     text::{Align, Text, Type, wrap_code},
-    theme::{self, Fonts, fade},
+    theme::{Fonts, fade, theme},
 };
 
 const LIST_GUTTER: f32 = 20.;
@@ -94,7 +97,7 @@ impl Layouter<'_> {
             Block::Table(table) => self.table(table, at, context, canvas),
             Block::Image(image) => self.image(image, at, context, canvas),
             Block::Rule => {
-                canvas.push(Item::Quad { rect: Rect::new(at.x, at.y, at.width, 1.), radius: 0., color: theme::MUTED });
+                canvas.push(Item::Quad { rect: Rect::new(at.x, at.y, at.width, 1.), radius: 0., color: theme().rule });
                 canvas.widen(at.x + at.width);
                 1.
             }
@@ -102,7 +105,7 @@ impl Layouter<'_> {
     }
 
     fn text(&mut self, text: &RichText, base: Type, at: Place, canvas: &mut Canvas) -> f32 {
-        let text = Text::new(text, base, self.window, self.fonts);
+        let text = Text::new(text, base, self.setting.is_prompt, self.window, self.fonts);
         let lines = text.lines(at.width);
         canvas.widen(at.x + if text.wraps(&lines) { at.width } else { text.widest(&lines) });
         text.place(&lines, (at.x, at.y), at.width, Align::Start, canvas);
@@ -163,33 +166,44 @@ impl Layouter<'_> {
     }
 
     fn code(&mut self, block: &Arc<Block>, code: &CodeBlock, at: Place, canvas: &mut Canvas) -> f32 {
-        const TYPE: Type =
-            Type { size: 13., line_height: 17.875, weight: FontWeight::NORMAL, color: theme::FOREGROUND };
+        const SIZE: f32 = 13.;
+        const LINE: f32 = 17.875;
         const HEADER: f32 = 30.;
         const PADDING: (f32, f32) = (14.4, 12.8);
         const BORDER: f32 = 1.;
-        let lines = code_lines(&code.code, at.width - 2. * (PADDING.0 + BORDER), TYPE.size, self.window, self.fonts);
-        let lines = CodeLines::new(code.code.clone(), Ink::Language(block.clone()), TYPE.size, TYPE.line_height, lines);
+        let ink = match &*code.language {
+            "" | "text" | "txt" | "plain" | "plaintext" => {
+                Ink::Plain(if self.setting.is_prompt { theme().foreground } else { theme().plain_code })
+            }
+            _ => Ink::Language(block.clone()),
+        };
+        let lines = code_lines(&code.code, at.width - 2. * (PADDING.0 + BORDER), SIZE, self.window, self.fonts);
+        let lines = CodeLines::new(code.code.clone(), ink, SIZE, LINE, lines);
         let body = lines.height() + 2. * PADDING.1;
         let rect = Rect::new(at.x, at.y, at.width, HEADER + body + 2. * BORDER);
-        canvas.push(Item::Quad { rect, radius: 8., color: theme::CODE });
+        let radius = theme().corner(Part::CodeBlock, 8.);
+        canvas.push(Item::Quad { rect, radius, color: theme().code });
         let (x, y) = (at.x + BORDER + PADDING.0, at.y + BORDER + HEADER + PADDING.1);
         canvas.push(Item::Code { x, y, code: lines });
         let mut header = Canvas { width: at.width, height: HEADER, ..Canvas::default() };
         self.code_header(code, &mut header);
         canvas.push(Item::Header(Header { x: at.x, y: at.y + BORDER, lowest: at.y + BORDER + body, canvas: header }));
+        if theme().code_edge.a > 0. {
+            canvas.push(Item::Outline { rect, radius, color: theme().code_edge });
+        }
         canvas.widen(at.x + at.width);
         rect.height
     }
 
     fn code_header(&self, code: &CodeBlock, header: &mut Canvas) {
         const BUTTON: f32 = 24.;
-        const LABEL: Type =
-            Type { size: 11., line_height: 16., weight: FontWeight::NORMAL, color: fade(theme::FOREGROUND, 0.72) };
+        let look =
+            Type { size: 11., line_height: 16., weight: FontWeight::NORMAL, color: fade(theme().code_text, 0.72) };
+        // The line around the block is on top of this, so that it needs no space of its own.
         header.push(Item::Quad {
             rect: Rect::new(0., 0., header.width, header.height),
-            radius: 8.,
-            color: theme::CODE_HEADER,
+            radius: theme().corner(Part::CodeBlock, 8.),
+            color: theme().code_header,
         });
         let middle = 6. + BUTTON / 2.;
         let icon = code.title.as_ref().map_or_else(|| language_icon(&code.language), |title| Some(file_icon(title)));
@@ -203,19 +217,20 @@ impl Layouter<'_> {
             && !code.code.trim().is_empty()
             && !code.code.ends_with('\\')
             && !code.code.contains(char::is_control);
-        let wrap = (Icon::TextWrap, theme::FOREGROUND);
+        let wrap = (Icon::TextWrap, theme().foreground);
         let mut right = header.width - 7.;
-        let buttons = [Some((Icon::Copy, theme::MUTED)), is_command.then_some((Icon::Play, theme::MUTED)), Some(wrap)];
+        let buttons =
+            [Some((Icon::Copy, theme().muted)), is_command.then_some((Icon::Play, theme().muted)), Some(wrap)];
         for (icon, color) in buttons.into_iter().flatten() {
             let rect = Rect::new(right - BUTTON, 6., BUTTON, BUTTON);
             if icon == wrap.0 {
-                header.push(Item::Quad { rect, radius: 6., color: fade(theme::WHITE, 0.04) });
+                header.push(Item::Quad { rect, radius: theme().corner(Part::Button, 6.), color: theme().accent });
             }
             header.push(Item::Symbol { rect: rect.center(12.), symbol: Symbol::Icon(icon), color });
             right -= BUTTON + 2.;
         }
         if let Some(label) = label {
-            let shape = |label: &str| LABEL.shape_code(label, self.window, self.fonts);
+            let shape = |label: &str| look.shape_code(label, self.window, self.fonts);
             let mut line = shape(label);
             // Every character is as wide as the next one.
             let (count, width) = (label.chars().count() as f32, f32::from(line.width()));
@@ -247,7 +262,15 @@ impl Layouter<'_> {
                 let weight = if row == 0 { FontWeight::SEMIBOLD } else { context.base.weight };
                 cells
                     .iter()
-                    .map(|cell| Text::new(cell, Type { weight, ..context.base }, self.window, self.fonts))
+                    .map(|cell| {
+                        Text::new(
+                            cell,
+                            Type { weight, ..context.base },
+                            self.setting.is_prompt,
+                            self.window,
+                            self.fonts,
+                        )
+                    })
                     .collect()
             })
             .collect();
@@ -289,7 +312,7 @@ impl Layouter<'_> {
             picture.push(Item::Quad {
                 rect: Rect::new(0., y, width, LINE),
                 radius: 0.,
-                color: fade(theme::BORDER, 0.6),
+                color: fade(theme().border, 0.6),
             });
             y += LINE / 2.;
         }
@@ -302,7 +325,7 @@ impl Layouter<'_> {
             canvas.append(picture, at.x, at.y);
         }
         let button = Rect::new(at.x + at.width + 4. - COPY, at.y + y + 2., COPY, COPY);
-        canvas.push(Item::Symbol { rect: button.center(12.), symbol: Symbol::Icon(Icon::Copy), color: theme::MUTED });
+        canvas.push(Item::Symbol { rect: button.center(12.), symbol: Symbol::Icon(Icon::Copy), color: theme().muted });
         canvas.widen(at.x + at.width);
         y + 2. + COPY
     }
@@ -317,20 +340,21 @@ impl Layouter<'_> {
         let (width, height) = size.unwrap_or((most, most * 9. / 16.));
         let shown = width.min(most).min(MAX_IMAGE * width / height);
         let rect = Rect::new(at.x, at.y, shown, shown * height / width);
+        let radius = theme().round(8.);
         match loaded {
             Loaded::Ready(picture) => {
-                canvas.push(Item::Picture { rect, radius: 8., picture, source: image.source.clone() });
+                canvas.push(Item::Picture { rect, radius, picture, source: image.source.clone() });
             }
             Loaded::Pending => {
                 canvas.is_waiting = true;
-                canvas.push(Item::Quad { rect, radius: 8., color: theme::FRAME });
+                canvas.push(Item::Quad { rect, radius, color: theme().frame });
             }
             Loaded::Missing => {
-                canvas.push(Item::Quad { rect, radius: 8., color: theme::FRAME });
+                canvas.push(Item::Quad { rect, radius, color: theme().frame });
                 self.missing(&image.alt, rect, canvas);
             }
         }
-        canvas.push(Item::Outline { rect, radius: 8., color: fade(theme::BORDER, 0.4) });
+        canvas.push(Item::Outline { rect, radius, color: fade(theme().border, 0.4) });
         canvas.widen(at.x + shown);
         // Images stand on the line that text would, with room for its descenders below.
         rect.height + context.base.extent(self.window, self.fonts).1
@@ -338,9 +362,9 @@ impl Layouter<'_> {
 
     /// Says in the middle of an image's frame that it is not there.
     fn missing(&self, alt: &str, frame: Rect, canvas: &mut Canvas) {
-        const LABEL: Type = Type { size: 12., line_height: 16., weight: FontWeight::NORMAL, color: theme::MUTED };
+        let look = Type { size: 12., line_height: 16., weight: FontWeight::NORMAL, color: theme().muted };
         const ICON: f32 = 14. + 6.;
-        let text = Text::new(&RichText::plain(&missing_image(alt)), LABEL, self.window, self.fonts);
+        let text = Text::new(&RichText::plain(&missing_image(alt)), look, false, self.window, self.fonts);
         let lines = text.lines((frame.width - 16. - ICON).max(0.));
         let (width, height) = (text.widest(&lines) + ICON, text.height(&lines));
         let (x, y) = (frame.x + (frame.width - width) / 2., frame.y + (frame.height - height) / 2.);
@@ -348,7 +372,7 @@ impl Layouter<'_> {
         canvas.push(Item::Symbol {
             rect: Rect::new(x, y + (height - 14.) / 2., 14., 14.),
             symbol,
-            color: theme::MUTED,
+            color: theme().muted,
         });
         text.place(&lines, (x + ICON, y), width - ICON, Align::Start, canvas);
     }
@@ -364,7 +388,7 @@ pub fn code_lines(code: &str, width: f32, size: f32, window: &Window, fonts: &Fo
     let system = window.text_system();
     let font = system.resolve_font(&fonts.code());
     let advance = system.ch_advance(font, px(size)).map_or(size * 0.6, f32::from);
-    let base = Type { size, line_height: size, weight: FontWeight::NORMAL, color: theme::FOREGROUND };
+    let base = Type { size, line_height: size, weight: FontWeight::NORMAL, color: theme().foreground };
     wrap_code(code, width, advance, |line| base.shape_code(line, window, fonts))
 }
 
@@ -375,22 +399,18 @@ fn heading(level: u8) -> Type {
         3 => 16.,
         _ => 14.,
     };
-    let color = if level == 6 { theme::MUTED } else { theme::FOREGROUND };
+    let color = if level == 6 { theme().muted } else { theme().foreground };
     Type { size, line_height: size * 1.3, weight: FontWeight::SEMIBOLD, color }
 }
 
 fn checkbox(checked: bool, x: f32, y: f32, canvas: &mut Canvas) {
     let rect = Rect::new(x, y, 13., 13.);
     let (fill, line) =
-        if checked { (theme::CHECKED, theme::CHECKED) } else { (theme::UNCHECKED, theme::CHECKBOX_LINE) };
+        if checked { (theme().checked, theme().checked) } else { (theme().unchecked, theme().checkbox_line) };
     canvas.push(Item::Quad { rect, radius: 2.5, color: fill });
     canvas.push(Item::Outline { rect, radius: 2.5, color: line });
     if checked {
-        canvas.push(Item::Symbol {
-            rect: rect.center(11.),
-            symbol: Symbol::Icon(Icon::Check),
-            color: theme::BACKGROUND,
-        });
+        canvas.push(Item::Symbol { rect: rect.center(11.), symbol: Symbol::Icon(Icon::Check), color: theme().check });
     }
 }
 

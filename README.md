@@ -19,6 +19,8 @@ Start a thread with the button next to the search, or with Ctrl+N. Choose a proj
 
 Click a picture in a reply or among an agent's steps to open it. Click it again to zoom in, or use Ctrl and the wheel, and drag it around. The arrow keys go to the next one, and Escape closes it.
 
+It looks like your T3 Code, too: see [Themes](#themes).
+
 Much is still missing: you can't answer an agent's questions, stop it, or draw on pictures yet, and new threads take their branch and permissions from T3 Code's settings. Buttons for such things are there, but do nothing.
 
 ## Run it
@@ -36,6 +38,14 @@ On its first start, R3 Code asks T3 Code for a session that can read and send pr
 | `T3CODE_HOME` | T3 Code's folder, if it isn't `~/.t3` |
 | `R3CODE_SERVER_URL` | Another server, such as `http://192.168.1.20:3773`. It needs a token, too. |
 | `R3CODE_TOKEN` | The token of a T3 Code session, instead of asking for one |
+
+## Themes
+
+R3 Code has the theme that T3 Code's desktop app has on the same computer: light, dark or the system's, its built-in themes, and the ones you or your agents made. Change it there, and R3 Code changes with it, without a restart. If the desktop app was never used here, R3 Code takes the theme that the T3 Code server has as its default.
+
+It only reads T3 Code's files, `~/.config/t3code-v2/Local Storage` and `~/.t3/userdata`, and never writes to them.
+
+A theme can bring its own CSS. R3 Code isn't a web page, so it takes over the colors, borders, corners, shadows and fonts of the parts that T3 Code names for themes, and leaves out the rest, such as background images, animations and layout.
 
 ## Work on it
 

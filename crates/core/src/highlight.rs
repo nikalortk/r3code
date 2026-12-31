@@ -2,14 +2,14 @@
 //!
 //! `highlights.wasm` is Pierre's `@pierre/highlights` 0.5.1 (Apache-2.0): hand-written lexers for
 //! 150 languages. They run in an interpreter here, where a typical block takes less than a
-//! millisecond. The colours are those of Pierre's dark theme.
+//! millisecond. They only tell kinds of tokens apart; [`Syntax`](crate::theme::Syntax) has the colours.
 
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use wasmi::{Caller, CompilationMode, Config, Engine, Error, Instance, Linker, Memory, Module, Store, TypedFunc};
 
-/// The colour of code that has no other.
-pub const PLAIN: u32 = 0xfafafa;
+/// The kind of code that is nothing special.
+pub const PLAIN: u8 = 0;
 
 /// Longer blocks stay plain, as working out their colours would delay a frame.
 const MAX_CODE: usize = 256 * 1024;
@@ -17,7 +17,7 @@ const MAX_CODE: usize = 256 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
     pub end: usize,
-    pub color: u32,
+    pub kind: u8,
 }
 
 /// The colours of one code block, worked out when it is first shown.
@@ -59,7 +59,7 @@ impl Highlight {
                 whole(language, code)
             };
             // Without its colours the code is still readable.
-            Arc::new(Colored { tokens: colored.unwrap_or_else(|| vec![Token { end: code.len(), color: PLAIN }]) })
+            Arc::new(Colored { tokens: colored.unwrap_or_else(|| vec![Token { end: code.len(), kind: PLAIN }]) })
         })
     }
 }
@@ -154,7 +154,7 @@ impl Lexer {
         for record in records.as_chunks::<8>().0 {
             let end = offsets.advance(number(record, 0));
             let kind = number(record, 4);
-            push(&mut tokens, end, if kind == NEW_LINE { None } else { Some(color(kind)) });
+            push(&mut tokens, end, if kind == NEW_LINE { None } else { Some(kind as u8) });
         }
         push(&mut tokens, code.len(), None);
         Ok(tokens)
@@ -221,7 +221,7 @@ impl Growing {
             for record in memory.get(records..records + count * size).unwrap_or_default().chunks_exact(size) {
                 let first = number(record, 0);
                 let (at, kind) = if is_wide { (first, number(record, 4)) } else { (first & 0xff_ffff, first >> 24) };
-                push(&mut self.tokens, self.line_start + offsets.advance(at), Some(color(kind)));
+                push(&mut self.tokens, self.line_start + offsets.advance(at), Some(kind as u8));
             }
             let end = if line == last { self.code.len() } else { end + (flags & 3) };
             push(&mut self.tokens, end, None);
@@ -278,13 +278,13 @@ impl<'a> Offsets<'a> {
     }
 }
 
-/// Text without a colour of its own is a line break, which looks the same in any.
-fn push(tokens: &mut Vec<Token>, end: usize, color: Option<u32>) {
+/// Text without a kind is a line break, which looks the same in any colour.
+fn push(tokens: &mut Vec<Token>, end: usize, kind: Option<u8>) {
     match tokens.last_mut() {
         Some(last) if last.end >= end => {}
-        Some(last) if color.is_none_or(|color| color == last.color) => last.end = end,
+        Some(last) if kind.is_none_or(|kind| kind == last.kind) => last.end = end,
         None if end == 0 => {}
-        _ => tokens.push(Token { end, color: color.unwrap_or(PLAIN) }),
+        _ => tokens.push(Token { end, kind: kind.unwrap_or(PLAIN) }),
     }
 }
 
@@ -308,50 +308,6 @@ fn language_id(name: &str) -> u8 {
     let name = if name == "gitignore" { "ini" } else { name };
     LANGUAGES.iter().position(|names| names.split(' ').any(|known| known == name)).unwrap_or(0) as u8
 }
-
-fn color(kind: usize) -> u32 {
-    COLORS.get(kind).copied().unwrap_or(PLAIN)
-}
-
-const COMMENT: u32 = 0x737373;
-const STRING: u32 = 0x5ecc71;
-const NUMBER: u32 = 0x68cdf2;
-const CONSTANT: u32 = 0xffd452;
-const NAMESPACE: u32 = 0xffab16;
-const KEYWORD: u32 = 0xff678d;
-const VARIABLE: u32 = 0xffa359;
-const PARAMETER: u32 = 0xa3a3a3;
-const FUNCTION: u32 = 0x9d6afb;
-const TYPE: u32 = 0xd568ea;
-const PUNCTUATION: u32 = 0x636363;
-const OPERATOR: u32 = 0x08c0ef;
-const TAG: u32 = 0xff855e;
-const ATTRIBUTE: u32 = 0x60d199;
-const REGEX: u32 = 0x64d1db;
-const ESCAPE: u32 = 0x61d5c0;
-const LINK: u32 = 0x009fff;
-const REMOVED: u32 = 0xff2e3f;
-const ADDED: u32 = 0x07c480;
-
-/// By the module's numbers for kinds of tokens.
-#[rustfmt::skip]
-const COLORS: [u32; 71] = [
-    PLAIN,
-    // Attributes, booleans, comments, constants, constructors
-    ATTRIBUTE, ATTRIBUTE, NUMBER, COMMENT, COMMENT, CONSTANT, CONSTANT, TYPE,
-    // Diffs, embedded code, emphasis
-    REMOVED, ADDED, PLAIN, PLAIN, PLAIN,
-    // Functions, keywords, labels, namespaces, numbers, operators
-    FUNCTION, FUNCTION, FUNCTION, KEYWORD, KEYWORD, KEYWORD, KEYWORD, OPERATOR, NAMESPACE, NAMESPACE, NUMBER, OPERATOR,
-    // Predictions, preprocessors, primary, properties
-    PUNCTUATION, KEYWORD, LINK, VARIABLE, VARIABLE,
-    // Punctuation, of which the last kind opens interpolations
-    PUNCTUATION, PUNCTUATION, PUNCTUATION, PUNCTUATION, PUNCTUATION, PUNCTUATION, PUNCTUATION, PUNCTUATION, PUNCTUATION, KEYWORD,
-    // Selectors, strings, tags, text
-    TAG, ATTRIBUTE, FUNCTION, STRING, ESCAPE, REGEX, ESCAPE, CONSTANT, TAG, TAG, TAG, PLAIN, STRING, TAG,
-    // Types, variables, enums, hints, JSDoc, links, components, variants
-    TYPE, TYPE, TYPE, VARIABLE, PARAMETER, NAMESPACE, TYPE, COMMENT, KEYWORD, LINK, KEYWORD, OPERATOR, TYPE, TYPE, VARIABLE, CONSTANT,
-];
 
 /// The names of each lexer, by its number.
 #[rustfmt::skip]
@@ -385,50 +341,54 @@ const LANGUAGES: [&str; 153] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{Appearance, Syntax, kind};
 
-    fn colors<'a>(language: &str, code: &'a str) -> Vec<(&'a str, u32)> {
+    fn kinds<'a>(language: &str, code: &'a str) -> Vec<(&'a str, u8)> {
         let highlight = Highlight::default();
         let mut start = 0;
         let mut parts = Vec::new();
         for token in &highlight.compute(language, code).tokens {
-            parts.push((&code[start..token.end], token.color));
+            parts.push((&code[start..token.end], token.kind));
             start = token.end;
         }
         assert_eq!(start, code.len());
         parts
     }
 
-    fn color_of(language: &str, code: &str, text: &str) -> u32 {
-        let colors = colors(language, code);
-        colors.iter().find(|(part, _)| part.trim() == text).unwrap_or_else(|| panic!("{text}: {colors:?}")).1
+    /// Whether text has the colour of that kind. There are more kinds than colours.
+    fn assert_kind(language: &str, code: &str, text: &str, name: &str) {
+        let kinds = kinds(language, code);
+        let found = kinds.iter().find(|(part, _)| part.trim() == text).unwrap_or_else(|| panic!("{text}: {kinds:?}")).1;
+        let syntax = Syntax::standard(Appearance::Dark);
+        assert_eq!(syntax.color(found), syntax.color(kind(name)), "{text}");
     }
 
     #[test]
-    fn colors_by_language() {
+    fn kinds_by_language() {
         let rust = "// ჰი\npub fn add(a: u32) -> String { let b = \"é\\n\"; add(1) }";
-        assert_eq!(color_of("rs", rust, "// ჰი"), COMMENT);
-        assert_eq!(color_of("rust", rust, "add"), FUNCTION);
-        assert_eq!(color_of("rust", rust, "u32"), TYPE);
-        assert_eq!(color_of("rust", rust, "\\n"), ESCAPE);
-        assert_eq!(color_of("rust", rust, "1"), NUMBER);
+        assert_kind("rs", rust, "// ჰი", "comment");
+        assert_kind("rust", rust, "add", "function");
+        assert_kind("rust", rust, "u32", "type");
+        assert_kind("rust", rust, "\\n", "string.escape");
+        assert_kind("rust", rust, "1", "number");
         let shell = "gh pr view 12 --json state | head -40 > out.txt";
-        assert_eq!(color_of("sh", shell, "gh"), FUNCTION);
-        assert_eq!(color_of("sh", shell, "|"), OPERATOR);
-        assert_eq!(color_of("sh", shell, "out.txt"), VARIABLE);
-        assert_eq!(color_of("diff", "-a\n+b\n", "b"), ADDED);
-        assert_eq!(colors("nothing-known", "a b"), [("a b", PLAIN)]);
-        assert_eq!(colors("rust", ""), []);
+        assert_kind("sh", shell, "gh", "function");
+        assert_kind("sh", shell, "|", "operator");
+        assert_kind("sh", shell, "out.txt", "variable");
+        assert_kind("diff", "-a\n+b\n", "b", "diff.plus");
+        assert_eq!(kinds("nothing-known", "a b"), [("a b", PLAIN)]);
+        assert_eq!(kinds("rust", ""), []);
     }
 
     #[test]
     fn long_code_is_read_whole() {
         let code = "let value = \"text\"; // comment\n".repeat(4000);
-        assert_eq!(colors("ts", &code).iter().filter(|(_, color)| *color == COMMENT).count(), 4000);
-        assert_eq!(colors("ts", &code.repeat(4)).len(), 1);
+        assert_eq!(kinds("ts", &code).iter().filter(|(_, found)| *found == kind("comment")).count(), 4000);
+        assert_eq!(kinds("ts", &code.repeat(4)).len(), 1);
     }
 
     #[test]
-    fn growing_code_has_the_same_colors() {
+    fn growing_code_has_the_same_kinds() {
         let code = "/* a\nb */ let x = `t\n${1} u ${2}`;\r\nfoo(\"é😀\", y);\n\n// end\n";
         let mut highlight = Highlight::default();
         highlight.compute("ts", "");
@@ -440,8 +400,8 @@ mod tests {
             let at_once = &Highlight::default().compute("ts", written).tokens.clone();
             assert_eq!(grown.last().map_or(0, |token| token.end), end);
             let visible = |tokens: &[Token]| {
-                let color = |at| tokens[tokens.partition_point(|token| token.end <= at)].color;
-                (0..end).filter(|at| !written.as_bytes()[*at].is_ascii_whitespace()).map(color).collect::<Vec<_>>()
+                let kind = |at| tokens[tokens.partition_point(|token| token.end <= at)].kind;
+                (0..end).filter(|at| !written.as_bytes()[*at].is_ascii_whitespace()).map(kind).collect::<Vec<_>>()
             };
             assert_eq!(visible(grown), visible(at_once), "{written:?}");
         }

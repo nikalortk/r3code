@@ -19,7 +19,7 @@ use crate::{
     assets::{Icon, icon},
     editor::{self, Editor},
     images::Images,
-    theme::{self, fade},
+    theme::{fade, theme},
     ui,
 };
 
@@ -150,12 +150,12 @@ impl ProjectPicker {
                 (symbol, ui::shared(&project.title), Some(parts.join(" · ")), project.pinned_at.is_some(), keys)
             }
             Row::Without => {
-                let symbol = icon(Icon::MessageSquareDashed, 16., theme::MUTED).into_any_element();
+                let symbol = icon(Icon::MessageSquareDashed, 16., theme().muted).into_any_element();
                 (symbol, "No project".into(), None, false, Some([CONTROL, ALT, "N"].map(Into::into).into()))
             }
         };
         let pin = (is_active || is_pinned) && self.rows[index] != Row::Without;
-        let pin_color = if is_pinned { theme::FOREGROUND } else { theme::MUTED };
+        let pin_color = if is_pinned { theme().foreground } else { theme().muted };
         div()
             .id(("project", index))
             .flex()
@@ -165,9 +165,9 @@ impl ProjectPicker {
             .min_h(px(28.))
             .px(px(8.))
             .py(px(6.))
-            .rounded(px(8.))
+            .rounded(px(theme().round(8.)))
             .cursor_pointer()
-            .when(is_active, |row| row.bg(fade(theme::FOREGROUND, 0.08)))
+            .when(is_active, |row| row.bg(fade(theme().foreground, 0.08)))
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 if this.active != index {
                     this.active = index;
@@ -178,7 +178,7 @@ impl ProjectPicker {
             .child(symbol)
             .child(div().flex().flex_col().flex_1().min_w_0().child(ui::cut_off(title).line_height(px(20.))).children(
                 about.map(|about| {
-                    ui::cut_off(about).text_size(px(12.)).line_height(px(16.)).text_color(fade(theme::MUTED, 0.7))
+                    ui::cut_off(about).text_size(px(12.)).line_height(px(16.)).text_color(fade(theme().muted, 0.7))
                 }),
             ))
             .when(pin, |row| {
@@ -204,7 +204,7 @@ impl ProjectPicker {
             .when(!is_empty, |all| {
                 let label = div().flex_none().px(px(16.)).pt(px(14.)).pb(px(6.));
                 let label = label.text_size(px(12.)).line_height(px(16.)).font_weight(FontWeight::MEDIUM);
-                all.child(label.text_color(theme::MUTED).child("Projects")).child(
+                all.child(label.text_color(theme().muted).child("Projects")).child(
                     div()
                         .id("projects")
                         .flex()
@@ -219,7 +219,7 @@ impl ProjectPicker {
                 )
             })
             .when(is_empty, |all| {
-                let note = div().py(px(40.)).flex().justify_center().text_color(theme::MUTED);
+                let note = div().py(px(40.)).flex().justify_center().text_color(theme().muted);
                 all.child(note.child("No matching projects."))
             })
     }
@@ -237,7 +237,7 @@ impl Render for ProjectPicker {
             .items_center()
             .px(px(8.))
             .py(px(6.))
-            .child(ui::icon_button("back", Icon::ArrowLeft, 32., 16., theme::MUTED).cursor_pointer().on_click(back))
+            .child(ui::icon_button("back", Icon::ArrowLeft, 32., 16., theme().muted).cursor_pointer().on_click(back))
             .child(
                 div()
                     .relative()
@@ -248,7 +248,7 @@ impl Render for ProjectPicker {
                     .line_height(px(22.75))
                     .when(is_empty, |field| {
                         let hint = div().absolute().left(px(editor::EDGE)).top(px((34. - 22.75) / 2.));
-                        field.child(hint.text_color(theme::MUTED).child("Search..."))
+                        field.child(hint.text_color(theme().muted).child("Search..."))
                     })
                     .child(self.search.clone()),
             );
@@ -260,12 +260,12 @@ impl Render for ProjectPicker {
             .max_w(window.viewport_size().width - px(32.))
             .max_h(px(HIGHEST.min(height * 0.8)))
             .overflow_hidden()
-            .rounded(px(16.))
+            .rounded(px(theme().round(16.)))
             .border_1()
-            .border_color(theme::BORDER)
-            .bg(theme::BACKGROUND)
+            .border_color(theme().border)
+            .bg(theme().background)
             .shadow(vec![BoxShadow {
-                color: fade(theme::BACKGROUND, 0.65),
+                color: theme().dialog_shadow,
                 offset: point(px(0.), px(24.)),
                 blur_radius: px(64.),
                 spread_radius: px(-24.),
@@ -285,7 +285,7 @@ impl Render for ProjectPicker {
             .justify_center()
             .items_start()
             .pt(px(top))
-            .bg(fade(theme::BACKGROUND, 0.64))
+            .bg(fade(theme().background, 0.64))
             .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .child(dialog)
@@ -342,20 +342,20 @@ fn keycap(key: SharedString) -> Div {
         .h(px(20.))
         .min_w(px(20.))
         .px(px(4.))
-        .rounded(px(4.))
-        .bg(fade(theme::FOREGROUND, 0.07))
+        .rounded(px(theme().round(4.)))
+        .bg(fade(theme().foreground, 0.07))
         .text_size(px(12.))
         .line_height(px(16.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::MUTED)
+        .text_color(theme().muted)
         .child(key)
 }
 
 /// Says what the keys do.
 fn footer() -> Div {
-    let key = |key: &'static str| keycap(key.into()).bg(fade(theme::FOREGROUND, 0.08)).text_color(theme::FOREGROUND);
+    let key = |key: &'static str| keycap(key.into()).bg(fade(theme().foreground, 0.08)).text_color(theme().foreground);
     let arrow =
-        |symbol| keycap("".into()).bg(fade(theme::FOREGROUND, 0.08)).child(icon(symbol, 12., theme::FOREGROUND));
+        |symbol| keycap("".into()).bg(fade(theme().foreground, 0.08)).child(icon(symbol, 12., theme().foreground));
     let hint = |keys: Vec<Div>, label: &'static str| {
         div().flex().items_center().gap(px(6.)).child(div().flex().gap(px(4.)).children(keys)).child(label)
     };
@@ -367,13 +367,13 @@ fn footer() -> Div {
         .py(px(10.))
         .gap(px(12.))
         .border_t_1()
-        .border_color(fade(theme::FOREGROUND, 0.07))
-        .bg(fade(theme::FOREGROUND, 0.025))
-        .rounded_b(px(15.))
+        .border_color(fade(theme().foreground, 0.07))
+        .bg(fade(theme().foreground, 0.025))
+        .rounded_b(px(theme().round(15.)))
         .text_size(px(14.))
         .line_height(px(20.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::MUTED)
+        .text_color(theme().muted)
         .child(hint(vec![arrow(Icon::ArrowUp), arrow(Icon::ArrowDown)], "Navigate"))
         .child(hint(vec![key("Enter")], "Select"))
         .child(hint(vec![key("Backspace")], "Back"))

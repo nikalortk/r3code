@@ -52,15 +52,16 @@ pub enum Loaded {
 pub struct Images {
     client: Client,
     entries: FxHashMap<ImageRequest, (Loaded, Instant)>,
-    /// Drawings, by what they show and their side in pixels.
-    monograms: FxHashMap<(Monogram, u32), Loaded>,
+    /// Drawings, by what they show and their side in pixels, and by how many looks came before.
+    monograms: FxHashMap<(Monogram, u32, u32), Loaded>,
+    look: u32,
     bytes: usize,
     arrived: u64,
 }
 
 impl Images {
     pub fn new(client: Client) -> Self {
-        Self { client, entries: FxHashMap::default(), monograms: FxHashMap::default(), bytes: 0, arrived: 0 }
+        Self { client, entries: FxHashMap::default(), monograms: FxHashMap::default(), look: 0, bytes: 0, arrived: 0 }
     }
 
     /// Returns the image, and asks for it when it is needed for the first time.
@@ -98,7 +99,7 @@ impl Images {
         svg: impl FnOnce(&Monogram) -> String,
         cx: &mut Context<Self>,
     ) -> Loaded {
-        let key = (monogram, side);
+        let key = (monogram, side, self.look);
         if let Some(loaded) = self.monograms.get(&key) {
             return loaded.clone();
         }
@@ -110,12 +111,24 @@ impl Images {
         cx.spawn(async move |this, cx| {
             let loaded = drawing.await.and_then(Picture::new).map_or(Loaded::Missing, Loaded::Ready);
             _ = this.update(cx, |this, cx| {
-                this.monograms.insert(key, loaded);
-                cx.notify();
+                if this.look == key.2 {
+                    this.monograms.insert(key, loaded);
+                    cx.notify();
+                }
             });
         })
         .detach();
         Loaded::Pending
+    }
+
+    /// Lets drawings be made again, with other colors.
+    pub fn forget_monograms(&mut self, window: &mut Window) {
+        self.look += 1;
+        for (_, loaded) in self.monograms.drain() {
+            if let Loaded::Ready(picture) = loaded {
+                _ = window.drop_image(picture.image);
+            }
+        }
     }
 
     /// Goes up with every image that arrives, after which layouts with images may be outdated.

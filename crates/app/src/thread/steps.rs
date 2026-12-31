@@ -25,13 +25,16 @@ use crate::{
     document::missing_image,
     images::Loaded,
     text::Type,
-    theme::{self, Fonts, fade},
+    theme::{Fonts, fade, theme},
     ui,
 };
 
 const LINE: &str = "step";
 /// Icons of steps that went well are dimmer than their labels.
-pub(super) const ICON: Hsla = fade(theme::MUTED, 0.7);
+/// The color of the icon in front of a step.
+pub(super) fn icon_color() -> Hsla {
+    fade(theme().muted, 0.7)
+}
 /// The space on both sides of a line.
 pub(super) const EDGE: f32 = 2.;
 /// From there to a line's label.
@@ -67,7 +70,7 @@ impl ThreadView {
             _ => ui::shared(if nested { &work.label } else { &work.lone_label }),
         };
         let is_cut_off = || {
-            let line = Type::BODY.shape(&text.replace('\n', " "), window, Fonts::get(cx));
+            let line = Type::body().shape(&text.replace('\n', " "), window, Fonts::get(cx));
             f32::from(line.width) > width - 2. * EDGE - LABEL
         };
         let can_open = match &work.detail {
@@ -92,7 +95,7 @@ impl ThreadView {
             false => line.my(px(2.)),
         });
         row.children(work.detail.as_ref().map(|message| {
-            div().pl(px(LABEL)).pb(px(2.)).text_color(fade(theme::FOREGROUND, 0.8)).child(ui::shared(message))
+            div().pl(px(LABEL)).pb(px(2.)).text_color(fade(theme().foreground, 0.8)).child(ui::shared(message))
         }))
         .into_any_element()
     }
@@ -101,11 +104,11 @@ impl ThreadView {
         if let Some(live) = &group.live {
             return self.live(index, group, live, window, cx);
         }
-        let color = if group.failed { theme::FAILED } else { ICON };
+        let color = if group.failed { theme().failed } else { icon_color() };
         let line = line(("group", index))
             .my(px(2.))
             .child(cell(step_icon(group.icon(), color)))
-            .child(ui::cut_off(ui::shared(&group.label())).flex_1().text_color(theme::MUTED));
+            .child(ui::cut_off(ui::shared(&group.label())).flex_1().text_color(theme().muted));
         let line = self.timed(line, index, group.created_at, false, cx);
         let toggle = group.toggle.clone();
         line.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggle, cx))).into_any_element()
@@ -134,9 +137,9 @@ impl ThreadView {
             let width = width_of(&label, window, cx).min(self.width - LABEL - 2. * EDGE);
             lit(label, Light::over_label(self.steps(cx), width), window, cx)
         } else {
-            ui::cut_off(label).text_color(theme::MUTED)
+            ui::cut_off(label).text_color(theme().muted)
         };
-        let color = if live.work.failed { theme::FAILED } else { ICON };
+        let color = if live.work.failed { theme().failed } else { icon_color() };
         let toggle = group.toggle.clone();
         div()
             .id(("live", index))
@@ -147,14 +150,14 @@ impl ThreadView {
                     .my(px(2.))
                     .items_start()
                     .h_auto()
-                    .child(cell(step_icon(StepIcon::Brain, ICON)))
+                    .child(cell(step_icon(StepIcon::Brain, icon_color())))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .line_clamp(4)
                             .text_ellipsis()
-                            .text_color(theme::MUTED)
+                            .text_color(theme().muted)
                             .child(SharedString::from(thought)),
                     )
             }))
@@ -179,14 +182,14 @@ impl ThreadView {
         let line = line(("thinking", index)).my(px(2.));
         let line = if is_live {
             let light = Light::over_line(self.steps(cx), width_of(&label, window, cx) + LABEL + 2. * EDGE);
-            line.child(cell(step_icon(symbol, light.on(EDGE + 12., ICON)))).child(lit(
+            line.child(cell(step_icon(symbol, light.on(EDGE + 12., icon_color())))).child(lit(
                 label,
                 light.from(EDGE + LABEL),
                 window,
                 cx,
             ))
         } else {
-            line.child(cell(step_icon(symbol, ICON))).child(ui::cut_off(label).text_color(theme::MUTED))
+            line.child(cell(step_icon(symbol, icon_color()))).child(ui::cut_off(label).text_color(theme().muted))
         };
         match toggle.cloned() {
             Some(toggle) => line
@@ -216,7 +219,7 @@ impl ThreadView {
                 if image.pending { Loaded::Pending } else { self.picture(&row.id, ImageRequest { asset, space }, cx) };
             strip = strip.child(match loaded {
                 Loaded::Ready(picture) => frame(fit(picture.natural, most))
-                    .child(img(picture.image).size_full().rounded(px(8.)).object_fit(ObjectFit::Contain))
+                    .child(img(picture.image).size_full().rounded(px(theme().round(8.))).object_fit(ObjectFit::Contain))
                     .child(edge())
                     .id(("viewed-image", index * 100 + place))
                     .cursor_pointer()
@@ -238,7 +241,7 @@ impl ThreadView {
     /// Adds the time to the end of a line. Mostly it only shows, and takes space, below the pointer.
     fn timed(&self, line: Stateful<Div>, index: usize, at: Ts, always: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let is_shown = always || self.pointed_step == Some(index);
-        line.when(is_shown, |line| line.child(small(self.time(at), theme::MUTED).mr(px(4.)))).on_hover(cx.listener(
+        line.when(is_shown, |line| line.child(small(self.time(at), theme().muted).mr(px(4.)))).on_hover(cx.listener(
             move |this, is_pointed, _, cx| {
                 if *is_pointed {
                     this.pointed_step = Some(index);
@@ -263,7 +266,7 @@ impl ThreadView {
                     .justify_center()
                     .size(px(16.))
                     .when(!open, |cell| cell.invisible().group_hover(LINE, |style| style.visible()))
-                    .child(log_icon(arrow, 12., ICON)),
+                    .child(log_icon(arrow, 12., icon_color())),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggle, cx)))
     }
@@ -273,7 +276,7 @@ impl ThreadView {
 fn label(work: &Work, text: SharedString, open: bool) -> Div {
     let parts = div().flex().flex_1().min_w_0();
     if let Some(answer) = &work.answer {
-        let color = if open { theme::MUTED } else { theme::FOREGROUND };
+        let color = if open { theme().muted } else { theme().foreground };
         return parts.gap(px(6.)).child(ui::cut_off(text)).child(ui::cut_off(ui::shared(answer)).text_color(color));
     }
     let notification = match &work.item.body {
@@ -295,12 +298,12 @@ struct Tone {
 
 fn tone(work: &Work) -> Tone {
     if let ItemBody::Error(error) = &work.item.body {
-        let color = if error.failure.is_usage_limit() { theme::WARNING } else { theme::ERROR };
+        let color = if error.failure.is_usage_limit() { theme().warning } else { theme().error };
         return Tone { icon: color, label: color };
     }
     Tone {
-        icon: if work.failed { theme::FAILED } else { ICON },
-        label: if work.is_tool() { theme::MUTED } else { fade(theme::FOREGROUND, 0.8) },
+        icon: if work.failed { theme().failed } else { icon_color() },
+        label: if work.is_tool() { theme().muted } else { fade(theme().foreground, 0.8) },
     }
 }
 
@@ -344,24 +347,24 @@ pub(super) fn step_icon(symbol: StepIcon, color: Hsla) -> impl IntoElement {
 /// Where an image is or will be.
 pub(super) fn frame((width, height): (f32, f32)) -> Div {
     let frame = div().relative().flex().flex_none().items_center().justify_center();
-    frame.w(px(width)).h(px(height)).rounded(px(8.)).bg(theme::FRAME)
+    frame.w(px(width)).h(px(height)).rounded(px(theme().round(8.))).bg(theme().frame)
 }
 
 /// The line around an image.
 pub(super) fn edge() -> Div {
-    div().absolute().inset_0().rounded(px(8.)).border_1().border_color(fade(theme::BORDER, 0.4))
+    div().absolute().inset_0().rounded(px(theme().round(8.))).border_1().border_color(fade(theme().border, 0.4))
 }
 
 /// Says that an image is not there.
 pub(super) fn missing(name: &str) -> Div {
-    let label = small(missing_image(name), theme::MUTED).flex_shrink_1().min_w_0().truncate();
+    let label = small(missing_image(name), theme().muted).flex_shrink_1().min_w_0().truncate();
     div()
         .flex()
         .items_center()
         .max_w_full()
         .p(px(8.))
         .gap(px(6.))
-        .child(icon(Icon::TriangleAlert, 14., theme::MUTED))
+        .child(icon(Icon::TriangleAlert, 14., theme().muted))
         .child(label)
 }
 

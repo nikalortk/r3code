@@ -21,8 +21,10 @@ pulldown-cmark = { version = "0.13", default-features = false }
 regex-lite = "0.1"
 resvg = { version = "0.49", default-features = false, features = ["memmap-fonts", "raster-images", "system-fonts", "text"] }
 rustc-hash = "2"
+rustix = { version = "1", features = ["event", "fs"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+svgtypes = "0.16"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "process", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }

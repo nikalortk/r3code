@@ -11,16 +11,29 @@ use r3code_core::{
     model::{Project, ProjectIcon, PullRequest, PullRequestState},
     raster::{Fit, Space},
     sidebar::{Monogram, Status},
+    theme::css::Part,
 };
 
 use crate::{
     assets::{Icon, Mark, icon, mark},
     images::{Images, Loaded, Picture},
-    theme::{self, Fonts, fade, hex},
+    theme::{CLAUDE, Fonts, fade, hex, styled, theme},
 };
 
 /// A square button that only shows an icon.
 pub fn icon_button(id: impl Into<ElementId>, symbol: Icon, side: f32, size: f32, color: Hsla) -> Stateful<Div> {
+    icon_button_on(id, symbol, side, size, color, theme().accent)
+}
+
+/// The same on something that has another color for the button that the pointer is on.
+pub fn icon_button_on(
+    id: impl Into<ElementId>,
+    symbol: Icon,
+    side: f32,
+    size: f32,
+    color: Hsla,
+    hover: Hsla,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -28,8 +41,8 @@ pub fn icon_button(id: impl Into<ElementId>, symbol: Icon, side: f32, size: f32,
         .items_center()
         .justify_center()
         .size(px(side))
-        .rounded(px(8.))
-        .hover(|style| style.bg(fade(theme::WHITE, 0.04)))
+        .rounded(px(theme().corner(Part::Button, 8.)))
+        .hover(move |style| style.bg(hover))
         .child(icon(symbol, size, color))
 }
 
@@ -67,7 +80,11 @@ pub fn project_icon(
     }
     let side = (size * window.scale_factor()).round() as u32;
     let show = |picture: Picture| {
-        img(picture.image).size(px(size)).rounded(px(size / 4.)).object_fit(ObjectFit::Contain).grayscale(is_gray)
+        img(picture.image)
+            .size(px(size))
+            .rounded(px(theme().fixed(size / 4.)))
+            .object_fit(ObjectFit::Contain)
+            .grayscale(is_gray)
     };
     let monogram = |cx: &mut App| {
         let monogram = Monogram::of(project);
@@ -78,7 +95,7 @@ pub fn project_icon(
         {
             Loaded::Ready(picture) => div().child(show(picture)),
             _ if is_gray => div(),
-            _ => div().size_full().rounded(px(size / 4.)).bg(fade(color, 0.14)),
+            _ => div().size_full().rounded(px(theme().fixed(size / 4.))).bg(fade(color, 0.14)),
         }
     };
     if project.project_icon.is_some() {
@@ -97,50 +114,53 @@ pub fn project_icon(
 /// Letters on a tile. They are stretched to fill it, which only drawings can do.
 fn draw_monogram(monogram: &Monogram, font: &str) -> String {
     let color = project_color(monogram.color);
+    let corner = theme().fixed(4.);
     let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
     let width = if monogram.text.chars().count() == 1 { 6 } else { 12 };
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="4" fill="#{color:06x}" fill-opacity=".14"/><text x="8" y="10.8" text-anchor="middle" fill="#{color:06x}" font-family="{}, monospace" font-size="8.25" font-weight="700" textLength="{width}" lengthAdjust="spacingAndGlyphs">{}</text></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" rx="{corner}" fill="#{color:06x}" fill-opacity=".14"/><text x="8" y="10.8" text-anchor="middle" fill="#{color:06x}" font-family="{}, monospace" font-size="8.25" font-weight="700" textLength="{width}" lengthAdjust="spacingAndGlyphs">{}</text></svg>"##,
         escape(font),
         escape(&monogram.text),
     )
 }
 
-/// Tailwind's 400 shades, which T3 Code offers for projects.
+/// The colors that T3 Code offers for projects: Tailwind's 600 shades on light, and its 400 shades
+/// on dark.
 fn project_color(name: &str) -> u32 {
-    match name {
-        "red" => 0xff6467,
-        "orange" => 0xff8904,
-        "amber" => 0xffb900,
-        "yellow" => 0xfdc700,
-        "lime" => 0x9ae600,
-        "green" => 0x05df72,
-        "emerald" => 0x00d492,
-        "teal" => 0x00d5be,
-        "cyan" => 0x00d3f2,
-        "sky" => 0x00bcff,
-        "blue" => 0x51a2ff,
-        "indigo" => 0x7c86ff,
-        "violet" => 0xa684ff,
-        "purple" => 0xc27aff,
-        "fuchsia" => 0xed6aff,
-        "pink" => 0xfb64b6,
-        "rose" => 0xff637e,
-        _ => 0x99a1af,
-    }
+    let (light, dark) = match name {
+        "red" => (0xe7000b, 0xff6467),
+        "orange" => (0xf54900, 0xff8904),
+        "amber" => (0xe17100, 0xffb900),
+        "yellow" => (0xd08700, 0xfdc700),
+        "lime" => (0x5ea500, 0x9ae600),
+        "green" => (0x00a63e, 0x05df72),
+        "emerald" => (0x009966, 0x00d492),
+        "teal" => (0x009689, 0x00d5be),
+        "cyan" => (0x0092b8, 0x00d3f2),
+        "sky" => (0x0084d1, 0x00bcff),
+        "blue" => (0x155dfc, 0x51a2ff),
+        "indigo" => (0x4f39f6, 0x7c86ff),
+        "violet" => (0x7f22fe, 0xa684ff),
+        "purple" => (0x9810fa, 0xc27aff),
+        "fuchsia" => (0xc800de, 0xed6aff),
+        "pink" => (0xe60076, 0xfb64b6),
+        "rose" => (0xec003f, 0xff637e),
+        _ => (0x4a5565, 0x99a1af),
+    };
+    if theme().is_dark { dark } else { light }
 }
 
 /// The logo of whoever provides the model.
 pub fn provider_icon(instance: Option<&str>, size: f32) -> impl IntoElement {
     let instance = instance.unwrap_or_default().to_ascii_lowercase();
     if instance.contains("codex") || instance.contains("openai") {
-        mark(Mark::OpenAi, size, theme::FOREGROUND)
+        mark(Mark::OpenAi, size, theme().foreground)
     } else if instance.contains("opencode") {
-        mark(Mark::OpenCode, size, theme::FOREGROUND)
+        mark(Mark::OpenCode, size, theme().foreground)
     } else if instance.contains("claude") {
-        mark(Mark::Claude, size, theme::CLAUDE)
+        mark(Mark::Claude, size, hex(CLAUDE))
     } else {
-        icon(Icon::Bot, size, theme::MUTED)
+        icon(Icon::Bot, size, theme().muted)
     }
 }
 
@@ -148,11 +168,11 @@ pub fn provider_icon(instance: Option<&str>, size: f32) -> impl IntoElement {
 pub fn pull_request_look(pull_request: &PullRequest) -> (Icon, Hsla) {
     let snapshot = pull_request.snapshot.as_ref();
     match snapshot.map(|snapshot| (snapshot.state, snapshot.is_draft)) {
-        Some((PullRequestState::Merged, _)) => (Icon::GitMerge, fade(theme::VIOLET, 0.9)),
-        Some((PullRequestState::Closed, _)) => (Icon::PullRequestClosed, fade(theme::RED, 0.9)),
-        Some((_, true)) => (Icon::PullRequestDraft, theme::MUTED),
-        Some((PullRequestState::Open, false)) => (Icon::PullRequest, fade(theme::EMERALD, 0.9)),
-        _ => (Icon::PullRequest, theme::MUTED),
+        Some((PullRequestState::Merged, _)) => (Icon::GitMerge, theme().pull_request_merged),
+        Some((PullRequestState::Closed, _)) => (Icon::PullRequestClosed, theme().pull_request_closed),
+        Some((_, true)) => (Icon::PullRequestDraft, theme().muted),
+        Some((PullRequestState::Open, false)) => (Icon::PullRequest, theme().pull_request_open),
+        _ => (Icon::PullRequest, theme().muted),
     }
 }
 
@@ -160,16 +180,16 @@ pub fn pull_request_look(pull_request: &PullRequest) -> (Icon, Hsla) {
 pub fn status_look(status: Status) -> (Hsla, Svg) {
     let filled = |color, symbol| (color, mark(symbol, 14., color));
     match status {
-        Status::Working(_) | Status::SettingUp => (theme::LINK, icon(Icon::CircleDashed, 14., theme::LINK)),
-        Status::Waiting(_) => (theme::MUTED, icon(Icon::CircleDotDashed, 14., theme::MUTED)),
-        Status::Approval => filled(theme::WARNING, Mark::StatusShield),
-        Status::Input => filled(theme::INDIGO, Mark::StatusHelp),
-        Status::Action => filled(theme::INDIGO, Mark::StatusUserAlert),
-        Status::GuestRequest => filled(theme::VIOLET, Mark::StatusUser),
-        Status::Limited => filled(theme::WARNING, Mark::StatusAlert),
-        Status::Failed => filled(theme::ERROR, Mark::StatusAlert),
-        Status::Woke => filled(theme::LINK, Mark::StatusAlarm),
-        Status::Done => filled(theme::SUCCESS, Mark::StatusCheck),
+        Status::Working(_) | Status::SettingUp => (theme().link, icon(Icon::CircleDashed, 14., theme().link)),
+        Status::Waiting(_) => (theme().muted, icon(Icon::CircleDotDashed, 14., theme().muted)),
+        Status::Approval => filled(theme().warning, Mark::StatusShield),
+        Status::Input => filled(theme().question, Mark::StatusHelp),
+        Status::Action => filled(theme().question, Mark::StatusUserAlert),
+        Status::GuestRequest => filled(theme().guest, Mark::StatusUser),
+        Status::Limited => filled(theme().warning, Mark::StatusAlert),
+        Status::Failed => filled(theme().error, Mark::StatusAlert),
+        Status::Woke => filled(theme().link, Mark::StatusAlarm),
+        Status::Done => filled(theme().success, Mark::StatusCheck),
     }
 }
 
@@ -194,22 +214,20 @@ pub fn shared(text: &Arc<str>) -> SharedString {
 
 /// A small button with a word on it.
 pub fn outline_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
-    div()
+    styled(div().border_color(theme().button_edge).bg(theme().button), Part::Button)
         .id(id)
         .flex()
         .flex_none()
         .items_center()
         .h(px(24.))
         .px(px(7.))
-        .rounded(px(8.))
+        .rounded(px(theme().corner(Part::Button, 8.)))
         .border_1()
-        .border_color(fade(theme::WHITE, 0.11))
-        .bg(fade(theme::WHITE, 0.03))
-        .hover(|style| style.bg(fade(theme::WHITE, 0.06)))
+        .hover(|style| style.bg(theme().button_hover))
         .text_size(px(12.))
         .line_height(px(16.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::FOREGROUND)
+        .text_color(theme().foreground)
         .child(label)
 }
 

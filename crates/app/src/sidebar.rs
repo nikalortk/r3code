@@ -3,9 +3,9 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Task,
-    Window, div, img, prelude::FluentBuilder, px,
+    AnyElement, App, BoxShadow, Context, Div, ElementId, Entity, EventEmitter, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Task, Window, div, img, point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     model::{Environment, Id, Project, ThreadShell},
@@ -14,6 +14,7 @@ use r3code_core::{
         SETTLED_FIRST_PAGE, SETTLED_PAGE, Sidebar, Status, Visits, shown_pull_request, shown_time, until_wake,
         working_duration,
     },
+    theme::css::Part,
     time::{Ts, compact_relative},
 };
 
@@ -22,7 +23,7 @@ use rustc_hash::FxHashSet;
 use crate::{
     assets::{Icon, icon},
     images::{Images, Picture},
-    theme::{self, fade},
+    theme::{WHITE, fade, styled, theme},
     ui,
 };
 
@@ -155,9 +156,10 @@ impl SidebarView {
         &self.visits
     }
 
-    pub fn set_art(&mut self, art: Art, cx: &mut Context<Self>) {
-        self.art = art;
+    /// Returns the art that is no longer needed.
+    pub fn set_art(&mut self, art: Art, cx: &mut Context<Self>) -> Art {
         cx.notify();
+        std::mem::replace(&mut self.art, art)
     }
 
     /// Times change by the minute, except the seconds of work that just began.
@@ -199,7 +201,7 @@ impl SidebarView {
                     .h(px(16.))
                     .text_size(px(12.))
                     .line_height(px(16.))
-                    .text_color(theme::SIDEBAR_LABEL)
+                    .text_color(theme().sidebar_label)
                     .child(pen())
                     .children(icon)
                     .children(draft.project.as_ref().map(|project| ui::cut_off(ui::shared(&project.title)))),
@@ -210,7 +212,7 @@ impl SidebarView {
                     .h(px(20.))
                     .text_size(px(14.))
                     .line_height(px(20.))
-                    .text_color(fade(theme::FOREGROUND, 0.9))
+                    .text_color(fade(theme().foreground, 0.9))
                     .truncate()
                     .child(draft.text.clone()),
             )
@@ -232,7 +234,7 @@ impl SidebarView {
             Some(status) => status_label(status, now).into_any_element(),
             None => time_label(thread, now).into_any_element(),
         };
-        let title_color = if recedes { fade(theme::SIDEBAR_FOREGROUND, 0.75) } else { theme::SIDEBAR_FOREGROUND };
+        let title_color = if recedes { fade(theme().sidebar_text, 0.75) } else { theme().sidebar_text };
         let first_line = div()
             .flex()
             .items_center()
@@ -240,7 +242,7 @@ impl SidebarView {
             .h(px(16.))
             .text_size(px(12.))
             .line_height(px(16.))
-            .text_color(theme::SIDEBAR_LABEL)
+            .text_color(theme().sidebar_label)
             .when(self.is_unsent(thread), |line| line.child(pen()))
             .when_some(project, |line, project| {
                 line.child(ui::project_icon(&project, 16., false, &self.images, window, cx))
@@ -269,8 +271,8 @@ impl SidebarView {
             .h(px(16.))
             .text_size(px(12.))
             .line_height(px(16.))
-            .text_color(theme::SIDEBAR_LABEL)
-            .child(icon(ui::machine_icon(machine), 14., theme::MUTED))
+            .text_color(theme().sidebar_label)
+            .child(icon(ui::machine_icon(machine), 14., theme().sidebar_muted))
             .child(ui::cut_off(label).flex_1())
             .when_some(pull_request, ParentElement::child)
             .child(
@@ -319,7 +321,7 @@ impl SidebarView {
     ) -> AnyElement {
         let is_open = self.is_open(thread);
         let project = self.project_of(thread).cloned();
-        let title_color = if is_open { theme::SIDEBAR_FOREGROUND } else { theme::SIDEBAR_LABEL };
+        let title_color = if is_open { theme().sidebar_text } else { theme().sidebar_label };
         self.row(thread, 36., is_open, cx)
             .flex_row()
             .items_center()
@@ -359,15 +361,15 @@ impl SidebarView {
             .pl(px(8.))
             .pr(px(8.))
             .gap(px(8.))
-            .rounded(px(6.))
+            .rounded(px(theme().round(6.)))
             .text_size(px(12.))
             .line_height(px(16.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::MUTED)
-            .hover(|style| style.text_color(theme::SIDEBAR_FOREGROUND))
+            .text_color(theme().sidebar_muted)
+            .hover(|style| style.text_color(theme().sidebar_text))
             .child(div().flex_1().child(label))
             .child(SharedString::from(count.to_string()))
-            .child(icon(chevron, 12., theme::MUTED))
+            .child(icon(chevron, 12., theme().sidebar_muted))
     }
 
     fn list(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -375,8 +377,7 @@ impl SidebarView {
         let Sidebar { cards, working, snoozed, settled } = &self.sections;
         let mut rows = Vec::with_capacity(cards.len() + self.settled_shown + 8);
         let draft = self.draft.as_ref().map(|draft| {
-            let line =
-                div().absolute().top(px(87.)).left(px(10.)).right(px(10.)).h(px(1.)).bg(fade(theme::WHITE, 0.047));
+            let line = div().absolute().top(px(87.)).left(px(10.)).right(px(10.)).h(px(1.)).bg(theme().sidebar_divider);
             div().relative().flex_none().h(px(96.)).child(self.draft_card(draft, window, cx)).child(line)
         });
         for thread in cards {
@@ -452,12 +453,12 @@ impl SidebarView {
             .h(px(36.))
             .pl(px(12.))
             .gap(px(12.))
-            .rounded(px(6.))
+            .rounded(px(theme().round(6.)))
             .text_size(px(12.))
             .line_height(px(16.))
-            .text_color(theme::SIDEBAR_LABEL)
-            .hover(|style| style.bg(fade(theme::SIDEBAR_FOREGROUND, 0.08)))
-            .child(icon(Icon::ChevronDown, 12., theme::SIDEBAR_LABEL))
+            .text_color(theme().sidebar_label)
+            .hover(|style| style.bg(theme().row_hover))
+            .child(icon(Icon::ChevronDown, 12., theme().sidebar_label))
             .child(SharedString::from(format!("Show {count} more")))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.settled_shown += SETTLED_PAGE;
@@ -468,21 +469,32 @@ impl SidebarView {
 
 /// What a row is on. `is_unsent` is for what the user wrote and did not send.
 fn card_surface(id: impl Into<ElementId>, height: f32, is_open: bool, is_unsent: bool) -> Stateful<Div> {
-    let color = if is_unsent { theme::WARNING } else { theme::SIDEBAR_FOREGROUND };
-    div()
+    let hover = if is_unsent { fade(theme().unsent, 0.08) } else { theme().row_hover };
+    styled(div(), Part::ThreadRow)
         .id(id)
+        .relative()
         .flex()
         .flex_col()
         .flex_none()
         .h(px(height))
-        .rounded(px(6.))
-        .when(is_unsent, |row| row.bg(fade(color, 0.04)))
-        .when(is_open, |row| row.bg(fade(theme::SIDEBAR_FOREGROUND, 0.11)))
-        .when(!is_open, |row| row.hover(|style| style.bg(fade(color, 0.08))))
+        .rounded(px(theme().corner(Part::ThreadRow, 6.)))
+        .when(is_unsent, |row| row.bg(fade(theme().unsent, 0.04)))
+        .when(is_open, |row| {
+            row.bg(theme().row_open).when(theme().row_edge.a > 0., |row| {
+                row.shadow(vec![BoxShadow {
+                    color: theme().row_edge,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                    inset: true,
+                }])
+            })
+        })
+        .when(!is_open, |row| row.hover(move |style| style.bg(hover)))
 }
 
 fn pen() -> impl IntoElement {
-    icon(Icon::SquarePen, 12., theme::WARNING)
+    icon(Icon::SquarePen, 12., theme().warning)
 }
 
 /// Cards stand further apart than the lines of the shelves.
@@ -497,7 +509,7 @@ fn time_label(thread: &ThreadShell, now: Ts) -> Div {
         .flex_none()
         .text_size(px(12.))
         .line_height(px(16.))
-        .text_color(theme::SIDEBAR_LABEL)
+        .text_color(theme().sidebar_label)
         .child(SharedString::from(compact_relative(shown_time(thread), now)))
 }
 
@@ -510,8 +522,8 @@ fn wake_label(thread: &ThreadShell, now: Ts) -> Div {
         .gap(px(4.))
         .text_size(px(12.))
         .line_height(px(16.))
-        .text_color(theme::LINK)
-        .child(icon(Icon::AlarmClock, 12., theme::LINK))
+        .text_color(theme().link)
+        .child(icon(Icon::AlarmClock, 12., theme().link))
         .children(thread.snoozed_until.map(|until| SharedString::from(until_wake(until, now))))
 }
 
@@ -550,14 +562,12 @@ impl Render for SidebarView {
             (0..tiles)
                 .map(|tile| img(grain.image.clone()).absolute().top(px(tile as f32 * GRAIN)).left_0().size(px(GRAIN)))
         });
-        div()
+        let base = div().border_r_1().border_color(theme().sidebar_edge).bg(theme().sidebar);
+        styled(base.text_color(theme().sidebar_text), Part::Sidebar)
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .border_r_1()
-            .border_color(theme::BORDER)
-            .bg(theme::BACKGROUND)
             .overflow_hidden()
             .children(grain)
             .when_some(forge, ParentElement::child)
@@ -569,7 +579,9 @@ impl Render for SidebarView {
 }
 
 fn title_bar(logo: Option<&Picture>) -> impl IntoElement {
-    let bright = theme::SIDEBAR_FOREGROUND;
+    let bright = theme().sidebar_title;
+    let hover = if theme().has_artwork { fade(WHITE, 0.1) } else { theme().accent };
+    let button = |id, symbol, size, color| ui::icon_button_on(id, symbol, 28., size, color, hover);
     div()
         .flex()
         .flex_none()
@@ -577,7 +589,7 @@ fn title_bar(logo: Option<&Picture>) -> impl IntoElement {
         .h(px(52.))
         .pl(px(10.))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-        .child(ui::icon_button("toggle-sidebar", Icon::PanelLeftClose, 28., 16., bright))
+        .child(button("toggle-sidebar", Icon::PanelLeftClose, 16., bright))
         .child(
             div()
                 .relative()
@@ -589,10 +601,15 @@ fn title_bar(logo: Option<&Picture>) -> impl IntoElement {
                 .children(logo.map(|logo| img(logo.image.clone()).size_full())),
         )
         .child(
-            div().ml(px(4.)).text_size(px(14.)).line_height(px(20.)).text_color(fade(theme::WHITE, 0.7)).child("Code"),
+            div()
+                .ml(px(4.))
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(theme().sidebar_title_muted)
+                .child("Code"),
         )
-        .child(ui::icon_button("back", Icon::ArrowLeft, 28., 14., bright).ml(px(4.)))
-        .child(ui::icon_button("forward", Icon::ArrowRight, 28., 14., fade(bright, 0.55)))
+        .child(button("back", Icon::ArrowLeft, 14., bright).ml(px(4.)))
+        .child(button("forward", Icon::ArrowRight, 14., fade(bright, 0.55)))
 }
 
 fn search_row(window: &Window, cx: &Context<SidebarView>) -> impl IntoElement + use<> {
@@ -613,24 +630,24 @@ fn search_row(window: &Window, cx: &Context<SidebarView>) -> impl IntoElement + 
                 .h(px(32.))
                 .pl(px(8.))
                 .gap(px(8.))
-                .rounded(px(8.))
+                .rounded(px(theme().round(8.)))
                 .text_size(px(14.))
                 .line_height(px(20.))
-                .text_color(theme::MUTED)
-                .hover(|style| style.bg(fade(theme::SIDEBAR_FOREGROUND, 0.08)))
-                .child(icon(Icon::Search, 16., theme::MUTED))
+                .text_color(theme().sidebar_muted)
+                .hover(|style| style.bg(theme().row_hover))
+                .child(icon(Icon::Search, 16., theme().sidebar_muted))
                 .child("Search"),
         )
-        .child(ui::icon_button("filter", Icon::ListFilter, 28., 16., theme::MUTED).ml(px(4.)))
+        .child(ui::icon_button("filter", Icon::ListFilter, 28., 16., theme().sidebar_muted).ml(px(4.)))
         .child(
-            ui::icon_button("new-thread", Icon::SquarePen, 28., 16., theme::MUTED)
+            ui::icon_button("new-thread", Icon::SquarePen, 28., 16., theme().sidebar_muted)
                 .cursor_pointer()
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewThread))),
         )
 }
 
 fn footer() -> impl IntoElement {
-    let button = |id, symbol| ui::icon_button(id, symbol, 32., 16., theme::SIDEBAR_ICON).flex_shrink(1.).min_w_0();
+    let button = |id, symbol| ui::icon_button(id, symbol, 32., 16., theme().sidebar_icon).flex_shrink(1.).min_w_0();
     div()
         .flex()
         .flex_none()
@@ -645,10 +662,18 @@ fn footer() -> impl IntoElement {
         .child(button("whats-new", Icon::Gift))
         .child(div().flex_1())
         .child(
-            ui::icon_button("update", Icon::Download, 32., 16., theme::SIDEBAR_FOREGROUND)
+            ui::icon_button("update", Icon::Download, 32., 16., theme().sidebar_text)
                 .relative()
-                .rounded_full()
-                .bg(fade(theme::WHITE, 0.03))
-                .child(div().absolute().top(px(6.)).right(px(6.)).size(px(6.)).rounded_full().bg(theme::WHITE)),
+                .rounded(px(theme().circle(32.)))
+                .bg(theme().sidebar_button)
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(6.))
+                        .size(px(6.))
+                        .rounded(px(theme().circle(6.)))
+                        .bg(theme().sidebar_text),
+                ),
         )
 }

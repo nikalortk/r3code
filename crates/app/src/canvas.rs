@@ -20,7 +20,7 @@ use crate::{
     assets::Symbol,
     images::Picture,
     text,
-    theme::{self, Fonts, hex},
+    theme::{Fonts, theme},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -319,7 +319,7 @@ fn paint_dots(origin: Point<Pixels>, width: f32, window: &mut Window) {
     let count = (width / PITCH).round().max(1.) as usize;
     for index in 0..count {
         let dot = origin + point(px(index as f32 * PITCH + (PITCH - DOT) / 2.), px(-DOT));
-        window.paint_quad(fill(Bounds::new(dot, size(px(DOT), px(DOT))), theme::LINK).corner_radii(px(DOT / 2.)));
+        window.paint_quad(fill(Bounds::new(dot, size(px(DOT), px(DOT))), theme().link).corner_radii(px(DOT / 2.)));
     }
 }
 
@@ -390,12 +390,12 @@ impl CodeLines {
                 }
                 (Ink::Language(_), Some(colored)) => {
                     let first = colored.tokens.partition_point(|token| token.end <= line.start);
-                    colored.tokens[first..].iter().any(|token| !add(token.end, hex(token.color)))
+                    colored.tokens[first..].iter().any(|token| !add(token.end, theme().syntax(token.kind)))
                 }
                 (Ink::Language(_), None) => false,
             };
             if !is_covered {
-                add(line.end, hex(PLAIN));
+                add(line.end, theme().syntax(PLAIN));
             }
             let text = SharedString::new(&self.code[line.clone()]);
             let shaped = window.text_system().shape_line(text, px(self.size), &runs, None);
