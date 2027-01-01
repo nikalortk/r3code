@@ -21,6 +21,8 @@ Drag over the text of a thread to select it, across as many messages as you like
 
 Click a picture in a reply or among an agent's steps to open it. Click it again to zoom in, or use Ctrl and the wheel, and drag it around. The arrow keys go to the next one, and Escape closes it. The button next to the cross adds it to your prompt.
 
+The filter next to the search limits the list to a project. Click one with Shift to add it to others, or to take it out again, and use the pin to keep a project at the top. Clones of a repository count as one project, on whatever computer they are. If you [paired other computers](#other-computers), you can also choose whose threads show. The arrow keys, Enter and Ctrl+Shift+P do the same as the mouse. R3 Code remembers the filter for its next start.
+
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
 
 The arrows next to the logo go back to what was open before, and forward again. So do Ctrl+[ and Ctrl+], and the thumb buttons of a mouse.
@@ -44,6 +46,18 @@ On its first start, R3 Code asks T3 Code for a session that can read and send pr
 | `T3CODE_HOME` | T3 Code's folder, if it isn't `~/.t3` |
 | `R3CODE_SERVER_URL` | Another server, such as `http://192.168.1.20:3773`. It needs a token, too. |
 | `R3CODE_TOKEN` | The token of a T3 Code session, instead of asking for one |
+
+### Other computers
+
+R3 Code can show the threads of T3 Code on other computers next to yours. T3 Code has to accept connections from your network there, as it does with `t3 serve --lan`. Then run `t3 pair` on that computer, and give R3 Code the link that it prints:
+
+```sh
+cargo run --release -- pair "http://192.168.1.20:3773/pair#token=…"
+```
+
+From its next start on, R3 Code connects to that computer, too. A link works only once, and `t3 auth session list` on the other computer shows the session that it was traded for. R3 Code keeps it in `~/.config/r3code/environments`. Delete the computer's file there to disconnect it.
+
+Each computer has to be paired with R3 Code itself, even if T3 Code already knows it: T3 Code encrypts the access it has, and R3 Code doesn't touch that. Only `http://` addresses work so far, so the other computer has to be in the same network or VPN. The connection isn't encrypted by itself.
 
 ## Themes
 

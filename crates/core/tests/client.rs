@@ -5,8 +5,8 @@ use std::{io::Cursor, time::Duration};
 use futures_util::{SinkExt, StreamExt};
 use r3code_core::{
     attachment::File,
-    client::{Asset, Client, Command, Connection, ImageRequest, Options, Update, Updates},
-    model::ModelSelection,
+    client::{Asset, Client, Command, Connection, ImageRequest, Options, Update},
+    model::{Host, ModelSelection},
     prompt::{Prompt, Target, Workspace},
     raster::{Fit, Space},
     timeline::rows::{Kind, Open},
@@ -110,6 +110,7 @@ async fn serve(mut stream: TcpStream, requests: mpsc::UnboundedSender<Value>) {
             Some("attachments.createUploadUrl") => {
                 json!({ "attachmentId": "stored", "relativeUrl": "/api/attachments/upload/token", "expiresAt": AT })
             }
+            Some("projects.mutate") => json!({ "sequence": 5 }),
             Some("orchestration.launchThread") => json!({ "threadId": request["payload"]["threadId"] }),
             _ => continue,
         };
@@ -129,12 +130,12 @@ async fn serve(mut stream: TcpStream, requests: mpsc::UnboundedSender<Value>) {
     }
 }
 
-async fn next(updates: &mut Updates) -> Update {
-    timeout(Duration::from_secs(10), updates.next()).await.expect("no update in time").unwrap()
+async fn next(updates: &mut mpsc::UnboundedReceiver<Update>) -> Update {
+    timeout(Duration::from_secs(10), updates.recv()).await.expect("no update in time").unwrap()
 }
 
 /// Waits until the thread shows these replies. Each belongs to its own turn, or it would be folded.
-async fn shows(updates: &mut Updates, expected: &[&str]) {
+async fn shows(updates: &mut mpsc::UnboundedReceiver<Update>, expected: &[&str]) {
     loop {
         if let Update::Thread(thread) = next(updates).await {
             let rows = thread.timeline.rows(&Open::default());
@@ -150,7 +151,7 @@ async fn shows(updates: &mut Updates, expected: &[&str]) {
 }
 
 /// The next update that is not about the thread or the list of threads.
-async fn answer_to_request(updates: &mut Updates) -> Update {
+async fn answer_to_request(updates: &mut mpsc::UnboundedReceiver<Update>) -> Update {
     loop {
         match next(updates).await {
             Update::Thread(_) | Update::Shell(_) | Update::Models(_) => {}
@@ -160,7 +161,11 @@ async fn answer_to_request(updates: &mut Updates) -> Update {
 }
 
 /// A client of a new server, and the requests that arrive there.
-async fn start() -> (Client, Updates, mpsc::UnboundedReceiver<Value>) {
+async fn start() -> (Client, mpsc::UnboundedReceiver<Update>, mpsc::UnboundedReceiver<Value>) {
+    start_with(Options::default()).await
+}
+
+async fn start_with(options: Options) -> (Client, mpsc::UnboundedReceiver<Update>, mpsc::UnboundedReceiver<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = format!("http://{}", listener.local_addr().unwrap());
     let (sender, requests) = mpsc::unbounded_channel();
@@ -169,8 +174,7 @@ async fn start() -> (Client, Updates, mpsc::UnboundedReceiver<Value>) {
             tokio::spawn(serve(stream, sender.clone()));
         }
     });
-    let (client, updates) =
-        Client::start(Options { server: Some(server), token: Some("secret".into()), fake_models: false });
+    let (client, updates) = Client::start(Options { server: Some(server), token: Some("secret".into()), ..options });
     (client, updates, requests)
 }
 
@@ -216,7 +220,7 @@ async fn follows_a_thread_across_connections() {
     shows(&mut updates, &["Before", "Now"]).await;
 
     let space = Space { width: 10, height: 10, fit: Fit::Contain };
-    let image = ImageRequest { asset: Asset::Attachment { attachment_id: "image".into() }, space };
+    let image = ImageRequest { host: Host::LOCAL, asset: Asset::Attachment { attachment_id: "image".into() }, space };
     client.send(Command::LoadImage(image.clone()));
     let Update::Image(answered, Some(pixels)) = answer_to_request(&mut updates).await else { panic!("no image") };
     assert_eq!((answered, pixels.width, pixels.height, pixels.natural), (image, 10, 5, (40, 20)));
@@ -236,7 +240,7 @@ async fn follows_a_thread_across_connections() {
     assert!(matches!(answer_to_request(&mut updates).await, Update::Connection(Connection::Offline(_))));
     shows(&mut updates, &["Before", "Now", "After"]).await;
     drop(client);
-    while updates.next().await.is_some() {}
+    while updates.recv().await.is_some() {}
     let mut resumed = Vec::new();
     while let Ok(request) = requests.try_recv() {
         if request["tag"] == "orchestration.subscribeThread" {
@@ -244,4 +248,33 @@ async fn follows_a_thread_across_connections() {
         }
     }
     assert_eq!(resumed, [None, Some(3.into())]);
+}
+
+#[tokio::test]
+async fn pins_a_project() {
+    let (client, mut updates, mut requests) = start_with(Options { host: Host(2), ..Options::default() }).await;
+    client.send(Command::Pin { project: "p".into(), is_pinned: true });
+    let refused = next(&mut updates).await;
+    assert!(matches!(refused, Update::NotPinned(_)), "it can't wait for a connection: {refused:?}");
+    assert!(matches!(next(&mut updates).await, Update::Connection(Connection::Online(_))));
+    let Update::Shell(shell) = next(&mut updates).await else { panic!("no projects") };
+    assert_eq!((shell.projects[0].host, shell.threads[0].host), (Host(2), Host(2)));
+    client.send(Command::Pin { project: "p".into(), is_pinned: true });
+    let request = loop {
+        let request = timeout(Duration::from_secs(10), requests.recv()).await.unwrap().unwrap();
+        if request["tag"] == "projects.mutate" {
+            break request["payload"].clone();
+        }
+    };
+    assert_eq!((&request["type"], &request["projectId"]), (&"project.update".into(), &"p".into()));
+    assert_eq!(request["pinned"], true);
+}
+
+#[tokio::test]
+async fn a_token_only_goes_to_its_own_environment() {
+    let (_client, mut updates, mut requests) =
+        start_with(Options { environment: Some("another".into()), ..Options::default() }).await;
+    let Update::Connection(Connection::Offline(reason)) = next(&mut updates).await else { panic!("it connected") };
+    assert_eq!(reason, "Another T3 Code answers at this address");
+    assert!(requests.try_recv().is_err());
 }

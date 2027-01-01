@@ -281,8 +281,8 @@ impl ThreadView {
         }
         // What came for the version before shows until then.
         let earlier = known.and_then(|content| content.item.clone());
-        if let Some(thread) = item.thread_id.clone().or_else(|| self.thread.clone()) {
-            self.client.send(Command::LoadItem { thread, item: item.id.clone() });
+        if let Some(thread) = item.thread_id.clone().or_else(|| Some(self.thread.as_ref()?.id.clone())) {
+            self.clients.send(self.host(), Command::LoadItem { thread, item: item.id.clone() });
         }
         let content = Content { of: item.clone(), item: earlier.clone(), is_loading: true };
         self.contents.insert(item.id.clone(), content);
@@ -416,8 +416,11 @@ impl ThreadView {
         let space = space((composer::WIDTH, MAX_IMAGE), Fit::Contain, window);
         let most = (self.width - 40., MAX_IMAGE);
         let asset = self.viewed_asset(image);
-        let loaded =
-            if image.pending { Loaded::Pending } else { self.picture(&row.id, ImageRequest { asset, space }, cx) };
+        let loaded = if image.pending {
+            Loaded::Pending
+        } else {
+            self.picture(&row.id, ImageRequest { host: self.host(), asset, space }, cx)
+        };
         let known = image.dimensions.map(|dimensions| fit((dimensions.width, dimensions.height), most));
         match loaded {
             Loaded::Ready(picture) => frame(fit(picture.natural, most))

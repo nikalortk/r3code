@@ -11,9 +11,10 @@ use gpui::{
     Window, actions, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
-    client::{Changes, Checkout, Client, Command, Connection, Update, Updates},
+    client::{Changes, Checkout, Clients, Command, Connection, Update, Updates},
+    groups::{Filter, Known, Listed},
     history::{Direction, History},
-    model::{Environment, Id, ModelSelection, Project, ThreadShell},
+    model::{Environment, Host, Key, ModelSelection, Project, ThreadShell},
     models::Models,
     preferences::Preferences,
     raster,
@@ -23,13 +24,14 @@ use r3code_core::{
 };
 use rustc_hash::FxHashMap;
 
-use self::drafts::Draft;
+use self::drafts::{Draft, Problem};
 use crate::{
     art::Artwork,
     assets::{Icon, icon},
     composer::{self, Action, Content, Model, OnPress, Press, Tone, composer},
     details,
     editor::{Copy, Cut, Editor, EditorEvent, Paste, SelectAll},
+    filter_menu::{FilterEvent, FilterMenu},
     header::{self, header},
     images::{Images, Picture},
     landing::{Place, landing},
@@ -37,7 +39,7 @@ use crate::{
     menu::{Choice, Menu},
     model_picker::{self, Chosen, ModelPicker},
     project_picker::{Picked, ProjectPicker},
-    sidebar::{self, DraftCard, SidebarEvent, SidebarView},
+    sidebar::{self, DraftCard, Limit, SidebarEvent, SidebarView},
     theme::{Fonts, fade, theme},
     thread::{COMPOSER_MARGIN, MenuRequest, Selecting, ThreadView},
     ui,
@@ -85,10 +87,26 @@ enum Overlay {
     Projects(Entity<ProjectPicker>),
     Models(Entity<ModelPicker>),
     Menu(Entity<Menu>),
+    Filter(Entity<FilterMenu>),
+}
+
+/// What an environment has told so far.
+#[derive(Default)]
+struct Told {
+    environment: Option<Arc<Environment>>,
+    shell: Arc<Shell>,
+    models: Arc<Models>,
+    offline: Option<Offline>,
+    /// What new threads can start from, by the project's folder.
+    checkouts: FxHashMap<Arc<str>, Checkout>,
+    /// What changed in the folders of the threads that were open so far.
+    changes: FxHashMap<Arc<str>, Changes>,
 }
 
 pub struct Root {
-    client: Client,
+    clients: Clients,
+    /// By the places of their hosts.
+    told: Vec<Told>,
     images: Entity<Images>,
     sidebar: Entity<SidebarView>,
     preferences: Preferences,
@@ -96,33 +114,29 @@ pub struct Root {
     overlay: Option<Overlay>,
     /// Whether files are being dragged over the page.
     awaits_drop: bool,
-    shell: Arc<Shell>,
-    environment: Option<Arc<Environment>>,
-    models: Arc<Models>,
-    offline: Option<Offline>,
+    listed: Arc<Listed>,
     /// The open thread. Without one, there is the page for a new thread.
-    open: Option<Id>,
+    open: Option<Key>,
+    /// A thread that the sidebar has to list, whatever the filter says.
+    reveals: Option<Key>,
     /// What was open so far.
-    history: History<Option<Id>>,
+    history: History<Option<Key>>,
     /// What is being written to each thread, and to the new one.
-    drafts: FxHashMap<Option<Id>, Draft>,
+    drafts: FxHashMap<Option<Key>, Draft>,
     /// The new thread gets the project and model of this one, unless the user picks others.
     example: Option<Arc<ThreadShell>>,
     /// The project that the user picked for the new thread.
-    new_project: Option<Id>,
+    new_project: Option<Key>,
     /// Whether the new thread will have no project, once the server has made room for it.
     awaits_scratch: bool,
-    /// The model of the last prompt that was sent.
-    last_model: Option<ModelSelection>,
-    /// What new threads can start from, by the project's folder.
-    checkouts: FxHashMap<Arc<str>, Checkout>,
+    /// The model of the last prompt that was sent, and where it was sent to.
+    last_model: Option<(Host, ModelSelection)>,
     /// The folder that was asked about last.
-    asked_checkout: Option<Arc<str>>,
+    asked_checkout: Option<(Host, Arc<str>)>,
     /// Whether to send the prompt as soon as everything it needs is here.
     is_eager: bool,
-    /// What changed in the folders of the threads that were open so far.
-    changes: FxHashMap<Arc<str>, Changes>,
     /// The folder whose changes were asked for last, and when the latest run in it had ended.
+    /// Another thread starts over.
     asked: Option<(Arc<str>, Option<Ts>)>,
     column: Column,
     look: Look,
@@ -135,20 +149,29 @@ pub struct Root {
 
 impl Root {
     pub fn new(
-        client: Client,
+        clients: Clients,
         mut updates: Updates,
-        open: Option<Id>,
+        open: Option<Key>,
         mut look: Look,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let images = cx.new(|_| Images::new(client.clone()));
+        let images = cx.new(|_| Images::new(clients.clone()));
         let sidebar = cx.new(|cx| SidebarView::new(images.clone(), cx));
-        let thread = cx.new(|cx| ThreadView::new(client.clone(), images.clone(), cx));
+        let thread = cx.new(|cx| ThreadView::new(clients.clone(), images.clone(), cx));
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
-            SidebarEvent::Open(id) => this.open(Some(id.clone()), window, cx),
+            SidebarEvent::Open(key) => this.open(Some(key.clone()), window, cx),
             SidebarEvent::OpenDraft => this.open(None, window, cx),
-            SidebarEvent::NewThread => this.pick_project(window, cx),
+            SidebarEvent::NewThread { asks } => this.start(*asks, window, cx),
+            SidebarEvent::Filter => this.open_filter(window, cx),
+            SidebarEvent::ShowAll(limit) => {
+                let mut filter = this.preferences.filter.clone();
+                match limit {
+                    Limit::Projects => filter.projects.clear(),
+                    Limit::Environments => filter.excluded_environments.clear(),
+                }
+                this.set_filter(filter, window, cx);
+            }
             SidebarEvent::Go(direction) => this.go(*direction, window, cx),
         })
         .detach();
@@ -196,28 +219,25 @@ impl Root {
             .detach();
         }
         let mut root = Self {
-            client,
+            told: clients.hosts().map(|_| Told::default()).collect(),
+            clients,
             images,
             sidebar,
             preferences: Preferences::load(),
             thread,
             overlay: None,
             awaits_drop: false,
-            shell: Arc::default(),
-            environment: None,
-            models: Arc::default(),
-            offline: None,
+            listed: Arc::default(),
             open: None,
+            reveals: None,
             history: History::new(open.clone()),
             drafts: FxHashMap::default(),
             example: None,
             new_project: None,
             awaits_scratch: false,
             last_model: None,
-            checkouts: FxHashMap::default(),
             asked_checkout: None,
             is_eager: false,
-            changes: FxHashMap::default(),
             asked: None,
             column: Column::default(),
             sky: None,
@@ -232,7 +252,7 @@ impl Root {
         cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = updates.next().await {
                 let handled = this.update_in(cx, |this, window, cx| {
-                    this.handle(first, window, cx);
+                    this.handle(first.0, first.1, window, cx);
                     this.handle_ready(&mut updates, window, cx);
                 });
                 if handled.is_err() {
@@ -246,76 +266,200 @@ impl Root {
 
     /// Everything that is ready shows in the same frame.
     fn handle_ready(&mut self, updates: &mut Updates, window: &mut Window, cx: &mut Context<Self>) {
-        while let Some(update) = updates.ready() {
-            self.handle(update, window, cx);
+        while let Some((host, update)) = updates.ready() {
+            self.handle(host, update, window, cx);
         }
     }
 
-    fn handle(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle(&mut self, host: Host, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        let is_here = host == self.host();
+        let told = &mut self.told[host.0];
         match update {
             Update::Connection(Connection::Online(environment)) => {
-                self.set_offline(None, cx);
-                self.sidebar.update(cx, |sidebar, cx| sidebar.set_environment(environment.clone(), cx));
-                self.environment = Some(environment);
+                told.environment = Some(environment);
+                self.set_offline(host, None, cx);
+                self.list(window, cx);
             }
-            Update::Connection(Connection::Offline(reason)) => self.set_offline(Some(reason.into()), cx),
+            Update::Connection(Connection::Offline(reason)) => self.set_offline(host, Some(reason.into()), cx),
             Update::Shell(shell) => {
-                self.sidebar.update(cx, |sidebar, cx| sidebar.set_shell(shell.clone(), window, cx));
-                self.shell = shell;
-                if self.example.is_none() {
-                    self.example = written_last(&self.shell).cloned();
+                let is_first = told.shell.projects.is_empty();
+                told.shell = shell;
+                self.list(window, cx);
+                // A computer that answers later can have the threads that the filter is about.
+                let is_listed = |thread: &Arc<ThreadShell>| self.listed.shown.thread(&thread.key()).is_some();
+                let is_untouched = self.drafts.get(&None).is_none_or(|draft| !draft.is_needed(cx));
+                if self.example.as_ref().is_none_or(|example| is_first && is_untouched && !is_listed(example)) {
+                    self.example = self.find_example();
                 }
                 self.follow_shell(cx);
-                self.follow_project();
+                self.follow_project(cx);
             }
-            Update::Thread(update) => self.thread.update(cx, |thread, cx| thread.update(update, cx)),
+            Update::Thread(update) => self.thread.update(cx, |thread, cx| thread.update(host, update, cx)),
             Update::Image(request, pixels) => {
                 self.images.update(cx, |images, cx| images.insert(request, pixels, window, cx));
             }
-            Update::File { asset, file } => self.add_loaded(&asset, &file, window, cx),
+            Update::File { asset, file } => self.add_loaded(host, &asset, &file, window, cx),
             Update::Changes { folder, changes } => {
                 match changes {
-                    Some(changes) => self.changes.insert(folder, changes),
-                    None => self.changes.remove(&folder),
+                    Some(changes) => told.changes.insert(folder, changes),
+                    None => told.changes.remove(&folder),
                 };
             }
             Update::Models(models) => {
-                if let Some(Overlay::Models(picker)) = &self.overlay {
+                if let Some(Overlay::Models(picker)) = self.overlay.as_ref().filter(|_| is_here) {
                     picker.update(cx, |picker, cx| picker.set_models(models.clone(), cx));
                 }
-                self.models = models;
+                told.models = models;
+                self.list(window, cx);
                 self.send_if_ready(window, cx);
             }
             Update::Uploaded { id, result } => self.uploaded(&id, result),
-            Update::Sent { prompt, result } => self.sent(&prompt, result, window, cx),
-            Update::Checkout { folder, checkout } => self.set_checkout(folder, checkout, window, cx),
+            Update::Sent { prompt, result } => self.sent(host, &prompt, result, window, cx),
+            Update::Checkout { folder, checkout } => self.set_checkout(host, folder, checkout, window, cx),
             Update::Scratch(project) => self.set_scratch(project, cx),
-            Update::Item { item, content, .. } => {
+            Update::NotPinned(reason) => {
+                let problem = Problem::new("The project's pin didn't change", reason);
+                self.complain(&self.open.clone(), problem, cx);
+            }
+            Update::Item { item, content, .. } if is_here => {
                 self.thread.update(cx, |thread, cx| thread.set_content(&item, content, cx))
             }
+            Update::Item { .. } => {}
         }
         cx.notify();
     }
 
-    fn set_offline(&mut self, reason: Option<SharedString>, cx: &mut Context<Self>) {
-        match (reason, &mut self.offline) {
+    /// The environment of the open thread, or the one that the new thread will be in.
+    fn host(&self) -> Host {
+        match &self.open {
+            Some(thread) => thread.host,
+            None => self.project().map_or(Host::LOCAL, |project| project.host),
+        }
+    }
+
+    /// What that environment has told.
+    fn here(&self) -> &Told {
+        &self.told[self.host().0]
+    }
+
+    /// Works out what the sidebar lists.
+    fn list(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let all = match &*self.told {
+            [only] => only.shell.clone(),
+            told => Shell::merged(told.iter().map(|told| &*told.shell)).into(),
+        };
+        let mut listed = Listed::new(all, self.known(), self.preferences.filter.clone());
+        // Threads without a project can only be told from others with what the models come with.
+        let is_told = |key: &Key| self.told[key.host.0].models.is_known();
+        if let Some(thread) = self.reveals.as_ref().filter(|key| is_told(key)).and_then(|key| listed.all.thread(key)) {
+            self.reveals = None;
+            if let Some(filter) = listed.reveal(thread) {
+                self.preferences.filter = filter.clone();
+                _ = self.preferences.store();
+                listed = Listed::new(listed.all, listed.known, filter);
+            }
+        }
+        let listed = Arc::new(listed);
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_listed(listed.clone(), window, cx));
+        if let Some(Overlay::Filter(menu)) = &self.overlay {
+            menu.update(cx, |menu, cx| menu.set_listed(listed.clone(), cx));
+        }
+        self.listed = listed;
+    }
+
+    /// Every environment that said who it is, now or when it was paired.
+    fn known(&self) -> Vec<Known> {
+        let paired = std::iter::once(None).chain(self.clients.paired().iter().map(Some));
+        let known = self.clients.hosts().zip(&self.told).zip(paired).filter_map(|((host, told), paired)| {
+            let (id, label, machine, can_pin) = match (&told.environment, paired) {
+                (Some(environment), _) => (
+                    &environment.environment_id,
+                    &environment.label,
+                    &environment.platform.machine,
+                    environment.capabilities.project_organization,
+                ),
+                (None, Some(paired)) => (&paired.environment_id, &paired.label, &paired.machine, false),
+                (None, None) => return None,
+            };
+            let (id, label, machine) = (id.clone(), label.clone(), machine.clone());
+            Some(Known { host, id, label, machine, can_pin, models: told.models.clone() })
+        });
+        known.collect()
+    }
+
+    /// Changes what the sidebar lists.
+    fn set_filter(&mut self, filter: Filter, window: &mut Window, cx: &mut Context<Self>) {
+        self.preferences.filter = filter;
+        // If that fails, only the next start lists what it did before.
+        _ = self.preferences.store();
+        self.list(window, cx);
+        self.sidebar.update(cx, |sidebar, _| sidebar.scroll_to_start());
+        cx.notify();
+    }
+
+    fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (images, listed) = (self.images.clone(), self.listed.clone());
+        let menu = cx.new(|cx| FilterMenu::new(images, listed, window, cx));
+        cx.subscribe_in(&menu, window, Self::dismiss).detach();
+        cx.subscribe_in(&menu, window, |this, _, event, window, cx| match event {
+            FilterEvent::Set(filter) => this.set_filter(filter.clone(), window, cx),
+            FilterEvent::Pin { project, is_pinned } => this.pin(project, *is_pinned),
+        })
+        .detach();
+        self.show_overlay(Overlay::Filter(menu), cx);
+    }
+
+    /// Pins a project on every computer that has it.
+    fn pin(&self, project: &Arc<str>, is_pinned: bool) {
+        let Some(group) = self.listed.groups.iter().find(|group| group.key == *project) else { return };
+        for member in group.members.iter().filter(|member| member.pinned_at.is_some() != is_pinned) {
+            if self.listed.known(member.host).is_some_and(|known| known.can_pin) {
+                self.clients.send(member.host, Command::Pin { project: member.id.clone(), is_pinned });
+            }
+        }
+    }
+
+    /// The thread that a new one takes after. If it can, it is one that the sidebar lists.
+    fn find_example(&self) -> Option<Arc<ThreadShell>> {
+        written_last(&self.listed.shown).or_else(|| written_last(&self.listed.all)).cloned()
+    }
+
+    /// Starts a new thread. Without `asks`, it needs no dialog if only one project is listed.
+    fn start(&mut self, asks: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.current_project().map(|project| project.key());
+        match self.listed.only_project(current.as_ref()).filter(|_| !asks).map(|project| project.key()) {
+            Some(project) => self.start_in(Some(project), window, cx),
+            None => self.pick_project(window, cx),
+        }
+    }
+
+    /// The project of the open thread, or of the new one.
+    fn current_project(&self) -> Option<&Arc<Project>> {
+        match self.open.as_ref().and_then(|key| self.listed.all.thread(key)) {
+            Some(thread) => self.listed.all.project_of(thread),
+            None => self.project(),
+        }
+    }
+
+    fn set_offline(&mut self, host: Host, reason: Option<SharedString>, cx: &mut Context<Self>) {
+        match (reason, &mut self.told[host.0].offline) {
             (Some(reason), Some(offline)) => offline.reason = reason,
             (Some(reason), offline) => {
                 let wait = cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(PATIENCE).await;
-                    _ = this.update(cx, |this, cx| this.show_notice(true, cx));
+                    _ = this.update(cx, |this, cx| this.show_notice(host, true, cx));
                 });
                 *offline = Some(Offline { reason, is_shown: false, _wait: wait });
             }
             (None, offline) => {
                 *offline = None;
-                self.show_notice(false, cx);
+                self.show_notice(host, false, cx);
             }
         }
     }
 
-    fn show_notice(&mut self, is_shown: bool, cx: &mut Context<Self>) {
-        if let Some(offline) = &mut self.offline {
+    fn show_notice(&mut self, host: Host, is_shown: bool, cx: &mut Context<Self>) {
+        if let Some(offline) = &mut self.told[host.0].offline {
             offline.is_shown = is_shown;
         }
         self.fit_composer(cx);
@@ -329,6 +473,10 @@ impl Root {
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preferences.sidebar_open = !self.preferences.sidebar_open;
+        if matches!(self.overlay, Some(Overlay::Filter(_))) {
+            // The button that it belongs to is gone.
+            self.close_overlay(window, cx);
+        }
         // If that fails, only the next start shows the sidebar as it was before.
         _ = self.preferences.store();
         self.fit_column(window, cx);
@@ -360,7 +508,7 @@ impl Root {
 
     /// Tells the open thread how much room the composer needs.
     fn fit_composer(&mut self, cx: &mut Context<Self>) {
-        let is_offline = self.offline.as_ref().is_some_and(|offline| offline.is_shown);
+        let is_offline = self.here().offline.as_ref().is_some_and(|offline| offline.is_shown);
         let notice = if is_offline || self.draft().problem.is_some() { composer::NOTICE } else { 0. };
         let height = self.composer_height(cx) + notice;
         self.thread.update(cx, |thread, cx| thread.set_composer(height, cx));
@@ -380,35 +528,37 @@ impl Root {
             let (title, reason) = (problem.title.into(), problem.reason.clone());
             return Some(composer::notice(self.column.width, Tone::Problem, title, reason, dismiss));
         }
-        let offline = self.offline.as_ref().filter(|offline| offline.is_shown)?;
-        let title = match &self.environment {
-            Some(environment) => format!("{} is reconnecting", environment.label).into(),
-            None => "Connecting to T3 Code".into(),
+        let host = self.host();
+        let offline = self.here().offline.as_ref().filter(|offline| offline.is_shown)?;
+        let title = match (&self.here().environment, self.listed.known(host)) {
+            (Some(environment), _) => format!("{} is reconnecting", environment.label).into(),
+            (None, Some(known)) => format!("Connecting to {}", known.label).into(),
+            (None, None) => "Connecting to T3 Code".into(),
         };
-        let client = self.client.clone();
-        let retry =
-            composer::notice_button("reconnect", "Retry now").on_click(move |_, _, _| client.send(Command::Reconnect));
+        let clients = self.clients.clone();
+        let retry = composer::notice_button("reconnect", "Retry now")
+            .on_click(move |_, _, _| clients.send(host, Command::Reconnect));
         Some(composer::notice(self.column.width, Tone::Offline, title, offline.reason.clone(), retry))
     }
 
-    fn open(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open(&mut self, key: Option<Key>, window: &mut Window, cx: &mut Context<Self>) {
         self.is_eager = false;
         // What is already open stays as it is. The client would not send it again.
-        if self.open == id
-            && let Some(draft) = self.drafts.get(&id)
+        if self.open == key
+            && let Some(draft) = self.drafts.get(&key)
         {
             draft.editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
             return;
         }
-        self.history.push(id.clone());
-        self.show(id, window, cx);
+        self.history.push(key.clone());
+        self.show(key, window, cx);
     }
 
     /// Goes to what was open before, or to what was open before going back.
     fn go(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
         while self.history.go(direction) {
             // Instead of a thread that is gone by now, there is the page for a new one.
-            let gone = self.history.current().clone().filter(|id| self.is_gone(id));
+            let gone = self.history.current().clone().filter(|key| self.is_gone(key));
             if gone.is_some() {
                 self.history.replace(&gone, &None);
             }
@@ -423,8 +573,8 @@ impl Root {
     }
 
     /// Whether a thread was archived or deleted. Nothing is, before the server has listed them.
-    fn is_gone(&self, id: &Id) -> bool {
-        !self.shell.projects.is_empty() && self.shell.thread(id).is_none()
+    fn is_gone(&self, key: &Key) -> bool {
+        !self.told[key.host.0].shell.projects.is_empty() && self.listed.all.thread(key).is_none()
     }
 
     /// Tells the sidebar's buttons whether they lead anywhere.
@@ -434,17 +584,22 @@ impl Root {
     }
 
     /// Shows what is the current place in the history.
-    fn show(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+    fn show(&mut self, key: Option<Key>, window: &mut Window, cx: &mut Context<Self>) {
         self.is_eager = false;
-        self.client.send(Command::Open(id.clone()));
-        self.thread.update(cx, |thread, cx| thread.show(id.clone(), cx));
-        self.open = id;
+        for host in self.clients.hosts() {
+            let id = key.as_ref().filter(|key| key.host == host).map(|key| key.id.clone());
+            self.clients.send(host, Command::Open(id));
+        }
+        self.thread.update(cx, |thread, cx| thread.show(key.clone(), cx));
+        self.reveals = key.clone();
+        self.open = key;
         self.asked = None;
+        self.list(window, cx);
         self.open_editor(window, cx);
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_open(self.open.clone(), window, cx));
         self.follow_history(cx);
         self.follow_shell(cx);
-        self.follow_project();
+        self.follow_project(cx);
         cx.notify();
     }
 
@@ -472,15 +627,9 @@ impl Root {
 
     /// Asks which project a new thread is for.
     fn pick_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let thread = self.open.as_ref().and_then(|id| self.shell.thread(id));
-        let current = match thread {
-            Some(thread) => self.project_of(thread),
-            None => self.project(),
-        };
-        let current = current.map(|project| project.id.clone());
-        let computer = self.environment.as_ref().map(|_| "Local".into());
-        let (images, shell, models) = (self.images.clone(), self.shell.clone(), self.models.clone());
-        let picker = cx.new(|cx| ProjectPicker::new(images, computer, &shell, &models, current, window, cx));
+        let current = self.current_project().map(|project| project.key());
+        let (images, listed) = (self.images.clone(), self.listed.clone());
+        let picker = cx.new(|cx| ProjectPicker::new(images, &listed, current, window, cx));
         cx.subscribe_in(&picker, window, Self::dismiss).detach();
         cx.subscribe_in(&picker, window, |this, _, Picked(project), window, cx| {
             this.close_overlay(window, cx);
@@ -491,7 +640,7 @@ impl Root {
     }
 
     fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (models, model, access) = (self.models.clone(), self.model(), self.access());
+        let (models, model, access) = (self.here().models.clone(), self.model(), self.access());
         let picker = cx.new(|cx| ModelPicker::new(models, model, access, window, cx));
         cx.subscribe_in(&picker, window, Self::dismiss).detach();
         cx.subscribe(&picker, |this, _, Chosen(model), cx| this.set_model(model.clone(), cx)).detach();
@@ -542,6 +691,7 @@ impl Root {
             Overlay::Viewer(viewer) => return Some(viewer.into_any_element()),
             Overlay::Projects(picker) => return Some(picker.into_any_element()),
             Overlay::Menu(menu) => return Some(menu.into_any_element()),
+            Overlay::Filter(menu) => return Some(menu.into_any_element()),
             Overlay::Models(picker) => picker,
         };
         let sidebar = f32::from(self.sidebar_width(window));
@@ -568,7 +718,7 @@ impl Root {
     fn open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.drafts.retain(|_, draft| draft.is_needed(cx));
         if !self.drafts.contains_key(&None) {
-            self.example = written_last(&self.shell).cloned();
+            self.example = self.find_example();
         }
         self.tell_sidebar(cx);
         if !self.drafts.contains_key(&self.open) {
@@ -591,7 +741,7 @@ impl Root {
                 }
             })
             .detach();
-            self.drafts.insert(self.open.clone(), Draft::new(editor));
+            self.drafts.insert(self.open.clone(), Draft::new(self.host(), editor));
         }
         self.draft().editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
         self.fit_editor(window, cx);
@@ -612,8 +762,8 @@ impl Root {
 
     /// Tells the open thread what the list of threads knows about it.
     fn follow_shell(&mut self, cx: &mut Context<Self>) {
-        let shell = self.open.as_ref().and_then(|id| self.shell.thread(id));
-        let folder = self.open.as_ref().and_then(|id| self.shell.folder(id)).cloned();
+        let shell = self.open.as_ref().and_then(|key| self.listed.all.thread(key));
+        let folder = self.open.as_ref().and_then(|key| self.listed.all.folder(key)).cloned();
         let rest = shell.and_then(|thread| Rest::of(thread, self.sidebar.read(cx).visits(), Ts::now()));
         let changed = folder.clone().map(|folder| (folder, shell.and_then(|thread| thread.latest_run_completed_at)));
         self.thread.update(cx, |thread, cx| {
@@ -622,7 +772,7 @@ impl Root {
         });
         if self.asked != changed {
             if let Some((folder, _)) = &changed {
-                self.client.send(Command::LoadChanges(folder.clone()));
+                self.clients.send(self.host(), Command::LoadChanges(folder.clone()));
             }
             self.asked = changed;
         }
@@ -672,13 +822,9 @@ impl Root {
         });
     }
 
-    fn project_of(&self, thread: &ThreadShell) -> Option<&Arc<Project>> {
-        self.shell.project(thread.project_id.as_deref()?)
-    }
-
     fn composer(&self, action: Action, on_press: &OnPress, window: &Window, cx: &mut App) -> Div {
         let draft = self.draft();
-        let model = self.model().map(|model| Model::of(&model, &self.models)).unwrap_or_default();
+        let model = self.model().map(|model| Model::of(&model, &self.here().models)).unwrap_or_default();
         let content = Content {
             editor: &draft.editor,
             files: &draft.files,
@@ -696,13 +842,14 @@ impl Root {
     fn thread_page(
         &self,
         page: Div,
-        id: &Id,
+        key: &Key,
         on_press: &OnPress,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> (Div, f32) {
-        let shell = self.shell.thread(id);
-        let project = shell.and_then(|thread| self.project_of(thread));
+        let all = &self.listed.all;
+        let shell = all.thread(key);
+        let project = shell.and_then(|thread| all.project_of(thread));
         let title = shell.map(|thread| ui::shared(&thread.title)).unwrap_or_default();
         let composer = self.composer(self.thread.read(cx).action(), on_press, window, cx);
         let top = f32::from(window.viewport_size().height) - COMPOSER_MARGIN - self.composer_height(cx);
@@ -713,9 +860,9 @@ impl Root {
                 composer.block_mouse_except_scroll().absolute().left(px(self.column.left)).bottom(px(COMPOSER_MARGIN)),
             )
             .when_some(shell.filter(|_| self.column.has_card), |page, thread| {
-                let changes = self.shell.folder(id).and_then(|folder| self.changes.get(folder));
-                let environment = self.environment.as_ref();
-                let card = details::thread_card(thread, project, &self.shell, environment, changes, Fonts::get(cx));
+                let changes = all.folder(key).and_then(|folder| self.here().changes.get(folder));
+                let environment = self.here().environment.as_ref();
+                let card = details::thread_card(thread, project, all, environment, changes, Fonts::get(cx));
                 page.child(card.block_mouse_except_scroll())
             });
         (page, top)
@@ -724,9 +871,9 @@ impl Root {
     fn landing_page(&self, page: Div, on_press: &OnPress, window: &Window, cx: &mut Context<Self>) -> (Div, f32) {
         let Column { left, width, has_card } = self.column;
         let place = match self.project() {
-            Some(project) if self.models.is_scratch(project) => Place::Scratch,
+            Some(project) if self.listed.is_scratch(project) => Place::Scratch,
             Some(project) => Place::Project(project),
-            None if self.shell.projects.is_empty() => Place::Unknown,
+            None if self.listed.all.projects.is_empty() => Place::Unknown,
             None => Place::Undecided,
         };
         let project = if let Place::Project(project) = &place { Some(*project) } else { None };
@@ -736,7 +883,7 @@ impl Root {
         let page = page
             .child(landing.left(px(left)))
             .child(header(project, "New thread".into(), self.title_left(), has_card, &self.images, window, cx))
-            .when(has_card, |page| page.child(details::new_thread_card(self.environment.as_ref(), &settings)));
+            .when(has_card, |page| page.child(details::new_thread_card(self.here().environment.as_ref(), &settings)));
         (page, top)
     }
 }
@@ -770,7 +917,7 @@ impl Render for Root {
             }));
         let content = div().relative().size_full();
         let (content, top) = match &self.open {
-            Some(id) => self.thread_page(content, &id.clone(), &on_press, window, cx),
+            Some(key) => self.thread_page(content, &key.clone(), &on_press, window, cx),
             None => self.landing_page(content, &on_press, window, cx),
         };
         let page = page.child(content).when(self.awaits_drop, |page| page.child(drop_note()));
@@ -805,8 +952,8 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| {
                 this.overlay = None;
-                let thread = this.open.as_ref().and_then(|id| this.shell.thread(id));
-                match thread.and_then(|thread| thread.project_id.clone()) {
+                let thread = this.open.as_ref().and_then(|key| this.listed.all.thread(key));
+                match thread.and_then(|thread| thread.project_key()) {
                     Some(project) => this.start_in(Some(project), window, cx),
                     None => this.open(None, window, cx),
                 }

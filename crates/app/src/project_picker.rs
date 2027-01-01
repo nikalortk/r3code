@@ -8,9 +8,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
-    model::{Id, Project},
-    models::Models,
-    shell::Shell,
+    groups::Listed,
+    model::{Host, Key, Project},
     time::Ts,
 };
 use rustc_hash::FxHashMap;
@@ -29,7 +28,7 @@ const CONTROL: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
 const ALT: &str = if cfg!(target_os = "macos") { "⌥" } else { "Alt" };
 
 /// What the user picked. `None` stands for a thread without a project.
-pub struct Picked(pub Option<Id>);
+pub struct Picked(pub Option<Key>);
 
 /// One line of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,12 +39,12 @@ enum Row {
 
 pub struct ProjectPicker {
     images: Entity<Images>,
-    /// The computer they are on.
-    computer: Option<SharedString>,
+    /// What the computers that they are on are called.
+    computers: Vec<(Host, SharedString)>,
     projects: Vec<Arc<Project>>,
     has_scratch: bool,
     /// The project that the user is in now. It comes first.
-    current: Option<Id>,
+    current: Option<Key>,
     search: Entity<Editor>,
     query: String,
     rows: Vec<Row>,
@@ -59,10 +58,8 @@ impl EventEmitter<DismissEvent> for ProjectPicker {}
 impl ProjectPicker {
     pub fn new(
         images: Entity<Images>,
-        computer: Option<SharedString>,
-        shell: &Shell,
-        models: &Models,
-        current: Option<Id>,
+        all: &Listed,
+        current: Option<Key>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -70,12 +67,15 @@ impl ProjectPicker {
         let search = cx.new(|cx| Editor::line(window, cx));
         search.update(cx, |search, cx| search.focus(window, cx));
         cx.observe(&search, |this, _, cx| this.search(cx)).detach();
-        let projects = listed(shell, models, current.as_ref());
+        let projects = listed(all, current.as_ref());
+        let name = |host: Host, label: &Arc<str>| if host == Host::LOCAL { "Local".into() } else { ui::shared(label) };
+        let computers = all.known.iter().map(|known| (known.host, name(known.host, &known.label))).collect();
+        let has_scratch = all.known(Host::LOCAL).is_some_and(|known| known.models.has_scratch());
         let mut picker = Self {
             images,
-            computer,
+            computers,
             projects,
-            has_scratch: models.has_scratch(),
+            has_scratch,
             current,
             search,
             query: String::new(),
@@ -101,7 +101,7 @@ impl ProjectPicker {
 
     fn pick(&self, index: usize, cx: &mut Context<Self>) {
         match self.rows.get(index) {
-            Some(Row::Project(project)) => cx.emit(Picked(Some(self.projects[*project].id.clone()))),
+            Some(Row::Project(project)) => cx.emit(Picked(Some(self.projects[*project].key()))),
             Some(Row::Without) => cx.emit(Picked(None)),
             None => {}
         }
@@ -141,10 +141,13 @@ impl ProjectPicker {
         let (symbol, title, about, is_pinned, keys) = match self.rows[index] {
             Row::Project(project) => {
                 let project = self.projects[project].clone();
-                let is_current = self.current.as_ref() == Some(&project.id);
+                let is_current = self.current.as_ref() == Some(&project.key());
+                let computer = self.computers.iter().find(|(host, _)| *host == project.host);
                 let parts = is_current.then(|| "Current".into()).into_iter();
-                let parts: Vec<SharedString> =
-                    parts.chain(self.computer.clone()).chain([ui::shared(&project.workspace_root)]).collect();
+                let parts: Vec<SharedString> = parts
+                    .chain(computer.map(|(_, name)| name.clone()))
+                    .chain([ui::shared(&project.workspace_root)])
+                    .collect();
                 let symbol = ui::project_icon(&project, 16., false, &self.images, window, cx).into_any_element();
                 let keys = number.map(|number| vec![CONTROL.into(), SharedString::from(number.to_string())]);
                 (symbol, ui::shared(&project.title), Some(parts.join(" · ")), project.pinned_at.is_some(), keys)
@@ -294,20 +297,20 @@ impl Render for ProjectPicker {
 
 /// The projects to choose from: first the one the user is in, then those that are pinned, and then
 /// those with the latest threads.
-fn listed(shell: &Shell, models: &Models, current: Option<&Id>) -> Vec<Arc<Project>> {
-    let mut used: FxHashMap<&str, Ts> = FxHashMap::default();
-    for thread in &shell.threads {
+fn listed(all: &Listed, current: Option<&Key>) -> Vec<Arc<Project>> {
+    let mut used: FxHashMap<(Host, &str), Ts> = FxHashMap::default();
+    for thread in &all.all.threads {
         if let Some(project) = thread.project_id.as_deref() {
             let at = thread.latest_user_authored_message_at.unwrap_or(thread.created_at);
-            used.entry(project).and_modify(|last| *last = at.max(*last)).or_insert(at);
+            used.entry((thread.host, project)).and_modify(|last| *last = at.max(*last)).or_insert(at);
         }
     }
-    let projects = shell.projects.iter();
+    let projects = all.all.projects.iter();
     let mut projects: Vec<_> =
-        projects.filter(|project| project.archived_at.is_none() && !models.is_scratch(project)).cloned().collect();
+        projects.filter(|project| project.archived_at.is_none() && !all.is_scratch(project)).cloned().collect();
     projects.sort_by_key(|project| {
-        let last = std::cmp::Reverse(used.get(&*project.id).copied());
-        (current != Some(&project.id), project.pinned_at.is_none(), last)
+        let last = std::cmp::Reverse(used.get(&(project.host, &*project.id)).copied());
+        (current != Some(&project.key()), project.pinned_at.is_none(), last)
     });
     projects
 }

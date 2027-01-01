@@ -133,7 +133,9 @@ pub fn thread_card(
         .threads
         .iter()
         .filter(|other| {
-            other.lineage.side_chat == Some(true) && other.lineage.parent_thread_id.as_ref() == Some(&thread.id)
+            other.host == thread.host
+                && other.lineage.side_chat == Some(true)
+                && other.lineage.parent_thread_id.as_ref() == Some(&thread.id)
         })
         .filter(|other| other.archived_at.is_none() && other.deleted_at.is_none())
         .map(|chat| side_chat_row(chat))

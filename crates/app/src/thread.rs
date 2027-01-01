@@ -30,9 +30,9 @@ use gpui::{
     point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
-    client::{Asset, Client, Command, ImageRequest, ThreadUpdate},
+    client::{Asset, Clients, Command, ImageRequest, ThreadUpdate},
     markdown::{Block, Document},
-    model::Id,
+    model::{Host, Id, Key},
     raster::{Fit, Space},
     sidebar::Rest,
     theme::css::Part,
@@ -73,10 +73,10 @@ const NEAR_END: f32 = 40.;
 const HISTORY_ROWS: usize = 30;
 
 pub struct ThreadView {
-    client: Client,
+    clients: Clients,
     images: Entity<Images>,
     clock: Clock,
-    thread: Option<Id>,
+    thread: Option<Key>,
     /// The folder that relative paths in replies start from.
     folder: Option<Arc<str>>,
     timeline: Option<Arc<Timeline>>,
@@ -121,12 +121,12 @@ pub struct ThreadView {
 }
 
 impl ThreadView {
-    pub fn new(client: Client, images: Entity<Images>, cx: &mut Context<Self>) -> Self {
+    pub fn new(clients: Clients, images: Entity<Images>, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |this, _, cx| this.images_changed(cx)).detach();
         // Rows a little outside of the view are measured before they scroll into it.
         let list = ListState::new(0, ListAlignment::Top, px(1000.));
         Self {
-            client,
+            clients,
             images,
             clock: Clock::system(),
             thread: None,
@@ -160,7 +160,7 @@ impl ThreadView {
     }
 
     /// Shows another thread, starting at its end.
-    pub fn show(&mut self, thread: Option<Id>, cx: &mut Context<Self>) {
+    pub fn show(&mut self, thread: Option<Key>, cx: &mut Context<Self>) {
         self.thread = thread;
         self.folder = None;
         self.timeline = None;
@@ -184,6 +184,11 @@ impl ThreadView {
         self.list.reset(0);
         self.list.set_follow_mode(FollowMode::Tail);
         cx.notify();
+    }
+
+    /// The environment that has the thread.
+    fn host(&self) -> Host {
+        self.thread.as_ref().map_or(Host::LOCAL, |thread| thread.host)
     }
 
     pub fn set_folder(&mut self, folder: Option<Arc<str>>, cx: &mut Context<Self>) {
@@ -228,8 +233,8 @@ impl ThreadView {
         }
     }
 
-    pub fn update(&mut self, update: ThreadUpdate, cx: &mut Context<Self>) {
-        if self.thread.as_ref() != Some(&update.id) {
+    pub fn update(&mut self, host: Host, update: ThreadUpdate, cx: &mut Context<Self>) {
+        if self.thread != Some(Key::new(host, update.id)) {
             return;
         }
         self.has_history = update.has_history;
@@ -338,7 +343,7 @@ impl ThreadView {
             && is_near
         {
             self.is_loading_history = true;
-            self.client.send(Command::LoadHistory(thread.clone()));
+            self.clients.send(thread.host, Command::LoadHistory(thread.id.clone()));
         }
     }
 
@@ -416,9 +421,9 @@ impl ThreadView {
         }
         let fonts = Fonts::get(cx).clone();
         let space = space((MAX_IMAGE, MAX_IMAGE), Fit::Contain, window);
-        let (thread, folder) = (self.thread.clone(), self.folder.clone());
+        let (host, thread, folder) = (self.host(), self.thread.clone(), self.folder.clone());
         let mut images = |source: &str| match media(source, thread.as_ref(), folder.as_deref()) {
-            Some(asset) => self.images.update(cx, |images, _| images.get(ImageRequest { asset, space })),
+            Some(asset) => self.images.update(cx, |images, _| images.get(ImageRequest { host, asset, space })),
             None => Loaded::Missing,
         };
         let mut layouter = Layouter { window, fonts: &fonts, images: &mut images, setting, leaf: 0 };
@@ -580,7 +585,7 @@ pub fn space((width, height): (f32, f32), fit: Fit, window: &Window) -> Space {
 }
 
 /// Where an image in a reply comes from.
-fn media(source: &str, thread: Option<&Id>, folder: Option<&str>) -> Option<Asset> {
+fn media(source: &str, thread: Option<&Key>, folder: Option<&str>) -> Option<Asset> {
     if source.is_empty() || source.contains("://") || source.starts_with("data:") {
         return None;
     }
@@ -589,7 +594,7 @@ fn media(source: &str, thread: Option<&Id>, folder: Option<&str>) -> Option<Asse
     } else {
         format!("{}/{}", folder?, source.trim_start_matches("./"))
     };
-    Some(Asset::MediaFile { thread_id: thread?.clone(), path: path.into() })
+    Some(Asset::MediaFile { thread_id: thread?.id.clone(), path: path.into() })
 }
 
 /// Tells the list which rows are new or gone, and which may have another height. The others keep

@@ -6,7 +6,7 @@ use gpui::{App, AppContext, Context, Entity, Image, PathPromptOptions, SharedStr
 use r3code_core::{
     attachment::{self, File, Kind},
     client::{Asset, Bytes, Checkout, Command},
-    model::{Id, ModelSelection, Project, ThreadShell, new_id},
+    model::{Host, Id, Key, ModelSelection, Project, ThreadShell, new_id},
     prompt::{LONGEST_TEXT, Prompt, Target, Workspace, title},
 };
 
@@ -26,6 +26,8 @@ const PATIENCE: Duration = Duration::from_millis(400);
 
 /// A prompt that is being written.
 pub struct Draft {
+    /// Where it will be sent to. The files are already there.
+    pub host: Host,
     pub editor: Entity<Editor>,
     pub files: Vec<Attached>,
     /// Pictures of the thread that will be among the files once they are here, with their names.
@@ -45,14 +47,14 @@ pub struct Problem {
 }
 
 impl Problem {
-    fn new(title: &'static str, reason: impl Into<SharedString>) -> Self {
+    pub fn new(title: &'static str, reason: impl Into<SharedString>) -> Self {
         Self { title, reason: reason.into() }
     }
 }
 
 impl Draft {
-    pub fn new(editor: Entity<Editor>) -> Self {
-        Self { editor, files: Vec::new(), awaited: Vec::new(), model: None, sending: None, problem: None }
+    pub fn new(host: Host, editor: Entity<Editor>) -> Self {
+        Self { host, editor, files: Vec::new(), awaited: Vec::new(), model: None, sending: None, problem: None }
     }
 
     /// Whether there is nothing to send.
@@ -77,14 +79,14 @@ impl Root {
 
     /// The thread that is open, if the server has listed it already.
     fn open_thread(&self) -> Option<&Arc<ThreadShell>> {
-        self.shell.thread(self.open.as_ref()?)
+        self.listed.all.thread(self.open.as_ref()?)
     }
 
     /// The project of a new thread: what the user picked, or else where they wrote last.
     pub(super) fn project(&self) -> Option<&Arc<Project>> {
         match &self.new_project {
-            Some(id) => self.shell.project(id),
-            None => self.project_of(self.example.as_ref()?),
+            Some(key) => self.listed.all.project(key),
+            None => self.listed.all.project_of(self.example.as_ref()?),
         }
     }
 
@@ -96,15 +98,22 @@ impl Root {
         if self.open.is_some() {
             return self.open_thread()?.model_selection.clone();
         }
-        let example = self.example.as_ref().and_then(|thread| thread.model_selection.as_ref());
-        self.models.first_choice(self.project().map(|project| &**project), self.last_model.as_ref().or(example))
+        // Other computers can have other models.
+        let (host, models) = (self.host(), &self.here().models);
+        let example = self.example.as_ref().and_then(|thread| Some((thread.host, thread.model_selection.as_ref()?)));
+        let last = self.last_model.as_ref().map(|(host, model)| (*host, model)).or(example);
+        let last = last.filter(|(sent_to, model)| *sent_to == host || models.has(model)).map(|(_, model)| model);
+        models.first_choice(self.project().map(|project| &**project), last)
     }
 
     /// What the agent may do without asking.
     pub(super) fn access(&self) -> Option<(Icon, SharedString)> {
         let mode = match &self.open {
             Some(_) => self.open_thread()?.runtime_mode.clone(),
-            None => Some(self.models.runtime_mode(self.project().filter(|_| self.models.is_known())?)),
+            None => {
+                let models = &self.here().models;
+                Some(models.runtime_mode(self.project().filter(|_| models.is_known())?))
+            }
         };
         Some(match &*mode? {
             "approval-required" => (Icon::Lock, "Supervised".into()),
@@ -117,14 +126,15 @@ impl Root {
 
     /// Where a new thread works. `None` while that is not known yet.
     fn workspace(&self) -> Option<Workspace> {
-        let project = self.project().filter(|_| self.models.is_known())?;
-        let checkout = self.checkouts.get(&project.workspace_root)?;
+        let models = &self.here().models;
+        let project = self.project().filter(|_| models.is_known())?;
+        let checkout = self.here().checkouts.get(&project.workspace_root)?;
         let is_worktree = checkout.is_repository
             && checkout.base.is_some()
-            && !self.models.is_scratch(project)
-            && self.models.prefers_worktree(project, checkout.prefers_worktree);
+            && !models.is_scratch(project)
+            && models.prefers_worktree(project, checkout.prefers_worktree);
         Some(if is_worktree {
-            let start_from_origin = checkout.has_remote && self.models.starts_from_origin();
+            let start_from_origin = checkout.has_remote && models.starts_from_origin();
             Workspace::Worktree { base_ref: checkout.base.clone(), start_from_origin }
         } else {
             Workspace::Folder
@@ -134,7 +144,7 @@ impl Root {
     /// Describes how a new thread starts.
     pub(super) fn settings(&self) -> Settings {
         let access = self.access();
-        let checkout = self.project().and_then(|project| self.checkouts.get(&project.workspace_root));
+        let checkout = self.project().and_then(|project| self.here().checkouts.get(&project.workspace_root));
         let (Some(checkout), Some(workspace)) = (checkout, self.workspace()) else {
             return Settings { access, ..Settings::default() };
         };
@@ -157,39 +167,58 @@ impl Root {
     }
 
     /// Finds out what a new thread can start from, once its project is known.
-    pub(super) fn follow_project(&mut self) {
+    pub(super) fn follow_project(&mut self, cx: &mut Context<Self>) {
         if self.open.is_some() {
             self.asked_checkout = None;
             return;
         }
-        let folder = self.project().map(|project| project.workspace_root.clone());
+        self.move_draft(self.host(), cx);
+        let folder = self.project().map(|project| (project.host, project.workspace_root.clone()));
         if self.asked_checkout != folder {
-            if let Some(folder) = &folder {
-                self.client.send(Command::LoadCheckout(folder.clone()));
+            if let Some((host, folder)) = &folder {
+                self.clients.send(*host, Command::LoadCheckout(folder.clone()));
             }
             self.asked_checkout = folder;
         }
     }
 
+    /// Takes the files of a new thread to another computer, where its project is.
+    fn move_draft(&mut self, host: Host, cx: &mut Context<Self>) {
+        let draft = self.drafts.get_mut(&None).filter(|draft| draft.sending.is_none() && draft.host != host);
+        let Some(draft) = draft else { return };
+        draft.model = None;
+        draft.host = host;
+        for attached in &mut draft.files {
+            self.clients.send(attached.host, Command::Discard(attached.id.clone()));
+            attached.host = host;
+            attached.progress = Progress::Uploading { is_slow: false };
+            self.clients.send(host, Command::Upload { id: attached.id.clone(), file: attached.file.clone() });
+            Self::watch(attached.id.clone(), cx);
+        }
+        self.fit_composer(cx);
+        cx.notify();
+    }
+
     pub(super) fn set_checkout(
         &mut self,
+        host: Host,
         folder: Arc<str>,
         checkout: Checkout,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.checkouts.insert(folder, checkout);
+        self.told[host.0].checkouts.insert(folder, checkout);
         self.send_if_ready(window, cx);
     }
 
     /// Starts over with a new thread in this project, or in none. What was written stays.
-    pub(super) fn start_in(&mut self, project: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_in(&mut self, project: Option<Key>, window: &mut Window, cx: &mut Context<Self>) {
         self.open(None, window, cx);
         match project {
             Some(project) => self.set_project(project, cx),
             None => {
                 self.awaits_scratch = true;
-                self.client.send(Command::LoadScratch);
+                self.clients.send(Host::LOCAL, Command::LoadScratch);
             }
         }
     }
@@ -200,20 +229,20 @@ impl Root {
             return;
         }
         match project {
-            Ok(project) => self.set_project(project, cx),
+            Ok(project) => self.set_project(Key::new(Host::LOCAL, project), cx),
             Err(reason) => self.complain(&None, Problem::new("Couldn't start without a project", reason), cx),
         }
     }
 
-    fn set_project(&mut self, project: Id, cx: &mut Context<Self>) {
+    fn set_project(&mut self, project: Key, cx: &mut Context<Self>) {
         self.awaits_scratch = false;
         self.new_project = Some(project);
-        self.follow_project();
+        self.follow_project(cx);
         self.tell_sidebar(cx);
         cx.notify();
     }
 
-    fn complain(&mut self, draft: &Option<Id>, problem: Problem, cx: &mut Context<Self>) {
+    pub(super) fn complain(&mut self, draft: &Option<Key>, problem: Problem, cx: &mut Context<Self>) {
         if let Some(draft) = self.drafts.get_mut(draft) {
             draft.problem = Some(problem);
         }
@@ -263,7 +292,7 @@ impl Root {
         .detach();
     }
 
-    pub(super) fn attach_paths(&mut self, draft: Option<Id>, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(super) fn attach_paths(&mut self, draft: Option<Key>, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let read = move || paths.iter().take(attachment::MOST + 1).map(|path| File::read(path)).collect();
         self.attach_when_read(draft, read, cx);
     }
@@ -286,7 +315,7 @@ impl Root {
     /// Reads files in the background, because they can be large or far away.
     fn attach_when_read(
         &mut self,
-        draft: Option<Id>,
+        draft: Option<Key>,
         read: impl FnOnce() -> Vec<Result<File, attachment::Error>> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -298,7 +327,7 @@ impl Root {
         .detach();
     }
 
-    fn attach(&mut self, key: &Option<Id>, files: Vec<Result<File, attachment::Error>>, cx: &mut Context<Self>) {
+    fn attach(&mut self, key: &Option<Key>, files: Vec<Result<File, attachment::Error>>, cx: &mut Context<Self>) {
         let Some(draft) = self.drafts.get_mut(key).filter(|draft| draft.sending.is_none()) else { return };
         draft.problem = None;
         for file in files {
@@ -309,9 +338,10 @@ impl Root {
             match checked {
                 Ok(file) => {
                     let (id, file) = (new_id(), Arc::new(file));
-                    self.client.send(Command::Upload { id: id.clone(), file: file.clone() });
+                    let host = draft.host;
+                    self.clients.send(host, Command::Upload { id: id.clone(), file: file.clone() });
                     Self::watch(id.clone(), cx);
-                    draft.files.push(Attached { id, file, progress: Progress::Uploading { is_slow: false } });
+                    draft.files.push(Attached { id, host, file, progress: Progress::Uploading { is_slow: false } });
                 }
                 Err(error) => draft.problem = Some(Problem::new("Not attached", error.to_string())),
             }
@@ -329,7 +359,7 @@ impl Root {
         }
         draft.awaited.push((asset.clone(), name.clone()));
         draft.problem = None;
-        self.client.send(Command::LoadFile(asset.clone()));
+        self.clients.send(self.draft().host, Command::LoadFile(asset.clone()));
         self.fit_composer(cx);
         cx.notify();
     }
@@ -337,13 +367,14 @@ impl Root {
     /// Attaches a picture that arrived to the prompts that wait for it.
     pub(super) fn add_loaded(
         &mut self,
+        host: Host,
         asset: &Asset,
         file: &Result<Bytes, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut waiting = Vec::new();
-        for (key, draft) in &mut self.drafts {
+        for (key, draft) in self.drafts.iter_mut().filter(|(_, draft)| draft.host == host) {
             if let Some(index) = draft.awaited.iter().position(|(awaited, _)| awaited == asset) {
                 waiting.push((key.clone(), draft.awaited.remove(index).1));
             }
@@ -402,7 +433,8 @@ impl Root {
         if draft.sending.is_none() {
             draft.files.retain(|attached| attached.id != *id);
             draft.problem = None;
-            self.client.send(Command::Discard(id.clone()));
+            let host = draft.host;
+            self.clients.send(host, Command::Discard(id.clone()));
             self.fit_composer(cx);
             cx.notify();
         }
@@ -411,8 +443,8 @@ impl Root {
     fn retry(&mut self, id: &Id, cx: &mut Context<Self>) {
         if let Some(attached) = self.attached(id) {
             attached.progress = Progress::Uploading { is_slow: false };
-            let file = attached.file.clone();
-            self.client.send(Command::Upload { id: id.clone(), file });
+            let (host, file) = (attached.host, attached.file.clone());
+            self.clients.send(host, Command::Upload { id: id.clone(), file });
             Self::watch(id.clone(), cx);
             self.draft_mut().problem = None;
             self.fit_composer(cx);
@@ -430,7 +462,7 @@ impl Root {
             size: None,
             preview: None,
         });
-        let gallery = Gallery { shown: shown.collect(), index, is_draft: true };
+        let gallery = Gallery { host: self.draft().host, shown: shown.collect(), index, is_draft: true };
         self.view(&gallery, window, cx);
     }
 
@@ -441,9 +473,9 @@ impl Root {
         if draft.sending.is_some() || draft.awaited.is_empty() && draft.is_blank(cx) {
             return;
         }
-        if self.offline.is_some() {
+        if self.here().offline.is_some() {
             // The notice says what is wrong, but may not show yet.
-            self.show_notice(true, cx);
+            self.show_notice(self.host(), true, cx);
             return;
         }
         if !draft.awaited.is_empty() {
@@ -467,7 +499,7 @@ impl Root {
         let (thread, target) = match &self.open {
             Some(thread) => {
                 let is_steer = self.thread.read(cx).action() == Action::Stop;
-                (thread.clone(), Target::Thread { is_steer })
+                (thread.id.clone(), Target::Thread { is_steer })
             }
             None => {
                 let Some(project) = self.project().cloned() else {
@@ -484,7 +516,7 @@ impl Root {
                     project: project.id.clone(),
                     title: title(&text, files.collect::<Vec<(Kind, &str)>>()),
                     workspace,
-                    runtime_mode: self.models.runtime_mode(&project),
+                    runtime_mode: self.here().models.runtime_mode(&project),
                 };
                 (new_id(), target)
             }
@@ -494,13 +526,14 @@ impl Root {
             self.complain(&key, Problem::new("Couldn't send the prompt", reason), cx);
             return;
         };
+        let host = self.host();
         let draft = self.draft_mut();
         let attachments = draft.files.iter().map(|attached| attached.id.clone()).collect();
         let prompt = Prompt { id: new_id(), thread, text, attachments, model, target };
         draft.sending = Some(prompt.id.clone());
         draft.problem = None;
         draft.editor.clone().update(cx, |editor, _| editor.set_locked(true));
-        self.client.send(Command::Send(prompt.into()));
+        self.clients.send(host, Command::Send(prompt.into()));
         self.fit_composer(cx);
         cx.notify();
     }
@@ -515,13 +548,15 @@ impl Root {
     /// The server took a prompt, or did not.
     pub(super) fn sent(
         &mut self,
+        host: Host,
         prompt: &Prompt,
         result: Result<(), String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let is_new = matches!(prompt.target, Target::New { .. });
-        let key = (!is_new).then(|| prompt.thread.clone());
+        let thread = Some(Key::new(host, prompt.thread.clone()));
+        let key = thread.clone().filter(|_| !is_new);
         let Some(draft) = self.drafts.get_mut(&key).filter(|draft| draft.sending.as_ref() == Some(&prompt.id)) else {
             return;
         };
@@ -529,19 +564,21 @@ impl Root {
         draft.editor.clone().update(cx, |editor, _| editor.set_locked(false));
         if let Err(reason) = result {
             self.complain(&key, Problem::new("Couldn't send the prompt", reason), cx);
+            // The user may have picked a project on another computer in the meantime.
+            self.follow_project(cx);
             return;
         }
-        self.last_model = Some(prompt.model.clone());
+        self.last_model = Some((host, prompt.model.clone()));
         self.drafts.remove(&key);
         if is_new {
             // What was the page for this thread is the thread now.
-            self.history.replace(&None, &Some(prompt.thread.clone()));
+            self.history.replace(&None, &thread);
             self.follow_history(cx);
         }
         if key == self.open {
             if is_new {
                 self.new_project = None;
-                self.show(Some(prompt.thread.clone()), window, cx);
+                self.show(thread, window, cx);
             } else {
                 self.open_editor(window, cx);
                 self.thread.update(cx, |thread, cx| thread.show_end(cx));

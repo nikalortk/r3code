@@ -5,7 +5,7 @@ use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::model::{Id, Project, ThreadShell, nullable};
+use crate::model::{Host, Id, Key, Project, ThreadShell, nullable};
 
 /// Projects and threads at one point in time. Cheap to clone and hand to another thread.
 #[derive(Clone, Debug, Default)]
@@ -15,18 +15,33 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn project(&self, id: &str) -> Option<&Arc<Project>> {
-        self.projects.iter().find(|project| &*project.id == id)
+    /// What several environments have together.
+    pub fn merged<'a>(shells: impl IntoIterator<Item = &'a Self>) -> Self {
+        let mut merged = Self::default();
+        for shell in shells {
+            merged.projects.extend_from_slice(&shell.projects);
+            merged.threads.extend_from_slice(&shell.threads);
+        }
+        merged
     }
 
-    pub fn thread(&self, id: &str) -> Option<&Arc<ThreadShell>> {
-        self.threads.iter().find(|thread| &*thread.id == id)
+    pub fn project(&self, key: &Key) -> Option<&Arc<Project>> {
+        self.projects.iter().find(|project| project.id == key.id && project.host == key.host)
+    }
+
+    pub fn thread(&self, key: &Key) -> Option<&Arc<ThreadShell>> {
+        self.threads.iter().find(|thread| thread.id == key.id && thread.host == key.host)
+    }
+
+    pub fn project_of(&self, thread: &ThreadShell) -> Option<&Arc<Project>> {
+        let id = thread.project_id.as_ref()?;
+        self.projects.iter().find(|project| project.id == *id && project.host == thread.host)
     }
 
     /// The folder a thread works in: its own worktree or its project's folder.
-    pub fn folder(&self, thread: &str) -> Option<&Arc<str>> {
+    pub fn folder(&self, thread: &Key) -> Option<&Arc<str>> {
         let thread = self.thread(thread)?;
-        let root = || Some(&self.project(thread.project_id.as_ref()?)?.workspace_root);
+        let root = || Some(&self.project_of(thread)?.workspace_root);
         thread.worktree_path.as_ref().or_else(root).filter(|folder| !folder.is_empty())
     }
 }
@@ -51,6 +66,8 @@ type RawFields = BTreeMap<String, Box<RawValue>>;
 
 #[derive(Default)]
 pub struct ShellState {
+    /// The environment that all of this is from.
+    host: Host,
     sequence: u64,
     shell: Shell,
     /// Each thread's fields as sent, because patches replace single fields.
@@ -97,11 +114,16 @@ fn parse<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
     serde_json::from_str(raw.get()).ok()
 }
 
-fn read_thread(fields: &RawFields) -> Option<ThreadShell> {
-    serde_json::from_str(&serde_json::to_string(fields).ok()?).ok()
-}
-
 impl ShellState {
+    pub fn new(host: Host) -> Self {
+        Self { host, ..Self::default() }
+    }
+
+    fn read_thread(&self, fields: &RawFields) -> Option<ThreadShell> {
+        let thread: ThreadShell = serde_json::from_str(&serde_json::to_string(fields).ok()?).ok()?;
+        Some(ThreadShell { host: self.host, ..thread })
+    }
+
     pub fn shell(&self) -> &Shell {
         &self.shell
     }
@@ -143,7 +165,7 @@ impl ShellState {
                 let Some(fields) = update.thread.and_then(parse::<RawFields>) else {
                     return Applied::Unchanged;
                 };
-                let Some(thread) = read_thread(&fields) else {
+                let Some(thread) = self.read_thread(&fields) else {
                     return Applied::Unchanged;
                 };
                 if archived {
@@ -175,7 +197,7 @@ impl ShellState {
                     return Applied::Unchanged;
                 };
                 self.raw_threads[index].extend(patch);
-                match read_thread(&self.raw_threads[index]) {
+                match self.read_thread(&self.raw_threads[index]) {
                     Some(thread) => self.shell.threads[index] = Arc::new(thread),
                     None => return Applied::OutOfSync,
                 }
@@ -194,6 +216,7 @@ impl ShellState {
         self.sequence = snapshot.snapshot_sequence;
         let before = std::mem::take(&mut self.shell.projects);
         for mut project in snapshot.projects.into_iter().filter_map(parse::<Project>) {
+            project.host = self.host;
             if let Some(known) = before.iter().find(|known| known.id == project.id) {
                 keep_identity(&mut project, known);
             }
@@ -202,8 +225,8 @@ impl ShellState {
         self.shell.threads.clear();
         self.raw_threads.clear();
         for raw in snapshot.threads {
-            if let (Some(thread), Some(fields)) = (parse(raw), parse(raw)) {
-                self.shell.threads.push(Arc::new(thread));
+            if let (Some(thread), Some(fields)) = (parse::<ThreadShell>(raw), parse(raw)) {
+                self.shell.threads.push(Arc::new(ThreadShell { host: self.host, ..thread }));
                 self.raw_threads.push(fields);
             }
         }
@@ -243,6 +266,7 @@ impl ShellState {
     }
 
     fn upsert_project(&mut self, mut project: Project) -> Applied {
+        project.host = self.host;
         match self.shell.projects.iter_mut().find(|known| known.id == project.id) {
             Some(known) => {
                 keep_identity(&mut project, known);
@@ -284,6 +308,30 @@ mod tests {
     }
 
     #[test]
+    fn environments_can_have_the_same_ids() {
+        let shell = |host, title: &str| {
+            let mut state = ShellState::new(host);
+            let raw = format!(
+                r#"{{"snapshotSequence":1,"projects":[{{"id":"p","title":"{title}","workspaceRoot":"/{title}"}}],"threads":[{}]}}"#,
+                thread("a", title)
+            );
+            assert_eq!(state.replace(&raw), Applied::Changed);
+            let patch = r#"{"kind":"thread.patched","sequence":6,"threadId":"a","patch":{"pinnedAt":null}}"#;
+            assert_eq!(state.apply(patch), Applied::Changed);
+            state.shell().clone()
+        };
+        let merged = Shell::merged([&shell(Host::LOCAL, "here"), &shell(Host(1), "there")]);
+        for (host, title) in [(Host::LOCAL, "here"), (Host(1), "there")] {
+            let key = Key::new(host, "a");
+            let thread = merged.thread(&key).unwrap();
+            assert_eq!((&*thread.title, thread.key()), (title, key.clone()));
+            assert_eq!(&*merged.project_of(thread).unwrap().title, title);
+            assert_eq!(merged.folder(&key).unwrap().trim_start_matches('/'), title);
+        }
+        assert!(merged.thread(&Key::new(Host(2), "a")).is_none());
+    }
+
+    #[test]
     fn patches_replace_single_fields() {
         let mut state = state();
         let patch = r#"{"kind":"thread.patched","sequence":6,"location":"active","threadId":"a","patch":{"title":"Renamed","pinnedAt":null}}"#;
@@ -317,12 +365,12 @@ mod tests {
     fn a_project_keeps_its_repository_until_the_server_knows_better() {
         let mut state = state();
         state.apply(r#"{"kind":"project.updated","sequence":6,"project":{"id":"p","title":"Two","workspaceRoot":"/one","repositoryIdentity":null}}"#);
-        let project = state.shell().project("p").unwrap();
+        let project = state.shell().project(&Key::new(Host::LOCAL, "p")).unwrap();
         assert_eq!((&*project.title, project.repository_identity.is_some()), ("Two", true));
         state.apply(
             r#"{"kind":"project.updated","sequence":7,"project":{"id":"p","title":"Two","workspaceRoot":"/moved"}}"#,
         );
-        assert!(state.shell().project("p").unwrap().repository_identity.is_none());
+        assert!(state.shell().project(&Key::new(Host::LOCAL, "p")).unwrap().repository_identity.is_none());
     }
 
     #[test]

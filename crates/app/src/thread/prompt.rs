@@ -245,7 +245,7 @@ impl ThreadView {
         if let [image] = images {
             let id = SharedString::from(format!("attachment-{}", image.id));
             let shown = self.lone_image(row, image, corner, window, cx).id(id).cursor_pointer();
-            return div().flex_none().child(shown.on_click(Self::opens_attachment(images, 0, cx)));
+            return div().flex_none().child(shown.on_click(self.opens_attachment(images, 0, cx)));
         }
         let places = collage(images.len());
         let height = places.iter().map(|place| place.y + place.height).fold(0., f32::max);
@@ -267,7 +267,7 @@ impl ThreadView {
                 .w(px(place.width))
                 .h(px(place.height))
                 .cursor_pointer()
-                .on_click(Self::opens_attachment(images, index, cx));
+                .on_click(self.opens_attachment(images, index, cx));
             frame =
                 frame.child(match self.attachment(row, image, (place.width, place.height), Fit::Cover, window, cx) {
                     Loaded::Ready(picture) => {
@@ -328,6 +328,7 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> Loaded {
         let request = ImageRequest {
+            host: self.host(),
             asset: Asset::Attachment { attachment_id: image.id.clone() },
             space: space(size, fit, window),
         };

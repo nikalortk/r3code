@@ -16,7 +16,7 @@ use super::{Asset, ImageRequest, Options, http, session, socket, socket::Socket}
 use crate::{
     PROTOCOL_VERSION,
     attachment::{File, Kind},
-    model::{Environment, Id, TurnItem},
+    model::{Environment, Host, Id, Key, TurnItem, new_id},
     models::Models,
     prompt::{Prompt, Uploaded},
     raster::{self, Pixels},
@@ -76,6 +76,11 @@ pub enum Command {
     LoadCheckout(Arc<str>),
     /// Asks for the project of threads that belong to no project.
     LoadScratch,
+    /// Keeps a project at the top of lists, or no longer does.
+    Pin {
+        project: Id,
+        is_pinned: bool,
+    },
     /// Tries to connect now instead of a little later.
     Reconnect,
 }
@@ -117,6 +122,8 @@ pub enum Update {
         checkout: Checkout,
     },
     Scratch(Result<Id, String>),
+    /// Why a project could not be pinned, or its pin not be removed.
+    NotPinned(String),
 }
 
 /// What a new thread in a folder can start from.
@@ -181,7 +188,7 @@ enum Error {
 
 async fn serve(options: &Options, mut commands: UnboundedReceiver<Command>, updates: UnboundedSender<Update>) {
     let (finished, mut results) = unbounded_channel();
-    let mut state = State::new(updates, finished);
+    let mut state = State::new(options.host, updates, finished);
     let mut retry = FIRST_RETRY;
     loop {
         let (connection, mut heard) = tokio::select! {
@@ -239,6 +246,10 @@ async fn connect(options: &Options) -> Result<(Arc<Server>, Environment, Socket)
     let environment: Environment = serde_json::from_slice(&environment).map_err(|_| http::Error::Unreachable)?;
     if environment.orchestration_protocol_version.is_some_and(|version| version != PROTOCOL_VERSION) {
         return Err(socket::Error::Incompatible.into());
+    }
+    if options.environment.as_ref().is_some_and(|expected| *expected != environment.environment_id) {
+        // Its token is not for others to see.
+        return Err(session::Error::Stranger.into());
     }
     let mut token = session::sign_in(options, &environment.environment_id, false).await?;
     let mut socket = Socket::connect(&host, &token).await;
@@ -320,6 +331,10 @@ enum Call {
     /// Comes after the branches, to complete what is known about a folder.
     ProjectFile(Arc<str>),
     Scratch,
+    Pin {
+        project: Id,
+        is_pinned: bool,
+    },
 }
 
 /// A file for a prompt.
@@ -355,6 +370,7 @@ struct Loaded {
 }
 
 struct State {
+    host: Host,
     updates: UnboundedSender<Update>,
     finished: UnboundedSender<Finished>,
     /// Set while there is a connection.
@@ -382,8 +398,9 @@ struct State {
 }
 
 impl State {
-    fn new(updates: UnboundedSender<Update>, finished: UnboundedSender<Finished>) -> Self {
+    fn new(host: Host, updates: UnboundedSender<Update>, finished: UnboundedSender<Finished>) -> Self {
         Self {
+            host,
             updates,
             finished,
             server: None,
@@ -391,7 +408,7 @@ impl State {
             calls: FxHashMap::default(),
             last_call: 0,
             wanted: FxHashSet::default(),
-            shell: ShellState::default(),
+            shell: ShellState::new(host),
             shell_changed: false,
             open: None,
             threads: Vec::new(),
@@ -456,6 +473,11 @@ impl State {
             }
             Command::LoadCheckout(folder) => self.want(Call::Branches(folder)),
             Command::LoadScratch => self.want(Call::Scratch),
+            // By the time there is a connection again, the user may want something else.
+            Command::Pin { .. } if self.server.is_none() => {
+                _ = self.updates.send(Update::NotPinned("Its computer is not connected.".to_owned()));
+            }
+            Command::Pin { project, is_pinned } => self.call(Call::Pin { project, is_pinned }),
             Command::Reconnect => {}
         }
     }
@@ -613,6 +635,15 @@ impl State {
             relative_path: &'a str,
             allow_missing: bool,
         }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Pin<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+            command_id: Id,
+            project_id: &'a str,
+            pinned: bool,
+        }
 
         if self.server.is_none() {
             return;
@@ -674,6 +705,11 @@ impl State {
                 request(&id, "projects.readFile", payload)
             }
             Call::Scratch => request(&id, "projects.ensureScratch", Empty {}),
+            Call::Pin { project, is_pinned } => {
+                let payload =
+                    Pin { kind: "project.update", command_id: new_id(), project_id: project, pinned: *is_pinned };
+                request(&id, "projects.mutate", payload)
+            }
         };
         self.last_call = number;
         self.outbox.push(message);
@@ -693,8 +729,8 @@ impl State {
         tokio::spawn(async move {
             let path = format!(
                 "/api/orchestration/threads/{}/history?cursor={}",
-                percent_encode(&thread),
-                percent_encode(&cursor)
+                http::percent_encode(&thread),
+                http::percent_encode(&cursor)
             );
             let page = http::get(&server.host, &path, Some(&server.token)).await;
             if page.is_err() {
@@ -921,6 +957,11 @@ impl State {
                 let project = value.and_then(|value| serde_json::from_str::<Scratch>(value).ok());
                 _ = self.updates.send(Update::Scratch(project.map(|project| project.project_id).ok_or(reason)));
             }
+            Call::Pin { .. } => {
+                if !matches!(exit, Exit::Success(_)) {
+                    _ = self.updates.send(Update::NotPinned(reason));
+                }
+            }
         }
         Ok(())
     }
@@ -1058,7 +1099,7 @@ impl State {
         }
         let Some(open) = &self.open else { return };
         let Some(loaded) = self.threads.first_mut().filter(|loaded| loaded.thread.id == *open) else { return };
-        let folder = self.shell.shell().folder(open);
+        let folder = self.shell.shell().folder(&Key::new(self.host, open.clone()));
         let has_moved = loaded.thread.is_loaded() && loaded.cache.folder() != folder;
         if (std::mem::take(&mut loaded.is_changed) || has_moved) && loaded.thread.is_loaded() {
             self.published_at = Instant::now();
@@ -1089,20 +1130,6 @@ fn shortened(reason: &str) -> String {
     }
 }
 
-/// Escapes everything that has a meaning in a URL.
-fn percent_encode(text: &str) -> String {
-    use std::fmt::Write;
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            encoded.push(char::from(byte));
-        } else {
-            _ = write!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -1111,7 +1138,7 @@ mod tests {
 
     fn state() -> (State, UnboundedReceiver<Update>) {
         let ((updates, received), (finished, _)) = (unbounded_channel(), unbounded_channel());
-        (State::new(updates, finished), received)
+        (State::new(Host::LOCAL, updates, finished), received)
     }
 
     fn connect(state: &mut State) {
@@ -1215,7 +1242,8 @@ mod tests {
         use crate::raster::{Fit, Space};
         let (mut state, mut updates) = state();
         let space = Space { width: 10, height: 10, fit: Fit::Icon };
-        let image = ImageRequest { asset: Asset::ProjectFavicon { cwd: "/p".into(), path: None }, space };
+        let image =
+            ImageRequest { host: Host::LOCAL, asset: Asset::ProjectFavicon { cwd: "/p".into(), path: None }, space };
         state.command(Command::LoadImage(image.clone()));
         connect(&mut state);
         let request = sent(&mut state).pop().unwrap();
@@ -1335,7 +1363,7 @@ mod tests {
 
     #[test]
     fn urls_are_escaped() {
-        assert_eq!(percent_encode("import:claude/é a-1._~"), "import%3Aclaude%2F%C3%A9%20a-1._~");
+        assert_eq!(http::percent_encode("import:claude/é a-1._~"), "import%3Aclaude%2F%C3%A9%20a-1._~");
         assert_eq!([1, 2, 5, 60].map(|n| retry_after(n).as_millis()), [250, 500, 4000, 5000]);
     }
 

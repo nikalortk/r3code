@@ -285,6 +285,11 @@ impl Models {
         self.providers.iter().find(|provider| *provider.id == *id)
     }
 
+    /// Whether a model that was used elsewhere is here, too.
+    pub fn has(&self, selection: &ModelSelection) -> bool {
+        self.find(selection).is_some()
+    }
+
     fn find(&self, selection: &ModelSelection) -> Option<&Model> {
         self.provider(&selection.instance_id)?.models.iter().find(|model| model.slug == selection.model)
     }

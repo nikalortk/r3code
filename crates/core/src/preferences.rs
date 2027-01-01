@@ -7,15 +7,19 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::groups::Filter;
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Preferences {
     pub sidebar_open: bool,
+    /// What the sidebar lists.
+    pub filter: Filter,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { sidebar_open: true }
+        Self { sidebar_open: true, filter: Filter::default() }
     }
 }
 
@@ -65,7 +69,8 @@ mod tests {
         let file = folder.join("r3code/preferences.json");
         assert!(Preferences::read(&file).sidebar_open, "the first start shows everything");
         for sidebar_open in [false, true] {
-            let preferences = Preferences { sidebar_open };
+            let filter = Filter { projects: vec!["p".into()], excluded_environments: vec!["e".into()] };
+            let preferences = Preferences { sidebar_open, filter };
             preferences.write(&file).unwrap();
             assert_eq!(Preferences::read(&file), preferences);
         }

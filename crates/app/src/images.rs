@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Instant};
 use gpui::{AppContext, Context, RenderImage, Window};
 use image::{Frame, RgbaImage};
 use r3code_core::{
-    client::{Client, Command, ImageRequest},
+    client::{Clients, Command, ImageRequest},
     raster::{self, Pixels},
     sidebar::Monogram,
 };
@@ -50,7 +50,7 @@ pub enum Loaded {
 }
 
 pub struct Images {
-    client: Client,
+    clients: Clients,
     entries: FxHashMap<ImageRequest, (Loaded, Instant)>,
     /// Drawings, by what they show and their side in pixels, and by how many looks came before.
     monograms: FxHashMap<(Monogram, u32, u32), Loaded>,
@@ -60,8 +60,8 @@ pub struct Images {
 }
 
 impl Images {
-    pub fn new(client: Client) -> Self {
-        Self { client, entries: FxHashMap::default(), monograms: FxHashMap::default(), look: 0, bytes: 0, arrived: 0 }
+    pub fn new(clients: Clients) -> Self {
+        Self { clients, entries: FxHashMap::default(), monograms: FxHashMap::default(), look: 0, bytes: 0, arrived: 0 }
     }
 
     /// Returns the image, and asks for it when it is needed for the first time.
@@ -70,7 +70,7 @@ impl Images {
             *seen_at = Instant::now();
             return loaded.clone();
         }
-        self.client.send(Command::LoadImage(request.clone()));
+        self.clients.send(request.host, Command::LoadImage(request.clone()));
         self.entries.insert(request, (Loaded::Pending, Instant::now()));
         Loaded::Pending
     }

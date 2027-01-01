@@ -218,8 +218,11 @@ impl ThreadView {
         for (place, image) in images.iter().enumerate() {
             let known = image.dimensions.map(|dimensions| fit((dimensions.width, dimensions.height), most));
             let asset = self.viewed_asset(image);
-            let loaded =
-                if image.pending { Loaded::Pending } else { self.picture(&row.id, ImageRequest { asset, space }, cx) };
+            let loaded = if image.pending {
+                Loaded::Pending
+            } else {
+                self.picture(&row.id, ImageRequest { host: self.host(), asset, space }, cx)
+            };
             strip = strip.child(match loaded {
                 Loaded::Ready(picture) => frame(fit(picture.natural, most))
                     .child(img(picture.image).size_full().rounded(px(theme().round(8.))).object_fit(ObjectFit::Contain))

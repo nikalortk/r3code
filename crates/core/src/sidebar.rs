@@ -5,7 +5,7 @@ use std::{cmp::Reverse, sync::Arc};
 use rustc_hash::FxHashMap;
 
 use crate::{
-    model::{Id, Project, ProjectIcon, PullRequest, PullRequestState, RunStatus, ThreadShell},
+    model::{Id, Key, Project, ProjectIcon, PullRequest, PullRequestState, RunStatus, ThreadShell},
     shell::Shell,
     time::{Ts, relative},
 };
@@ -65,14 +65,13 @@ impl Sidebar {
     }
 }
 
-fn is_listed(thread: &ThreadShell) -> bool {
+pub(crate) fn is_listed(thread: &ThreadShell) -> bool {
     thread.archived_at.is_none() && thread.deleted_at.is_none() && thread.lineage.is_listed()
 }
 
 /// The thread that the user wrote in last. A new one starts in the same project.
 pub fn written_last(shell: &Shell) -> Option<&Arc<ThreadShell>> {
-    let has_project =
-        |thread: &ThreadShell| thread.project_id.as_deref().is_some_and(|project| shell.project(project).is_some());
+    let has_project = |thread: &ThreadShell| shell.project_of(thread).is_some();
     let threads = shell.threads.iter().filter(|thread| is_listed(thread) && has_project(thread));
     threads.max_by_key(|thread| thread.latest_user_authored_message_at.unwrap_or(thread.created_at))
 }
@@ -138,18 +137,18 @@ fn woke(thread: &ThreadShell, visits: &Visits, now: Ts) -> bool {
 /// When the user last saw which thread in this window. The server hears of visits only from
 /// clients that may change threads.
 #[derive(Clone, Debug, Default)]
-pub struct Visits(FxHashMap<Id, Ts>);
+pub struct Visits(FxHashMap<Key, Ts>);
 
 impl Visits {
     /// The user sees the thread as it is now.
     pub fn record(&mut self, thread: &ThreadShell, now: Ts) {
         let woke_at = thread.snoozed_until.filter(|until| *until <= now).unwrap_or_default();
-        self.0.insert(thread.id.clone(), thread.updated_at.max(woke_at));
+        self.0.insert(thread.key(), thread.updated_at.max(woke_at));
     }
 
     /// The last visit in any client.
     pub fn last(&self, thread: &ThreadShell) -> Option<Ts> {
-        thread.last_visited_at.max(self.0.get(&thread.id).copied())
+        thread.last_visited_at.max(self.0.get(&thread.key()).copied())
     }
 }
 

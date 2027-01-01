@@ -10,6 +10,7 @@ use gpui::{
 };
 use r3code_core::{
     client::{Asset, ImageRequest},
+    model::Host,
     raster::{Fit, Space},
     theme::css::Part,
 };
@@ -48,6 +49,8 @@ const NOTE: (f32, f32) = (512., 192.);
 /// Pictures that belong together, and which of them to show first.
 #[derive(Clone)]
 pub struct Gallery {
+    /// The environment that has them.
+    pub host: Host,
     pub shown: Vec<Shown>,
     pub index: usize,
     /// Whether these belong to a prompt that is still being written.
@@ -309,7 +312,7 @@ impl Viewer {
                 self.view.zoom > 1. && self.detail.is_none() && self.whole.as_ref().is_some_and(Picture::is_scaled);
             let wanted = if needs_detail { detail } else { whole };
             let asset = self.shown().asset.clone();
-            let request = self.awaited.take().unwrap_or(ImageRequest { asset, space: wanted });
+            let request = self.awaited.take().unwrap_or(ImageRequest { host: self.gallery.host, asset, space: wanted });
             let space = request.space;
             match self.images.update(cx, |images, _| images.get(request.clone())) {
                 Loaded::Pending => {

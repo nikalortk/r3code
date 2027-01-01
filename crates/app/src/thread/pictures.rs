@@ -70,7 +70,7 @@ impl ThreadView {
             _ => {}
         }
         if !shown.is_empty() {
-            cx.emit(Gallery { shown, index, is_draft: false });
+            cx.emit(Gallery { host: self.host(), shown, index, is_draft: false });
         }
     }
 
@@ -102,12 +102,13 @@ impl ThreadView {
             }
         }
         if !shown.is_empty() {
-            cx.emit(Gallery { shown, index: opened, is_draft: false });
+            cx.emit(Gallery { host: self.host(), shown, index: opened, is_draft: false });
         }
     }
 
     /// What clicking one of the images of a prompt does.
     pub(super) fn opens_attachment(
+        &self,
         images: &[Attachment],
         index: usize,
         cx: &Context<Self>,
@@ -118,13 +119,14 @@ impl ThreadView {
             size: None,
             preview: None,
         });
-        let gallery = Gallery { shown: shown.collect(), index, is_draft: false };
+        let gallery = Gallery { host: self.host(), shown: shown.collect(), index, is_draft: false };
         let view = cx.weak_entity();
         move |_, _, cx| _ = view.update(cx, |_, cx| cx.emit(gallery.clone()))
     }
 
     pub(super) fn viewed_asset(&self, image: &ViewedImage) -> Asset {
-        Asset::MediaFile { thread_id: self.thread.clone().unwrap_or_default(), path: image.path.clone() }
+        let thread_id = self.thread.as_ref().map(|thread| thread.id.clone()).unwrap_or_default();
+        Asset::MediaFile { thread_id, path: image.path.clone() }
     }
 
     /// `None` for an image that is known not to be there. `space` is what it has in the thread.
@@ -136,7 +138,7 @@ impl ThreadView {
         space: Space,
         cx: &App,
     ) -> Option<Shown> {
-        let request = ImageRequest { asset, space };
+        let request = ImageRequest { host: self.host(), asset, space };
         let preview = match self.images.read(cx).known(&request) {
             Some(Loaded::Missing) => return None,
             Some(Loaded::Ready(picture)) => Some(picture.clone()),

@@ -9,6 +9,7 @@ mod details;
 mod document;
 mod editor;
 mod files;
+mod filter_menu;
 mod header;
 mod images;
 mod landing;
@@ -30,8 +31,8 @@ use gpui::{
     WindowOptions, actions, px, size,
 };
 use r3code_core::{
-    client::{Client, Command, Options},
-    model::Id,
+    client::{self, Clients, Command, Options},
+    model::{Host, Key},
 };
 
 use crate::{
@@ -44,10 +45,16 @@ actions!(r3code, [Quit]);
 
 fn main() {
     set_text_weight();
+    let mut arguments = std::env::args().skip(1);
+    let thread = arguments.next();
+    if thread.as_deref() == Some("pair") {
+        pair(&arguments.next().unwrap_or_default());
+        return;
+    }
+    let thread = thread.map(|id| Key::new(Host::LOCAL, id));
     // The server answers and fontconfig looks up fonts while the window opens.
-    let (client, updates) = Client::start(Options::from_env());
-    let thread: Option<Id> = std::env::args().nth(1).map(Into::into);
-    client.send(Command::Open(thread.clone()));
+    let (clients, updates) = Clients::start(Options::from_env());
+    clients.send(Host::LOCAL, Command::Open(thread.as_ref().map(|key| key.id.clone())));
     let families = std::thread::spawn(Families::of_this_computer);
     let mut themes = r3code_core::theme::follow();
     gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
@@ -74,10 +81,21 @@ fn main() {
             app_id: Some("r3code".into()),
             ..Default::default()
         };
-        cx.open_window(options, move |window, cx| cx.new(|cx| Root::new(client, updates, thread, look, window, cx)))
+        cx.open_window(options, move |window, cx| cx.new(|cx| Root::new(clients, updates, thread, look, window, cx)))
             .detach();
         cx.activate(true);
     });
+}
+
+/// Lets the app connect to T3 Code on another computer from the next start on.
+fn pair(link: &str) {
+    match client::pair(link) {
+        Ok(paired) => println!("R3 Code will connect to {} from its next start on.", paired.label),
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// GPUI makes light text on a dark background heavier than the font has it. T3 Code does not, and

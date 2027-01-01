@@ -40,6 +40,20 @@ pub async fn post(host: &str, path: &str, content_type: &str, body: Bytes) -> Re
     timeout(UPLOAD_TIMEOUT, send(host, request, body)).await.map_err(|_| Error::TimedOut)?
 }
 
+/// Escapes everything that has a meaning in a URL.
+pub fn percent_encode(text: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
 async fn send(host: &str, request: request::Builder, body: Bytes) -> Result<Bytes, Error> {
     let request = request.header(header::HOST, host).header("x-t3-orchestration-protocol", PROTOCOL_VERSION);
     let request = request.body(Full::new(body)).map_err(|_| Error::Unreachable)?;

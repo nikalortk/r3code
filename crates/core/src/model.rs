@@ -13,6 +13,28 @@ use crate::time::Ts;
 
 pub type Id = Arc<str>;
 
+/// One of the environments that this app is connected to, by its place among them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Host(pub usize);
+
+impl Host {
+    /// T3 Code on this computer.
+    pub const LOCAL: Self = Self(0);
+}
+
+/// Names a thread or a project among those of all environments.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub host: Host,
+    pub id: Id,
+}
+
+impl Key {
+    pub fn new(host: Host, id: impl Into<Id>) -> Self {
+        Self { host, id: id.into() }
+    }
+}
+
 /// Makes up an id that nothing else has.
 pub fn new_id() -> Id {
     uuid::Uuid::new_v4().to_string().into()
@@ -93,8 +115,14 @@ impl InputIntent {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
+    /// Where it is. The server doesn't say so, because it only knows its own projects.
+    #[serde(skip)]
+    pub host: Host,
     pub id: Id,
     pub title: Arc<str>,
+    /// Whether the user chose the title. Otherwise it is the folder's name.
+    #[serde(default, deserialize_with = "nullable")]
+    pub has_custom_title: bool,
     #[serde(default, deserialize_with = "nullable")]
     pub workspace_root: Arc<str>,
     #[serde(default)]
@@ -114,6 +142,14 @@ pub struct Project {
     pub pinned_at: Option<Ts>,
     #[serde(default)]
     pub archived_at: Option<Ts>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub updated_at: Option<Ts>,
+}
+
+impl Project {
+    pub fn key(&self) -> Key {
+        Key::new(self.host, self.id.clone())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -125,6 +161,25 @@ pub struct RepositoryIdentity {
     pub owner: Option<Arc<str>>,
     #[serde(default)]
     pub name: Option<Arc<str>>,
+    /// The same for all clones of a repository, on every computer.
+    #[serde(default)]
+    pub canonical_key: Option<Arc<str>>,
+    #[serde(default)]
+    pub display_name: Option<Arc<str>>,
+    /// The repository's own folder, which can be above the project's.
+    #[serde(default)]
+    pub root_path: Option<Arc<str>>,
+    /// The repository that a fork is known by.
+    #[serde(default, deserialize_with = "lenient")]
+    pub origin: Option<RepositoryOrigin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryOrigin {
+    pub canonical_key: Arc<str>,
+    #[serde(default)]
+    pub display_name: Option<Arc<str>>,
 }
 
 /// An icon the user chose for a project.
@@ -236,6 +291,9 @@ pub struct PullRequestSnapshot {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadShell {
+    /// Where it is. The server doesn't say so, because it only knows its own threads.
+    #[serde(skip)]
+    pub host: Host,
     pub id: Id,
     #[serde(default)]
     pub project_id: Option<Id>,
@@ -323,6 +381,16 @@ pub struct ThreadShell {
     pub deleted_at: Option<Ts>,
 }
 
+impl ThreadShell {
+    pub fn key(&self) -> Key {
+        Key::new(self.host, self.id.clone())
+    }
+
+    pub fn project_key(&self) -> Option<Key> {
+        Some(Key::new(self.host, self.project_id.clone()?))
+    }
+}
+
 /// `GET /.well-known/t3/environment`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -336,6 +404,16 @@ pub struct Environment {
     pub server_version: Option<Arc<str>>,
     #[serde(default)]
     pub orchestration_protocol_version: Option<u32>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub capabilities: Capabilities,
+}
+
+/// What not every server can do.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Capabilities {
+    /// Whether projects can be pinned.
+    pub project_organization: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

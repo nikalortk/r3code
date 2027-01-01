@@ -15,7 +15,7 @@ use super::Options;
 use crate::{preferences, time::Ts};
 
 /// What this app may do: read everything, start threads and send prompts.
-const SCOPES: [&str; 3] = ["orchestration:read", "orchestration:operate", "filesystem:read"];
+pub const SCOPES: [&str; 3] = ["orchestration:read", "orchestration:operate", "filesystem:read"];
 const RENEW_BEFORE_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +28,8 @@ pub enum Error {
     NoCli,
     #[error("Couldn't sign in to T3 Code: {0}")]
     SignIn(String),
+    #[error("Another T3 Code answers at this address")]
+    Stranger,
     #[error("Couldn't start T3 Code with fake models: {0}")]
     Dev(String),
 }
@@ -75,7 +77,11 @@ pub fn find_server(options: &Options) -> Result<String, Error> {
         }
     };
     let host = origin.trim().trim_end_matches('/').strip_prefix("http://").ok_or(Error::Address)?;
-    Ok(if host.contains(':') { host.to_owned() } else { format!("{host}:80") })
+    Ok(with_port(host))
+}
+
+pub fn with_port(host: &str) -> String {
+    if host.contains(':') { host.to_owned() } else { format!("{host}:80") }
 }
 
 /// Every server has its own sessions.
@@ -104,7 +110,7 @@ pub async fn sign_in(options: &Options, environment_id: &str, renew: bool) -> Re
     Ok(session.token)
 }
 
-fn store(file: &Path, session: &Session) -> std::io::Result<()> {
+pub fn store(file: &Path, session: &impl Serialize) -> std::io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }

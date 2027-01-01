@@ -102,6 +102,7 @@ pub fn project_icon(
         return tile.child(monogram(cx));
     }
     let request = ImageRequest {
+        host: project.host,
         asset: Asset::ProjectFavicon { cwd: project.workspace_root.clone(), path: project.favicon_path.clone() },
         space: Space { width: side, height: side, fit: Fit::Icon },
     };
@@ -213,7 +214,7 @@ pub fn shared(text: &Arc<str>) -> SharedString {
 }
 
 /// A small button with a word on it.
-pub fn outline_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+pub fn outline_button(id: impl Into<ElementId>, label: impl IntoElement) -> Stateful<Div> {
     styled(div().border_color(theme().button_edge).bg(theme().button), Part::Button)
         .id(id)
         .flex()

@@ -93,6 +93,7 @@ icons! {
     PenLine = "pen-line",
     Pencil = "pencil",
     Pin = "pin",
+    PinOff = "pin-off",
     Play = "play",
     Plus = "plus",
     PullRequest = "git-pull-request-arrow",

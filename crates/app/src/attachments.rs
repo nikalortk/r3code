@@ -9,7 +9,7 @@ use gpui::{
 use r3code_core::{
     attachment::File,
     client::{Asset, ImageRequest},
-    model::Id,
+    model::{Host, Id},
     raster::Fit,
 };
 
@@ -34,6 +34,8 @@ const HIGHEST: f32 = 3. * SIDE + 2.5 * GAP;
 
 pub struct Attached {
     pub id: Id,
+    /// The environment that it goes to.
+    pub host: Host,
     pub file: Arc<File>,
     pub progress: Progress,
 }
@@ -101,7 +103,8 @@ fn tile(
     cx: &mut App,
 ) -> impl IntoElement + use<> {
     let id = &attached.id;
-    let request = ImageRequest { asset: Asset::Upload(id.clone()), space: space((SIDE, SIDE), Fit::Cover, window) };
+    let asset = Asset::Upload(id.clone());
+    let request = ImageRequest { host: attached.host, asset, space: space((SIDE, SIDE), Fit::Cover, window) };
     let picture = match images.update(cx, |images, _| images.get(request)) {
         Loaded::Ready(picture) => Some(
             img(picture.image)
@@ -183,7 +186,7 @@ fn tile(
 }
 
 fn line(attached: &Attached, on_press: &OnPress) -> impl IntoElement + use<> {
-    let Attached { id, file, progress } = attached;
+    let Attached { id, file, progress, .. } = attached;
     let (picture, color) = file_icon(&file.name);
     let about = match progress {
         Progress::Uploading { is_slow: true } => "Uploading".into(),
@@ -224,6 +227,7 @@ mod tests {
     #[test]
     fn files_make_the_box_taller() {
         let file = |name: &str, bytes: &[u8]| Attached {
+            host: Host::LOCAL,
             id: name.into(),
             file: File::new(name, bytes.to_vec()).unwrap().into(),
             progress: Progress::Done,
