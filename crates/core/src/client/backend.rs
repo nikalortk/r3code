@@ -21,6 +21,7 @@ use crate::{
     models::Models,
     prompt::{Prompt, Uploaded},
     raster::{self, Pixels},
+    search::{MessageMatch, MessageQuery},
     shell::{Applied, Shell, ShellState},
     thread::ThreadState,
     timeline::{entry::Cache, rows::Timeline},
@@ -84,6 +85,8 @@ pub enum Command {
         project: Id,
         is_pinned: bool,
     },
+    /// Finds threads by their messages. Only the last search is answered.
+    Search(Option<Arc<MessageQuery>>),
     /// Tries to connect now instead of a little later.
     Reconnect,
 }
@@ -130,6 +133,10 @@ pub enum Update {
         checkout: Checkout,
     },
     Scratch(Result<Id, String>),
+    Found {
+        query: Arc<MessageQuery>,
+        matches: Result<Vec<MessageMatch>, String>,
+    },
     /// Why a project could not be pinned, or its pin not be removed.
     NotPinned {
         is_pinned: bool,
@@ -343,6 +350,7 @@ enum Call {
         project: Id,
         is_pinned: bool,
     },
+    Search(Arc<MessageQuery>),
 }
 
 /// A file for a prompt.
@@ -487,6 +495,15 @@ impl State {
                 _ = self.updates.send(Update::NotPinned { is_pinned, reason });
             }
             Command::Pin { project, is_pinned } => self.call(Call::Pin { project, is_pinned }),
+            Command::Search(query) => {
+                let before = self.wanted.extract_if(|call| matches!(call, Call::Search(_))).collect::<Vec<_>>();
+                for call in before {
+                    self.cancel(&call);
+                }
+                if let Some(query) = query {
+                    self.want(Call::Search(query));
+                }
+            }
             Command::Reconnect => {}
         }
     }
@@ -575,8 +592,12 @@ impl State {
     }
 
     fn unsubscribe(&mut self, id: &Id) {
-        let call = Call::Thread(id.clone());
-        if let Some(number) = self.calls.iter().find_map(|(&number, known)| (*known == call).then_some(number)) {
+        self.cancel(&Call::Thread(id.clone()));
+    }
+
+    /// Lets the server stop working on a request.
+    fn cancel(&mut self, call: &Call) {
+        if let Some(number) = self.calls.iter().find_map(|(&number, known)| (known == call).then_some(number)) {
             self.calls.remove(&number);
             self.outbox.push(wire::control(&ClientMessage::Interrupt { request_id: &number.to_string() }));
         }
@@ -653,6 +674,13 @@ impl State {
             project_id: &'a str,
             pinned: bool,
         }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SearchThreads<'a> {
+            query: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            project_ids: Option<&'a [Id]>,
+        }
 
         if self.server.is_none() {
             return;
@@ -722,6 +750,10 @@ impl State {
                 let payload =
                     Pin { kind: "project.update", command_id: new_id(), project_id: project, pinned: *is_pinned };
                 request(&id, "projects.mutate", payload)
+            }
+            Call::Search(query) => {
+                let payload = SearchThreads { query: &query.text, project_ids: query.projects.as_deref() };
+                request(&id, "orchestration.searchThreads", payload)
             }
         };
         self.last_call = number;
@@ -882,6 +914,10 @@ impl State {
         struct Scratch {
             project_id: Id,
         }
+        #[derive(Deserialize)]
+        struct Matches {
+            matches: Vec<MessageMatch>,
+        }
 
         let (value, reason) = match exit {
             Exit::Success(value) => (*value, String::new()),
@@ -979,6 +1015,12 @@ impl State {
                 if !matches!(exit, Exit::Success(_)) {
                     _ = self.updates.send(Update::NotPinned { is_pinned, reason });
                 }
+            }
+            Call::Search(query) => {
+                self.wanted.remove(&Call::Search(query.clone()));
+                let found = value.and_then(|value| serde_json::from_str::<Matches>(value).ok());
+                let matches = found.map(|found| found.matches).ok_or(reason);
+                _ = self.updates.send(Update::Found { query, matches });
             }
         }
         Ok(())

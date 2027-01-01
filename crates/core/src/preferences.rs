@@ -3,6 +3,7 @@
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
@@ -17,11 +18,16 @@ pub struct Preferences {
     pub sidebar_width: Option<f32>,
     /// What the sidebar lists.
     pub filter: Filter,
+    /// What the user searched for, the last one first.
+    pub searches: Vec<Arc<str>>,
 }
+
+/// Searches from longer ago are forgotten.
+const KEPT_SEARCHES: usize = 10;
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { sidebar_open: true, sidebar_width: None, filter: Filter::default() }
+        Self { sidebar_open: true, sidebar_width: None, filter: Filter::default(), searches: Vec::new() }
     }
 }
 
@@ -33,6 +39,18 @@ impl Preferences {
 
     pub fn store(&self) -> io::Result<()> {
         self.write(&file())
+    }
+
+    /// Puts a search before all others. Returns whether that is a change.
+    pub fn remember_search(&mut self, query: &str) -> bool {
+        let query = query.trim();
+        if query.is_empty() || self.searches.first().is_some_and(|last| **last == *query) {
+            return false;
+        }
+        self.searches.retain(|other| **other != *query);
+        self.searches.insert(0, query.into());
+        self.searches.truncate(KEPT_SEARCHES);
+        true
     }
 
     fn read(file: &Path) -> Self {
@@ -66,13 +84,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_last_searches_are_remembered() {
+        let mut preferences = Preferences::default();
+        for query in ["a", " b ", "a", "a", "", "  "] {
+            preferences.remember_search(query);
+        }
+        assert_eq!(preferences.searches, ["a".into(), "b".into()]);
+        for query in 0..20 {
+            assert!(preferences.remember_search(&query.to_string()));
+        }
+        assert_eq!((&*preferences.searches[0], preferences.searches.len()), ("19", 10));
+    }
+
+    #[test]
     fn preferences_outlast_a_restart() {
         let folder = env::temp_dir().join(format!("r3code-preferences-{}", std::process::id()));
         let file = folder.join("r3code/preferences.json");
         assert!(Preferences::read(&file).sidebar_open, "the first start shows everything");
         for (sidebar_open, sidebar_width) in [(false, None), (true, Some(312.5))] {
             let filter = Filter { projects: vec!["p".into()], excluded_environments: vec!["e".into()] };
-            let preferences = Preferences { sidebar_open, sidebar_width, filter };
+            let searches = vec!["sidebar".into()];
+            let preferences = Preferences { sidebar_open, sidebar_width, filter, searches };
             preferences.write(&file).unwrap();
             assert_eq!(Preferences::read(&file), preferences);
         }
