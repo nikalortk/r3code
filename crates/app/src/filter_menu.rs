@@ -17,7 +17,7 @@ use crate::{
     assets::{Icon, icon},
     editor::{self, Editor},
     images::Images,
-    sidebar,
+    sidebar::{self, Place},
     theme::{fade, theme},
     ui,
 };
@@ -67,6 +67,8 @@ struct Drag {
 pub struct FilterMenu {
     images: Entity<Images>,
     listed: Arc<Listed>,
+    /// Where the sidebar with its button is.
+    place: Place,
     /// The projects' keys, in the order from when the popup opened. A project that gets pinned
     /// doesn't run away from the pointer.
     order: Vec<Arc<str>>,
@@ -84,7 +86,13 @@ impl EventEmitter<FilterEvent> for FilterMenu {}
 impl EventEmitter<DismissEvent> for FilterMenu {}
 
 impl FilterMenu {
-    pub fn new(images: Entity<Images>, listed: Arc<Listed>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        images: Entity<Images>,
+        listed: Arc<Listed>,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         let search = cx.new(|cx| Editor::line(window, cx));
         search.update(cx, |search, cx| search.focus(window, cx));
@@ -95,6 +103,7 @@ impl FilterMenu {
             images,
             order: Vec::new(),
             listed,
+            place,
             search,
             query: String::new(),
             rows: Vec::new(),
@@ -107,6 +116,11 @@ impl FilterMenu {
         menu.active = menu.rows.iter().position(|row| Some(row) == chosen.as_ref()).unwrap_or(0);
         menu.scroll.scroll_to_item(menu.active);
         menu
+    }
+
+    pub fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.place = place;
+        cx.notify();
     }
 
     pub fn set_listed(&mut self, listed: Arc<Listed>, cx: &mut Context<Self>) {
@@ -435,7 +449,7 @@ impl FilterMenu {
 impl Render for FilterMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
-        let (left, button_bottom) = sidebar::filter_place(window);
+        let (left, button_bottom) = sidebar::filter_place(self.place);
         let left = left.min(f32::from(viewport.width) - WIDTH - MARGIN);
         let top = button_bottom + GAP;
         let has_environments = self.has_environments();

@@ -5,10 +5,10 @@ mod drafts;
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, ClipboardItem, Context, DismissEvent, Div, DragMoveEvent, Entity,
-    ExternalPaths, FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseButton, NavigationDirection,
-    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Task,
-    Window, actions, div, prelude::FluentBuilder, px,
+    AnyElement, AnyView, App, AppContext, BoxShadow, ClipboardItem, Context, DismissEvent, Div, DragMoveEvent, Entity,
+    ExternalPaths, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
+    NavigationDirection, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled, Task, Window, actions, div, point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     client::{Changes, Checkout, Clients, Command, Connection, Update, Updates},
@@ -40,7 +40,7 @@ use crate::{
     model_picker::{self, Chosen, ModelPicker},
     project_picker::{Picked, ProjectPicker},
     sidebar::{self, DraftCard, Limit, SidebarEvent, SidebarView},
-    theme::{Fonts, fade, theme},
+    theme::{BLACK, Fonts, fade, theme},
     thread::{COMPOSER_MARGIN, MenuRequest, Selecting, ThreadView},
     ui,
     viewer::{AddToChat, Gallery, Viewer},
@@ -109,6 +109,11 @@ pub struct Root {
     told: Vec<Told>,
     images: Entity<Images>,
     sidebar: Entity<SidebarView>,
+    place: sidebar::Place,
+    /// Whether the sidebar lies over the page, in a window that is too narrow for both.
+    is_sheet_open: bool,
+    /// Keeps the keys from the prompt behind the sidebar.
+    sheet_focus: FocusHandle,
     preferences: Preferences,
     thread: Entity<ThreadView>,
     overlay: Option<Overlay>,
@@ -157,7 +162,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Self {
         let images = cx.new(|_| Images::new(clients.clone()));
-        let sidebar = cx.new(|cx| SidebarView::new(images.clone(), cx));
+        let place = sidebar::Place::new(window.viewport_size().width.into(), look.text_scale);
+        let sidebar = cx.new(|cx| SidebarView::new(images.clone(), place, cx));
         let thread = cx.new(|cx| ThreadView::new(clients.clone(), images.clone(), cx));
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
             SidebarEvent::Open(key) => this.open(Some(key.clone()), window, cx),
@@ -223,6 +229,9 @@ impl Root {
             clients,
             images,
             sidebar,
+            place,
+            is_sheet_open: false,
+            sheet_focus: cx.focus_handle(),
             preferences: Preferences::load(),
             thread,
             overlay: None,
@@ -398,8 +407,8 @@ impl Root {
     }
 
     fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (images, listed) = (self.images.clone(), self.listed.clone());
-        let menu = cx.new(|cx| FilterMenu::new(images, listed, window, cx));
+        let (images, listed, place) = (self.images.clone(), self.listed.clone(), self.place);
+        let menu = cx.new(|cx| FilterMenu::new(images, listed, place, window, cx));
         cx.subscribe_in(&menu, window, Self::dismiss).detach();
         cx.subscribe_in(&menu, window, |this, _, event, window, cx| match event {
             FilterEvent::Set(filter) => this.set_filter(filter.clone(), window, cx),
@@ -466,32 +475,83 @@ impl Root {
         cx.notify();
     }
 
-    /// Nothing, while the sidebar is hidden.
-    fn sidebar_width(&self, window: &Window) -> Pixels {
-        if self.preferences.sidebar_open { sidebar::width(window) } else { px(0.) }
+    /// What the sidebar takes from the page. Nothing, while it is hidden or lies over the page.
+    fn docked_width(&self) -> f32 {
+        if self.preferences.sidebar_open && !self.place.is_sheet() { self.place.width() } else { 0. }
+    }
+
+    fn is_sidebar_shown(&self) -> bool {
+        if self.place.is_sheet() { self.is_sheet_open } else { self.preferences.sidebar_open }
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.preferences.sidebar_open = !self.preferences.sidebar_open;
         if matches!(self.overlay, Some(Overlay::Filter(_))) {
-            // The button that it belongs to is gone.
+            // The button that it belongs to goes.
             self.close_overlay(window, cx);
         }
+        if self.place.is_sheet() {
+            // A wider window still has the sidebar that the user chose there.
+            if self.is_sheet_open {
+                self.close_sheet(window, cx);
+            } else {
+                self.overlay = None;
+                self.is_sheet_open = true;
+                window.focus(&self.sheet_focus, cx);
+                cx.notify();
+            }
+            return;
+        }
+        self.preferences.sidebar_open = !self.preferences.sidebar_open;
         // If that fails, only the next start shows the sidebar as it was before.
         _ = self.preferences.store();
         self.fit_column(window, cx);
         cx.notify();
     }
 
+    fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_sheet_open {
+            self.is_sheet_open = false;
+            self.focus_editor(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Lets the user write, unless the sidebar covers the prompt.
+    fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_sheet_open {
+            window.focus(&self.sheet_focus, cx);
+        } else {
+            self.draft().editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
+        }
+    }
+
     /// Where the title begins in the bar above the page.
     fn title_left(&self) -> f32 {
-        if self.preferences.sidebar_open { 20. } else { sidebar::AFTER_TOGGLE }
+        if self.docked_width() > 0. { 20. } else { sidebar::AFTER_TOGGLE }
     }
 
     /// Finds the place for the thread's column in the window.
     fn fit_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let viewport = window.viewport_size();
-        let column = Column::new((viewport.width - self.sidebar_width(window)).into(), viewport.height.into());
+        let place = sidebar::Place::new(viewport.width.into(), self.look.text_scale);
+        if self.place != place {
+            let has_moved = self.place.is_sheet() != place.is_sheet();
+            self.place = place;
+            self.sidebar.update(cx, |sidebar, cx| sidebar.set_place(place, cx));
+            if let Some(Overlay::Filter(menu)) = &self.overlay {
+                if has_moved {
+                    // The button that it belongs to may be hidden now.
+                    self.close_overlay(window, cx);
+                } else {
+                    menu.update(cx, |menu, cx| menu.set_place(place, cx));
+                }
+            }
+            if !place.is_sheet() {
+                self.close_sheet(window, cx);
+            }
+            cx.notify();
+        }
+        let column = Column::new(f32::from(viewport.width) - self.docked_width(), viewport.height.into());
         if self.column != column {
             self.column = column;
             self.thread.update(cx, |thread, cx| thread.set_column(column.left, column.width, cx));
@@ -543,6 +603,7 @@ impl Root {
 
     fn open(&mut self, key: Option<Key>, window: &mut Window, cx: &mut Context<Self>) {
         self.is_eager = false;
+        self.close_sheet(window, cx);
         // What is already open stays as it is. The client would not send it again.
         if self.open == key
             && let Some(draft) = self.drafts.get(&key)
@@ -565,6 +626,7 @@ impl Root {
             // If that page is already open, the step goes on to what comes after it.
             if *self.history.current() != self.open {
                 self.overlay = None;
+                self.close_sheet(window, cx);
                 self.show(self.history.current().clone(), window, cx);
                 return;
             }
@@ -611,6 +673,8 @@ impl Root {
     }
 
     fn show_overlay(&mut self, overlay: Overlay, cx: &mut Context<Self>) {
+        // It would hide what just opened, unless that belongs to it.
+        self.is_sheet_open &= matches!(overlay, Overlay::Filter(_));
         self.overlay = Some(overlay);
         cx.notify();
     }
@@ -621,7 +685,7 @@ impl Root {
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = None;
-        self.draft().editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
+        self.focus_editor(window, cx);
         cx.notify();
     }
 
@@ -694,7 +758,7 @@ impl Root {
             Overlay::Filter(menu) => return Some(menu.into_any_element()),
             Overlay::Models(picker) => picker,
         };
-        let sidebar = f32::from(self.sidebar_width(window));
+        let sidebar = self.docked_width();
         let viewport = window.viewport_size();
         let right = sidebar + self.column.left + self.column.width - composer::MODEL_RIGHT;
         // In a narrow window it covers some of the sidebar instead of being cut off.
@@ -712,6 +776,38 @@ impl Root {
         let behind = div().absolute().inset_0().occlude().on_mouse_down(MouseButton::Left, close);
         let place = place.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         Some(behind.child(place.child(picker)).into_any_element())
+    }
+
+    /// The sidebar over the page, as long as the window is too narrow for both.
+    fn sheet(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let shadow = BoxShadow {
+            color: fade(BLACK, 0.05),
+            offset: point(px(0.), px(10.)),
+            blur_radius: px(15.),
+            spread_radius: px(-3.),
+            inset: false,
+        };
+        let sheet = div()
+            .w(px(self.place.width()))
+            .h_full()
+            .shadow(vec![shadow])
+            // A press inside must not reach what is behind it.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(kept(&self.sidebar));
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .track_focus(&self.sheet_focus)
+            .bg(fade(theme().background, 0.6))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_sheet(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_sheet(window, cx)))
+            .child(sheet)
     }
 
     /// Goes on with what was already written to the open thread.
@@ -743,7 +839,7 @@ impl Root {
             .detach();
             self.drafts.insert(self.open.clone(), Draft::new(self.host(), editor));
         }
-        self.draft().editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
+        self.focus_editor(window, cx);
         self.fit_editor(window, cx);
     }
 
@@ -797,12 +893,13 @@ impl Root {
         self.art_scale = Some(scale);
         let artwork = Artwork::new(theme());
         let art = cx.background_spawn(async move {
-            let draw = |svg: &str, width: f32| {
-                let pixels = raster::draw(svg.as_bytes(), |size| (width * scale).round() / size.0).ok()?;
-                Picture::new(pixels)
-            };
+            let draw_pixels =
+                |svg: &str, width: f32| raster::draw(svg.as_bytes(), |size| (width * scale).round() / size.0).ok();
+            let draw = |svg: &str, width| Picture::new(draw_pixels(svg, width)?);
+            let forge = artwork.forge.and_then(|svg| draw_pixels(&svg, sidebar::FORGE.0));
             let sidebar = sidebar::Art {
-                forge: artwork.forge.and_then(|svg| draw(&svg, sidebar::FORGE.0)),
+                mirrored_forge: forge.as_ref().and_then(|forge| Picture::new(forge.mirrored())),
+                forge: forge.and_then(Picture::new),
                 logo: draw(&artwork.logo, sidebar::LOGO.0),
                 grain: draw(&artwork.grain, sidebar::GRAIN),
             };
@@ -814,7 +911,7 @@ impl Root {
             _ = this.update_in(cx, |this, window, cx| {
                 let old = this.sidebar.update(cx, |sidebar, cx| sidebar.set_art(sidebar_art, cx));
                 let old_sky = std::mem::replace(&mut this.sky, sky);
-                for picture in [old.forge, old.logo, old.grain, old_sky].into_iter().flatten() {
+                for picture in [old.forge, old.mirrored_forge, old.logo, old.grain, old_sky].into_iter().flatten() {
                     _ = window.drop_image(picture.image);
                 }
                 cx.notify();
@@ -905,7 +1002,8 @@ impl Render for Root {
             .min_w_0()
             .overflow_hidden()
             .on_drag_move(cx.listener(|this, drag: &DragMoveEvent<ExternalPaths>, _, cx| {
-                let is_over = this.overlay.is_none() && drag.bounds.contains(&drag.event.position);
+                let is_over =
+                    this.overlay.is_none() && !this.is_sheet_open && drag.bounds.contains(&drag.event.position);
                 if this.awaits_drop != is_over {
                     this.awaits_drop = is_over;
                     cx.notify();
@@ -928,12 +1026,13 @@ impl Render for Root {
             .bg(theme().background)
             .text_color(theme().foreground)
             .font_family(Fonts::get(cx).text.clone())
-            .when(self.preferences.sidebar_open, |row| {
-                row.child(div().flex_none().w(sidebar::width(window)).h_full().child(kept(&self.sidebar)))
+            .when(self.docked_width() > 0., |row| {
+                row.child(div().flex_none().w(px(self.docked_width())).h_full().child(kept(&self.sidebar)))
             })
             .child(page)
+            .when(self.is_sheet_open, |root| root.child(self.sheet(cx)))
             .child(
-                sidebar::toggle(self.preferences.sidebar_open)
+                sidebar::toggle(self.is_sidebar_shown())
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
             )
             .children(self.overlay(top, window, cx))

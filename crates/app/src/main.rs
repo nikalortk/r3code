@@ -56,12 +56,13 @@ fn main() {
     let (clients, updates) = Clients::start(Options::from_env());
     clients.send(Host::LOCAL, Command::Open(thread.as_ref().map(|key| key.id.clone())));
     let families = std::thread::spawn(Families::of_this_computer);
+    let text_scale = std::thread::spawn(look::text_scale);
     let mut themes = r3code_core::theme::follow();
     gpui_platform::application().with_assets(Assets).run(move |cx: &mut App| {
         // Reading the theme takes about a millisecond, and without it the window would open in
         // other colors.
         let choice = themes.blocking_recv().unwrap_or_default();
-        let look = Look::new(choice, themes, families.join().unwrap_or_default());
+        let look = Look::new(choice, themes, families.join().unwrap_or_default(), text_scale.join().unwrap_or(1.));
         look.apply(cx);
         cx.set_text_rendering_mode(TextRenderingMode::Grayscale);
         cx.on_action(|_: &Quit, cx| cx.quit());

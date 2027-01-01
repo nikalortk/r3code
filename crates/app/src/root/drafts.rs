@@ -286,7 +286,7 @@ impl Root {
                     // Nothing was picked.
                     Ok(Ok(None)) | Err(_) => {}
                 }
-                this.draft().editor.clone().update(cx, |editor, cx| editor.focus(window, cx));
+                this.focus_editor(window, cx);
             });
         })
         .detach();
