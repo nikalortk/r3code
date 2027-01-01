@@ -24,6 +24,7 @@ use r3code_core::{
     shell::Shell,
     sidebar::{Rest, written_last},
     time::Ts,
+    usage::limits::Limits,
 };
 use rustc_hash::FxHashMap;
 
@@ -50,6 +51,7 @@ use crate::{
     theme::{BLACK, Fonts, fade, theme},
     thread::{COMPOSER_MARGIN, MenuRequest, Selecting, ThreadView},
     ui,
+    usage::{Changed, UsageView},
     viewer::{AddToChat, Gallery, Viewer},
 };
 
@@ -58,16 +60,28 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// Between a popup and what it belongs to, or the window's edge.
 const POPUP_GAP: f32 = 8.;
 
-actions!(root, [NewThread, NewThreadWithoutProject, ChooseModel, ToggleSidebar, GoBack, GoForward, TogglePin]);
+actions!(
+    root,
+    [NewThread, NewThreadWithoutProject, ChooseModel, ToggleSidebar, GoBack, GoForward, TogglePin, ToggleUsage]
+);
 
 /// T3 Code's shortcuts.
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    let [new, new_too, without, model, sidebar, back, forward, pin] =
-        ["cmd-n", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m", "cmd-b", "cmd-[", "cmd-]", "cmd-shift-p"];
+    let [new, new_too, without, model, sidebar, back, forward, pin, usage] =
+        ["cmd-n", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m", "cmd-b", "cmd-[", "cmd-]", "cmd-shift-p", "cmd-u"];
     #[cfg(not(target_os = "macos"))]
-    let [new, new_too, without, model, sidebar, back, forward, pin] =
-        ["ctrl-n", "ctrl-shift-o", "ctrl-alt-n", "ctrl-shift-m", "ctrl-b", "ctrl-[", "ctrl-]", "ctrl-shift-p"];
+    let [new, new_too, without, model, sidebar, back, forward, pin, usage] = [
+        "ctrl-n",
+        "ctrl-shift-o",
+        "ctrl-alt-n",
+        "ctrl-shift-m",
+        "ctrl-b",
+        "ctrl-[",
+        "ctrl-]",
+        "ctrl-shift-p",
+        "ctrl-u",
+    ];
     cx.bind_keys([
         KeyBinding::new(new, NewThread, None),
         KeyBinding::new(new_too, NewThread, None),
@@ -77,6 +91,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(back, GoBack, None),
         KeyBinding::new(forward, GoForward, None),
         KeyBinding::new(pin, TogglePin, None),
+        KeyBinding::new(usage, ToggleUsage, None),
     ]);
 }
 
@@ -97,6 +112,7 @@ enum Overlay {
     Menu(Entity<Menu>),
     Filter(Entity<FilterMenu>),
     Confirm(Entity<Confirm>),
+    Usage(Entity<UsageView>),
 }
 
 pub struct Root {
@@ -120,6 +136,8 @@ pub struct Root {
     listed: Arc<Listed>,
     environment: Option<Arc<Environment>>,
     models: Arc<Models>,
+    /// What the providers last said of their limits, for the usage page to show at once.
+    limits: Option<Arc<Limits>>,
     offline: Option<Offline>,
     /// The open thread. Without one, there is the page for a new thread.
     open: Option<Id>,
@@ -187,6 +205,7 @@ impl Root {
                 this.set_filter(filter, window, cx);
             }
             SidebarEvent::Go(direction) => this.go(*direction, window, cx),
+            SidebarEvent::Usage => this.open_usage(window, cx),
             SidebarEvent::Menu { thread, at } => {
                 let is_sheet_open = this.is_sheet_open;
                 this.open_thread_menu(thread.clone(), *at, window, cx);
@@ -265,6 +284,7 @@ impl Root {
             listed: Arc::default(),
             environment: None,
             models: Arc::default(),
+            limits: None,
             offline: None,
             open: None,
             reveals: None,
@@ -316,6 +336,10 @@ impl Root {
         match update {
             Update::Connection(Connection::Online(environment)) => {
                 self.set_offline(None, cx);
+                if let Some(Overlay::Usage(usage)) = &self.overlay {
+                    let environment = Some(environment.clone());
+                    usage.update(cx, |usage, cx| usage.set_environment(environment, cx));
+                }
                 self.environment = Some(environment);
                 self.list(window, cx);
             }
@@ -347,6 +371,19 @@ impl Root {
                 self.models = models;
                 self.list(window, cx);
                 self.send_if_ready(window, cx);
+            }
+            Update::Usage { window, summary, is_final } => {
+                if let Some(Overlay::Usage(usage)) = &self.overlay {
+                    usage.update(cx, |usage, cx| usage.set_usage(&window, summary, is_final, cx));
+                }
+            }
+            Update::Limits(limits) => {
+                if let Ok(limits) = &limits {
+                    self.limits = Some(limits.clone());
+                }
+                if let Some(Overlay::Usage(usage)) = &self.overlay {
+                    usage.update(cx, |usage, cx| usage.set_limits(limits, cx));
+                }
             }
             Update::Uploaded { id, result } => self.uploaded(&id, result),
             Update::Sent { prompt, result } => self.sent(&prompt, result, window, cx),
@@ -693,6 +730,27 @@ impl Root {
         self.show_overlay(Overlay::Projects(picker), cx);
     }
 
+    /// What the agents cost and used, and how much of their limits is left.
+    fn open_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (client, environment, limits) = (self.client.clone(), self.environment.clone(), self.limits.clone());
+        let preferences = self.preferences.usage.clone();
+        let usage = cx.new(|cx| UsageView::new(client, environment, limits, preferences, window, cx));
+        cx.subscribe_in(&usage, window, Self::dismiss).detach();
+        cx.subscribe(&usage, |this, _, Changed(preferences), _| {
+            this.preferences.usage = preferences.clone();
+            _ = this.preferences.store();
+        })
+        .detach();
+        self.show_overlay(Overlay::Usage(usage), cx);
+    }
+
+    fn toggle_usage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.overlay {
+            Some(Overlay::Usage(_)) => self.close_overlay(window, cx),
+            _ => self.open_usage(window, cx),
+        }
+    }
+
     fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (models, model, access) = (self.models.clone(), self.model(), self.access());
         let picker = cx.new(|cx| ModelPicker::new(models, model, access, window, cx));
@@ -747,6 +805,7 @@ impl Root {
             Overlay::Menu(menu) => return Some(menu.into_any_element()),
             Overlay::Filter(menu) => return Some(menu.into_any_element()),
             Overlay::Confirm(confirm) => return Some(confirm.into_any_element()),
+            Overlay::Usage(usage) => return Some(usage.into_any_element()),
             Overlay::Models(picker) => picker,
         };
         let sidebar = self.docked_width();
@@ -1062,6 +1121,7 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
             .on_action(cx.listener(|this, _: &TogglePin, _, cx| this.toggle_pin(cx)))
+            .on_action(cx.listener(|this, _: &ToggleUsage, window, cx| this.toggle_usage(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go(Direction::Back, window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go(Direction::Forward, window, cx)))
             .map(|root| {

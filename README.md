@@ -35,6 +35,8 @@ In a window narrower than 768 pixels, the list lies over the page instead of nex
 
 The arrows next to the logo go back to what was open before, and forward again. So do Ctrl+[ and Ctrl+], and the thumb buttons of a mouse.
 
+The chart button below the list, or Ctrl+U, opens what your agents used, as T3 Code's usage page has it. Cost shows what they would have cost at API prices, per provider and per day, what went to input, cache and output, and what fast modes added. Tokens shows the same in tokens. Both break it down per model, or per day, over the past 24 hours, 7, 30 or 90 days. Limits shows how much of each subscription's session and week is left, when it fills up again, and whether you spend it faster than time passes. Several accounts of one provider share a bar. The menus at the top leave out providers. C, T and L switch between the three, Ctrl+Shift+1 to 4 pick the period, and R3 Code remembers all of that.
+
 It looks like your T3 Code, too: see [Themes](#themes).
 
 Much is still missing: you can't answer an agent's questions or stop it yet, and new threads take their branch and permissions from T3 Code's settings. Buttons for such things are there, but do nothing.
@@ -47,7 +49,7 @@ You need [Rust](https://rustup.rs) 1.95 or newer and a running [T3 Code](https:/
 cargo run --release
 ```
 
-On its first start, R3 Code asks T3 Code for a session that can read and send prompts, and keeps it in `~/.config/r3code/sessions`. `t3 auth session list` shows it, and `t3 auth session revoke <id>` ends it.
+On its first start, R3 Code asks T3 Code for a session that can read, send prompts and read what the agents used, and keeps it in `~/.config/r3code/sessions`. A session from an older R3 Code can't read usage, so it asks for a new one once. `t3 auth session list` shows it, and `t3 auth session revoke <id>` ends it.
 
 | Variable | Meaning |
 | --- | --- |

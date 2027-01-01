@@ -14,8 +14,9 @@ use tokio::{process::Command, time::timeout};
 use super::Options;
 use crate::{preferences, time::Ts};
 
-/// What this app may do: read everything, start threads and send prompts.
-const SCOPES: [&str; 3] = ["orchestration:read", "orchestration:operate", "filesystem:read"];
+/// What this app may do: read everything, start threads and send prompts, and read what the
+/// agents cost.
+const SCOPES: [&str; 4] = ["orchestration:read", "orchestration:operate", "filesystem:read", "diagnostics:read"];
 const RENEW_BEFORE_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, thiserror::Error)]
@@ -172,6 +173,9 @@ mod tests {
         };
         assert!(!session(""));
         assert!(!session(r#","scopes":["orchestration:read","filesystem:read"]"#));
-        assert!(session(r#","scopes":["orchestration:read","orchestration:operate","filesystem:read"]"#));
+        assert!(!session(r#","scopes":["orchestration:read","orchestration:operate","filesystem:read"]"#));
+        assert!(session(
+            r#","scopes":["orchestration:read","orchestration:operate","filesystem:read","diagnostics:read"]"#
+        ));
     }
 }

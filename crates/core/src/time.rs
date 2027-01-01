@@ -173,6 +173,14 @@ impl Clock {
         Self { zone, twelve_hour }
     }
 
+    pub fn zone(&self) -> &TimeZone {
+        &self.zone
+    }
+
+    pub fn is_twelve_hour(&self) -> bool {
+        self.twelve_hour
+    }
+
     /// The time alone today, "yesterday at 3:06 PM" the day before, and with the date earlier.
     pub fn day_aware(&self, at: Ts, now: Ts) -> String {
         let (Ok(at), Ok(now)) = (Timestamp::from_millisecond(at.0), Timestamp::from_millisecond(now.0)) else {

@@ -1,6 +1,6 @@
 //! Runs the client against a small server that speaks T3 Code's protocol.
 
-use std::{io::Cursor, time::Duration};
+use std::{io::Cursor, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use r3code_core::{
@@ -10,7 +10,9 @@ use r3code_core::{
     model::ModelSelection,
     prompt::{Prompt, Target, Workspace},
     raster::{Fit, Space},
+    time::Ts,
     timeline::rows::{Kind, Open},
+    usage::{self, Period},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -114,6 +116,14 @@ async fn serve(mut stream: TcpStream, requests: mpsc::UnboundedSender<Value>) {
             Some("projects.mutate") => json!({ "sequence": 5 }),
             Some("orchestration.dispatchCommand") => json!({ "sequence": 1 }),
             Some("orchestration.launchThread") => json!({ "threadId": request["payload"]["threadId"] }),
+            // The records are read again until the client waits for them.
+            Some("server.getUsageSummary") => {
+                let is_settled = request["payload"]["awaitRefresh"] == true;
+                json!({ "contractVersion": 5,
+                    "buckets": [{ "day": "2026-01-01", "provider": "claude", "model": "m",
+                        "totals": { "outputTokens": if is_settled { 20 } else { 10 } }, "costUsd": 1, "records": 1 }],
+                    "sources": [{ "fingerprint": { "provider": "claude" }, "status": "ok", "refreshing": !is_settled }] })
+            }
             _ => continue,
         };
         let is_stream = request["tag"].as_str().is_some_and(|tag| tag.contains("subscribe"));
@@ -288,4 +298,37 @@ async fn pins_a_project() {
     };
     assert_eq!((&request["type"], &request["projectId"]), (&"project.update".into(), &"p".into()));
     assert_eq!(request["pinned"], true);
+}
+
+#[tokio::test]
+async fn reads_usage_in_steps() {
+    let (client, mut updates, mut requests) = start().await;
+    assert!(matches!(next(&mut updates).await, Update::Connection(Connection::Online(_))));
+    let window = Arc::new(usage::Window::new(Period::Week, Ts::parse(AT).unwrap(), &jiff::tz::TimeZone::UTC));
+    client.send(Command::LoadUsage { window: window.clone(), fresh: false });
+    let mut outputs = Vec::new();
+    loop {
+        let Update::Usage { window: answered, summary: Some(Ok(summary)), is_final } =
+            answer_to_request(&mut updates).await
+        else {
+            panic!("no usage")
+        };
+        assert_eq!(answered, window);
+        outputs.push(summary.buckets[0].totals.output_tokens);
+        if is_final {
+            break;
+        }
+    }
+    // What the server has at hand shows first, then records that are at most a minute old.
+    assert_eq!(outputs, [10, 10, 20]);
+    let mut asked = Vec::new();
+    while asked.len() < 3 {
+        let request = timeout(Duration::from_secs(10), requests.recv()).await.unwrap().unwrap();
+        if request["tag"] == "server.getUsageSummary" {
+            let payload = &request["payload"];
+            assert_eq!((&payload["sinceDay"], &payload["untilDay"]), (&"2025-12-26".into(), &"2026-01-01".into()));
+            asked.push(json!([payload.get("provisional"), payload.get("maxStaleMs"), payload.get("awaitRefresh")]));
+        }
+    }
+    assert_eq!(asked, [json!([true, null, null]), json!([null, 60_000, null]), json!([null, 60_000, true])]);
 }

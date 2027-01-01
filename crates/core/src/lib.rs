@@ -25,6 +25,7 @@ pub mod theme;
 pub mod thread;
 pub mod time;
 pub mod timeline;
+pub mod usage;
 pub mod wire;
 
 /// The version of T3 Code's orchestration protocol this app speaks.

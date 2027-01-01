@@ -125,6 +125,8 @@ pub enum SidebarEvent {
         thread: Id,
         at: Point<Pixels>,
     },
+    /// Opens the page of what the agents cost.
+    Usage,
     /// The user is done with the field for a thread's title.
     Renamed {
         thread: Id,
@@ -953,7 +955,7 @@ impl Render for SidebarView {
             .child(self.title_bar(cx))
             .child(self.search_row(window, cx))
             .child(self.list(window, cx))
-            .child(footer())
+            .child(footer(cx))
     }
 }
 
@@ -1012,7 +1014,7 @@ fn empty_note(note: SharedString, limit: Limit, cx: &Context<SidebarView>) -> im
         .child(button)
 }
 
-fn footer() -> impl IntoElement {
+fn footer(cx: &mut Context<SidebarView>) -> impl IntoElement {
     let button = |id, symbol| ui::icon_button(id, symbol, 32., 16., theme().sidebar_icon).flex_shrink(1.).min_w_0();
     div()
         .flex()
@@ -1024,7 +1026,7 @@ fn footer() -> impl IntoElement {
         .child(button("settings", Icon::Settings))
         .child(button("pull-requests", Icon::PullRequest))
         .child(button("issues", Icon::CircleDot))
-        .child(button("usage", Icon::ChartColumn))
+        .child(button("usage", Icon::ChartColumn).on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Usage))))
         .child(button("whats-new", Icon::Gift))
         .child(div().flex_1())
         .child(

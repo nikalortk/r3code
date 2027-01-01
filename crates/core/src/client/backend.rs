@@ -24,6 +24,7 @@ use crate::{
     shell::{Applied, Shell, ShellState},
     thread::ThreadState,
     timeline::{entry::Cache, rows::Timeline},
+    usage::{self, Summary, limits::Limits},
     wire::{self, ClientMessage, Exit},
 };
 
@@ -47,6 +48,8 @@ const PROJECT_FILE: &str = "t3.json";
 const LISTED_BRANCHES: u32 = 100;
 /// The server's reasons can go on for pages.
 const LONGEST_REASON: usize = 200;
+/// How old a reading of the agents' records may be, as T3 Code allows.
+const USAGE_MAX_STALE_MS: u64 = 60_000;
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -84,6 +87,17 @@ pub enum Command {
         project: Id,
         is_pinned: bool,
     },
+    /// Reads what the agents cost and how many tokens they used. `fresh` reads all their records
+    /// again, instead of what the server read a little earlier.
+    LoadUsage {
+        window: Arc<usage::Window>,
+        fresh: bool,
+    },
+    /// Asks the providers how much of their limits is left. `fresh` asks even when they answered
+    /// a moment ago.
+    LoadLimits {
+        fresh: bool,
+    },
     /// Tries to connect now instead of a little later.
     Reconnect,
 }
@@ -111,6 +125,14 @@ pub enum Update {
         changes: Option<Changes>,
     },
     Models(Arc<Models>),
+    /// What the agents cost in a window. Several come for one request while the server reads
+    /// their records: `is_final` says the last one. `None` leaves what came before.
+    Usage {
+        window: Arc<usage::Window>,
+        summary: Option<Result<Arc<Summary>, String>>,
+        is_final: bool,
+    },
+    Limits(Result<Arc<Limits>, String>),
     Uploaded {
         id: Id,
         result: Result<(), String>,
@@ -343,6 +365,27 @@ enum Call {
         project: Id,
         is_pinned: bool,
     },
+    Usage {
+        window: Arc<usage::Window>,
+        stage: Stage,
+        /// Whether the user asked to read everything again.
+        fresh: bool,
+    },
+    /// Asks the providers for their limits, and then for the configuration that has them.
+    RefreshLimits {
+        fresh: bool,
+    },
+}
+
+/// T3 Code asks for a usage summary in up to three steps, so that something shows at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Stage {
+    /// What the server has at hand.
+    Provisional,
+    /// Records read no longer ago than a minute, or all of them again.
+    Read,
+    /// Waits for the records that take long to read.
+    Settled,
 }
 
 /// A file for a prompt.
@@ -487,6 +530,12 @@ impl State {
                 _ = self.updates.send(Update::NotPinned { is_pinned, reason });
             }
             Command::Pin { project, is_pinned } => self.call(Call::Pin { project, is_pinned }),
+            Command::LoadUsage { window, fresh } => {
+                self.wanted.retain(|call| !matches!(call, Call::Usage { .. }));
+                let stage = if fresh { Stage::Read } else { Stage::Provisional };
+                self.want(Call::Usage { window, stage, fresh });
+            }
+            Command::LoadLimits { fresh } => self.want(Call::RefreshLimits { fresh }),
             Command::Reconnect => {}
         }
     }
@@ -646,6 +695,12 @@ impl State {
         }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
+        struct Refresh {
+            limits_only: bool,
+            fresh: bool,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
         struct Pin<'a> {
             #[serde(rename = "type")]
             kind: &'a str,
@@ -722,6 +777,19 @@ impl State {
                 let payload =
                     Pin { kind: "project.update", command_id: new_id(), project_id: project, pinned: *is_pinned };
                 request(&id, "projects.mutate", payload)
+            }
+            Call::Usage { window, stage, fresh } => {
+                let max_stale_ms = (!fresh && *stage != Stage::Provisional).then_some(USAGE_MAX_STALE_MS);
+                let payload = usage::Request {
+                    window,
+                    provisional: (*stage == Stage::Provisional).then_some(true),
+                    await_refresh: (*stage == Stage::Settled).then_some(true),
+                    max_stale_ms,
+                };
+                request(&id, "server.getUsageSummary", payload)
+            }
+            Call::RefreshLimits { fresh } => {
+                request(&id, "server.refreshProviders", Refresh { limits_only: true, fresh: *fresh })
             }
         };
         self.last_call = number;
@@ -900,6 +968,8 @@ impl State {
                 if let Some(models) = value.and_then(|value| Models::parse(value).ok()) {
                     _ = self.updates.send(Update::Models(models.into()));
                 }
+                let limits = value.and_then(|value| Limits::parse(value).ok());
+                _ = self.updates.send(Update::Limits(limits.map(Arc::new).ok_or(reason)));
             }
             Call::Image(image) => {
                 let url = value.and_then(|value| serde_json::from_str::<Url>(value).ok()).map(|url| url.relative_url);
@@ -978,6 +1048,37 @@ impl State {
             Call::Pin { is_pinned, .. } => {
                 if !matches!(exit, Exit::Success(_)) {
                     _ = self.updates.send(Update::NotPinned { is_pinned, reason });
+                }
+            }
+            Call::Usage { window, stage, fresh } => {
+                if !self.wanted.remove(&Call::Usage { window: window.clone(), stage, fresh }) {
+                    // The user wanted another window since.
+                    return Ok(());
+                }
+                let summary = value.and_then(|value| Summary::parse(value).ok());
+                let next = match (&summary, stage) {
+                    (Some(summary), Stage::Provisional) if summary.is_refreshing() => Some(Stage::Read),
+                    (Some(summary), Stage::Read) if summary.is_refreshing() => Some(Stage::Settled),
+                    // A provisional answer is only a head start.
+                    (None, Stage::Provisional) => Some(Stage::Read),
+                    _ => None,
+                };
+                let summary = match summary {
+                    Some(summary) => Some(Ok(Arc::new(summary))),
+                    None if stage == Stage::Read => Some(Err(reason)),
+                    // What came before stays.
+                    None => None,
+                };
+                _ = self.updates.send(Update::Usage { window: window.clone(), summary, is_final: next.is_none() });
+                if let Some(stage) = next {
+                    self.want(Call::Usage { window, stage, fresh });
+                }
+            }
+            Call::RefreshLimits { fresh } => {
+                self.wanted.remove(&Call::RefreshLimits { fresh });
+                match exit {
+                    Exit::Success(_) => self.call(Call::Configuration),
+                    _ => _ = self.updates.send(Update::Limits(Err(reason))),
                 }
             }
         }
