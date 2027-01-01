@@ -239,7 +239,8 @@ mod tests {
 
     /// Takes hold, moves through some places, lets go, and returns what stays of it.
     fn drag(grip: Grip, from: f32, through: &[f32], clicks: usize) -> (Option<f32>, bool) {
-        let mut preferences = Preferences { sidebar_open: grip == Grip::Edge, sidebar_width: Some(300.) };
+        let mut preferences =
+            Preferences { sidebar_open: grip == Grip::Edge, sidebar_width: Some(300.), ..Preferences::default() };
         let mut drag = Drag::new(grip, from, 300., WINDOW);
         for pointer in through {
             drag.move_to(*pointer, WINDOW);

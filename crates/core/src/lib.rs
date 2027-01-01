@@ -7,6 +7,7 @@ mod color_scheme;
 pub mod draft;
 pub mod excerpt;
 pub mod file_link;
+pub mod groups;
 pub mod highlight;
 pub mod history;
 pub mod markdown;

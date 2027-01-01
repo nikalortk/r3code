@@ -8,6 +8,7 @@ use gpui::{
 };
 use r3code_core::{
     client::{Asset, ImageRequest},
+    groups::Group,
     model::{Project, ProjectIcon, PullRequest, PullRequestState},
     raster::{Fit, Space},
     sidebar::{Monogram, Status},
@@ -101,14 +102,40 @@ pub fn project_icon(
     if project.project_icon.is_some() {
         return tile.child(monogram(cx));
     }
+    match favicon(project, side, images, cx) {
+        Loaded::Ready(picture) => tile.child(show(picture)),
+        Loaded::Pending | Loaded::Missing => tile.child(monogram(cx)),
+    }
+}
+
+/// The same for one of a group's projects. If it has no picture, another one's stands in for it.
+pub fn group_icon(
+    project: &Project,
+    group: &Group,
+    size: f32,
+    is_gray: bool,
+    images: &Entity<Images>,
+    window: &Window,
+    cx: &mut App,
+) -> Div {
+    let side = (size * window.scale_factor()).round() as u32;
+    let mut shown = project;
+    if project.project_icon.is_none() && matches!(favicon(project, side, images, cx), Loaded::Missing) {
+        let mut others = std::iter::once(&group.project).chain(&group.members);
+        let has_icon = |other: &&Arc<Project>| {
+            other.project_icon.is_some() || matches!(favicon(other, side, images, cx), Loaded::Ready(_))
+        };
+        shown = others.find(has_icon).map_or(project, |other| other);
+    }
+    project_icon(shown, size, is_gray, images, window, cx)
+}
+
+fn favicon(project: &Project, side: u32, images: &Entity<Images>, cx: &mut App) -> Loaded {
     let request = ImageRequest {
         asset: Asset::ProjectFavicon { cwd: project.workspace_root.clone(), path: project.favicon_path.clone() },
         space: Space { width: side, height: side, fit: Fit::Icon },
     };
-    match images.update(cx, |images, _| images.get(request)) {
-        Loaded::Ready(picture) => tile.child(show(picture)),
-        Loaded::Pending | Loaded::Missing => tile.child(monogram(cx)),
-    }
+    images.update(cx, |images, _| images.get(request))
 }
 
 /// Letters on a tile. They are stretched to fill it, which only drawings can do.
@@ -213,7 +240,7 @@ pub fn shared(text: &Arc<str>) -> SharedString {
 }
 
 /// A small button with a word on it.
-pub fn outline_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+pub fn outline_button(id: impl Into<ElementId>, label: impl IntoElement) -> Stateful<Div> {
     styled(div().border_color(theme().button_edge).bg(theme().button), Part::Button)
         .id(id)
         .flex()

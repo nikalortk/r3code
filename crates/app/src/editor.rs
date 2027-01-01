@@ -465,6 +465,10 @@ impl Editor {
     }
 
     fn on_new_line(&mut self, _: &NewLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_line {
+            cx.propagate();
+            return;
+        }
         self.write(self.draft.selection().range(), "\n", window, cx);
     }
 

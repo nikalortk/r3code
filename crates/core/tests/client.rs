@@ -110,6 +110,7 @@ async fn serve(mut stream: TcpStream, requests: mpsc::UnboundedSender<Value>) {
             Some("attachments.createUploadUrl") => {
                 json!({ "attachmentId": "stored", "relativeUrl": "/api/attachments/upload/token", "expiresAt": AT })
             }
+            Some("projects.mutate") => json!({ "sequence": 5 }),
             Some("orchestration.launchThread") => json!({ "threadId": request["payload"]["threadId"] }),
             _ => continue,
         };
@@ -244,4 +245,24 @@ async fn follows_a_thread_across_connections() {
         }
     }
     assert_eq!(resumed, [None, Some(3.into())]);
+}
+
+#[tokio::test]
+async fn pins_a_project() {
+    let (client, mut updates, mut requests) = start().await;
+    client.send(Command::Pin { project: "p".into(), is_pinned: true });
+    let refused = next(&mut updates).await;
+    assert!(matches!(refused, Update::NotPinned { is_pinned: true, .. }), "it doesn't wait for later: {refused:?}");
+    assert!(matches!(next(&mut updates).await, Update::Connection(Connection::Online(_))));
+    let Update::Shell(shell) = next(&mut updates).await else { panic!("no projects") };
+    assert!(!shell.projects[0].environment.is_empty());
+    client.send(Command::Pin { project: "p".into(), is_pinned: true });
+    let request = loop {
+        let request = timeout(Duration::from_secs(10), requests.recv()).await.unwrap().unwrap();
+        if request["tag"] == "projects.mutate" {
+            break request["payload"].clone();
+        }
+    };
+    assert_eq!((&request["type"], &request["projectId"]), (&"project.update".into(), &"p".into()));
+    assert_eq!(request["pinned"], true);
 }

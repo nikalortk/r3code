@@ -45,7 +45,7 @@ pub struct Problem {
 }
 
 impl Problem {
-    fn new(title: &'static str, reason: impl Into<SharedString>) -> Self {
+    pub fn new(title: &'static str, reason: impl Into<SharedString>) -> Self {
         Self { title, reason: reason.into() }
     }
 }
@@ -213,7 +213,7 @@ impl Root {
         cx.notify();
     }
 
-    fn complain(&mut self, draft: &Option<Id>, problem: Problem, cx: &mut Context<Self>) {
+    pub(super) fn complain(&mut self, draft: &Option<Id>, problem: Problem, cx: &mut Context<Self>) {
         if let Some(draft) = self.drafts.get_mut(draft) {
             draft.problem = Some(problem);
         }
