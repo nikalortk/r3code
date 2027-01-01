@@ -3,6 +3,7 @@
 
 pub mod attachment;
 pub mod client;
+mod color_scheme;
 pub mod draft;
 pub mod excerpt;
 pub mod file_link;

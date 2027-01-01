@@ -12,6 +12,8 @@ use r3code_core::{
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 
+use crate::theme::theme;
+
 /// How much decoded images may take up before those seen least recently go.
 const BUDGET: usize = 96 << 20;
 
@@ -49,9 +51,37 @@ pub enum Loaded {
     Ready(Picture),
 }
 
+struct Entry {
+    loaded: Loaded,
+    /// What shows instead on a dark background, if the image looks different there.
+    dark: Option<Loaded>,
+    seen_at: Instant,
+}
+
+impl Entry {
+    fn new(loaded: Loaded, dark: Option<Loaded>) -> Self {
+        Self { loaded, dark, seen_at: Instant::now() }
+    }
+
+    fn shown(&self) -> &Loaded {
+        self.dark.as_ref().filter(|_| theme().is_dark).unwrap_or(&self.loaded)
+    }
+
+    fn pictures(&self) -> impl Iterator<Item = &Picture> {
+        [Some(&self.loaded), self.dark.as_ref()].into_iter().flatten().filter_map(|loaded| match loaded {
+            Loaded::Ready(picture) => Some(picture),
+            _ => None,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.pictures().map(Picture::bytes).sum()
+    }
+}
+
 pub struct Images {
     clients: Clients,
-    entries: FxHashMap<ImageRequest, (Loaded, Instant)>,
+    entries: FxHashMap<ImageRequest, Entry>,
     /// Drawings, by what they show and their side in pixels, and by how many looks came before.
     monograms: FxHashMap<(Monogram, u32, u32), Loaded>,
     look: u32,
@@ -66,28 +96,30 @@ impl Images {
 
     /// Returns the image, and asks for it when it is needed for the first time.
     pub fn get(&mut self, request: ImageRequest) -> Loaded {
-        if let Some((loaded, seen_at)) = self.entries.get_mut(&request) {
-            *seen_at = Instant::now();
-            return loaded.clone();
+        if let Some(entry) = self.entries.get_mut(&request) {
+            entry.seen_at = Instant::now();
+            return entry.shown().clone();
         }
         self.clients.send(request.host, Command::LoadImage(request.clone()));
-        self.entries.insert(request, (Loaded::Pending, Instant::now()));
+        self.entries.insert(request, Entry::new(Loaded::Pending, None));
         Loaded::Pending
     }
 
     /// Returns the image if it was asked for before.
     pub fn known(&self, request: &ImageRequest) -> Option<&Loaded> {
-        self.entries.get(request).map(|(loaded, _)| loaded)
+        self.entries.get(request).map(Entry::shown)
     }
 
     /// Frees the memory of an image that will hardly be needed again.
     pub fn forget(&mut self, request: &ImageRequest, window: &mut Window) {
         // One that is still to come would only be asked for twice.
-        if let Some((Loaded::Ready(_), _)) = self.entries.get(request)
-            && let Some((Loaded::Ready(picture), _)) = self.entries.remove(request)
+        if self.entries.get(request).is_some_and(|entry| matches!(entry.loaded, Loaded::Ready(_)))
+            && let Some(entry) = self.entries.remove(request)
         {
-            self.bytes -= picture.bytes();
-            _ = window.drop_image(picture.image);
+            self.bytes -= entry.bytes();
+            for picture in entry.pictures() {
+                _ = window.drop_image(picture.image.clone());
+            }
         }
     }
 
@@ -139,15 +171,15 @@ impl Images {
     pub fn insert(
         &mut self,
         request: ImageRequest,
-        pixels: Option<Pixels>,
+        mut pixels: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let loaded = pixels.and_then(Picture::new).map_or(Loaded::Missing, Loaded::Ready);
-        if let Loaded::Ready(picture) = &loaded {
-            self.bytes += picture.bytes();
-        }
-        self.entries.insert(request, (loaded, Instant::now()));
+        let load = |pixels: Option<Pixels>| pixels.and_then(Picture::new).map_or(Loaded::Missing, Loaded::Ready);
+        let dark = pixels.as_mut().and_then(|pixels| pixels.dark.take());
+        let entry = Entry::new(load(pixels), dark.map(|dark| load(Some(*dark))));
+        self.bytes += entry.bytes();
+        self.entries.insert(request, entry);
         self.arrived += 1;
         while self.bytes > BUDGET && self.forget_one(window) {}
         cx.notify();
@@ -155,9 +187,9 @@ impl Images {
 
     /// Drops the image that was not needed for the longest time, unless it shows now.
     fn forget_one(&mut self, window: &mut Window) -> bool {
-        let ready = self.entries.iter().filter(|(_, (loaded, _))| matches!(loaded, Loaded::Ready(_)));
-        let Some((request, (_, seen_at))) = ready.min_by_key(|(_, (_, seen_at))| *seen_at) else { return false };
-        if seen_at.elapsed().as_secs() < 2 {
+        let ready = self.entries.iter().filter(|(_, entry)| matches!(entry.loaded, Loaded::Ready(_)));
+        let Some((request, entry)) = ready.min_by_key(|(_, entry)| entry.seen_at) else { return false };
+        if entry.seen_at.elapsed().as_secs() < 2 {
             return false;
         }
         let request = request.clone();

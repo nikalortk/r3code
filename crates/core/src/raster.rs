@@ -10,6 +10,8 @@ use resvg::{
     usvg::{self, fontdb},
 };
 
+use crate::color_scheme;
+
 /// Larger drawings are scaled down.
 const MAX_SIDE: f32 = 8192.;
 
@@ -26,6 +28,8 @@ pub struct Pixels {
     pub bgra: Vec<u8>,
     /// The original's width and height.
     pub natural: (u32, u32),
+    /// The same image for a dark background, if it looks different there.
+    pub dark: Option<Box<Pixels>>,
 }
 
 impl Pixels {
@@ -33,7 +37,11 @@ impl Pixels {
     pub fn mirrored(&self) -> Self {
         let (pixels, _) = self.bgra.as_chunks::<4>();
         let rows = pixels.chunks_exact(self.width.max(1) as usize);
-        Self { bgra: rows.flat_map(|row| row.iter().rev().flatten().copied()).collect(), ..*self }
+        Self {
+            bgra: rows.flat_map(|row| row.iter().rev().flatten().copied()).collect(),
+            dark: self.dark.as_ref().map(|dark| Box::new(dark.mirrored())),
+            ..*self
+        }
     }
 }
 
@@ -89,7 +97,9 @@ impl Space {
 /// Decodes a PNG, JPEG, GIF, WebP, BMP, ICO or SVG file. Animations show their first frame.
 pub fn decode(file: &[u8], space: Space) -> Result<Pixels, Unreadable> {
     if is_svg(file) {
-        return draw(file, |size| space.scale(size)).map(|image| space.cut(image));
+        let draw = |svg: &[u8]| draw(svg, |size| space.scale(size)).map(|image| space.cut(image));
+        let Some([light, dark]) = color_scheme::variants(file) else { return draw(file) };
+        return Ok(Pixels { dark: Some(Box::new(draw(dark.as_bytes())?)), ..draw(light.as_bytes())? });
     }
     let reader = ImageReader::new(Cursor::new(file)).with_guessed_format().map_err(|_| Unreadable)?;
     let mut decoder = reader.into_decoder().map_err(|_| Unreadable)?;
@@ -111,7 +121,7 @@ pub fn decode(file: &[u8], space: Space) -> Result<Pixels, Unreadable> {
         bgra = resized.into_vec();
     }
     swap_red_and_blue(&mut bgra);
-    Ok(space.cut(Pixels { width, height, bgra, natural }))
+    Ok(space.cut(Pixels { width, height, bgra, natural, dark: None }))
 }
 
 /// Draws an SVG file at a multiple of its own size.
@@ -137,7 +147,7 @@ pub fn draw(svg: &[u8], scale: impl FnOnce((f32, f32)) -> f32) -> Result<Pixels,
     let mut bgra = pixmap.take_demultiplied();
     swap_red_and_blue(&mut bgra);
     let natural = (size.0.ceil() as u32, size.1.ceil() as u32);
-    Ok(Pixels { width, height, bgra, natural })
+    Ok(Pixels { width, height, bgra, natural, dark: None })
 }
 
 fn scaled(side: f32, scale: f32) -> u32 {
@@ -180,6 +190,7 @@ mod tests {
             height: 2,
             bgra: pixels.into_iter().flat_map(|pixel| [pixel, 0, 1, 255]).collect(),
             natural: (2, 2),
+            dark: None,
         };
         assert_eq!(image([1, 2, 3, 4]).mirrored(), image([2, 1, 4, 3]));
     }
@@ -192,6 +203,14 @@ mod tests {
         assert_eq!(large.bgra.len(), 100 * 50 * 4);
         let small = decode(&png(4, 2, [1, 2, 3, 128]), space(100, 100, Fit::Contain)).unwrap();
         assert_eq!((small.width, small.height, small.bgra[..4].to_vec()), (4, 2, vec![3, 2, 1, 128]));
+    }
+
+    #[test]
+    fn drawings_can_look_different_on_a_dark_background() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 2"><style>path { fill: #0d0e10 } @media (prefers-color-scheme: dark) { path { fill: #fff } }</style><path d="M0 0h2v2h-2z"/></svg>"##;
+        let icon = decode(svg, space(2, 2, Fit::Icon)).unwrap();
+        assert_eq!(icon.bgra[..4], [0x10, 0x0e, 0x0d, 255]);
+        assert_eq!(icon.dark.unwrap().bgra[..4], [255; 4]);
     }
 
     #[test]
