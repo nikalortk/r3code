@@ -510,7 +510,8 @@ impl Root {
                     workspace,
                     runtime_mode: self.models.runtime_mode(&project),
                 };
-                (new_id(), target)
+                // Terminals opened on the new-thread page belong to the thread that this makes.
+                (self.new_thread.clone(), target)
             }
         };
         let Some(model) = model else {
@@ -561,6 +562,8 @@ impl Root {
             // What was the page for this thread is the thread now.
             self.history.replace(&None, &Some(prompt.thread.clone()));
             self.follow_history(cx);
+            // The next new thread gets an id of its own.
+            self.new_thread = new_id();
         }
         if key == self.open {
             if is_new {

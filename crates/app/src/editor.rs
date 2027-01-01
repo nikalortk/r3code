@@ -671,7 +671,7 @@ impl Editor {
             let corner = origin + point(px(left), px(top + LINE - 4.));
             window.paint_quad(fill(Bounds::new(corner, size(px((right - left).max(0.)), px(1.))), theme().foreground));
         }
-        if self.has_caret && selection.is_empty() {
+        if self.has_caret && self.focus.is_focused(window) && selection.is_empty() {
             let (left, top) = self.position(selection.head);
             let (above, height) = text_look(self.size).letters(window, Fonts::get(cx));
             let corner = origin + point(px(left), px(top + above));

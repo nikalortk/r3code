@@ -3,34 +3,82 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled, Window, div,
-    prelude::FluentBuilder, px,
+    App, Div, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use r3code_core::{model::Project, theme::css::Part};
+use r3code_core::{model::Project, terminal::panels::Side, theme::css::Part};
 
 use crate::{
-    assets::Icon,
+    assets::{Icon, icon},
     images::Images,
+    panes::{Act, OnAct, on_click},
     theme::{styled, theme},
     ui,
 };
 
 pub const HEIGHT: f32 = 52.;
 
-/// `left` is where the project begins. `has_details` is for a window with the details card in it.
+/// The buttons that open what is around a thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Toggles {
+    /// Without a folder there is nowhere for a terminal to start.
+    pub is_enabled: bool,
+    pub is_drawer_open: bool,
+    pub is_panel_open: bool,
+}
+
+impl Toggles {
+    pub fn show(self, on_act: &OnAct) -> [Stateful<Div>; 2] {
+        let sides = [
+            ("bottom-panel", Icon::PanelBottom, Side::Drawer, self.is_drawer_open),
+            ("right-panel", Icon::PanelRight, Side::Panel, self.is_panel_open),
+        ];
+        sides.map(|(id, symbol, side, is_open)| {
+            if !self.is_enabled {
+                return still_button(id, symbol).opacity(0.5);
+            }
+            button(id, symbol)
+                .when(is_open, |button| button.bg(theme().header_button_hover))
+                .on_click(on_click(on_act, Act::Toggle(side)))
+        })
+    }
+}
+
+/// A button in the bar.
+pub fn button(id: &'static str, symbol: Icon) -> Stateful<Div> {
+    still_button(id, symbol).hover(|style| style.bg(theme().header_button_hover))
+}
+
+/// The same without an answer to the pointer. The bar itself would move the window.
+fn still_button(id: &'static str, symbol: Icon) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(px(theme().corner(Part::Button, 8.)))
+        .bg(theme().header_button)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(icon(symbol, 16., theme().header_icon))
+}
+
+/// The button for the details card. `has_card` is for a window with the card in it.
+pub fn details_button(has_card: bool) -> Stateful<Div> {
+    button("details", Icon::SquareMenu).when(has_card, |button| button.bg(theme().header_button_hover))
+}
+
+/// `left` is where the project begins.
 pub fn header(
     project: Option<&Arc<Project>>,
     title: SharedString,
     left: f32,
-    has_details: bool,
+    buttons: impl IntoIterator<Item = Stateful<Div>>,
     images: &Entity<Images>,
     window: &Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    let button = |id, symbol| {
-        let hover = theme().header_button_hover;
-        ui::icon_button_on(id, symbol, 28., 16., theme().header_icon, hover).bg(theme().header_button)
-    };
     styled(div().bg(theme().header).text_color(theme().header_text), Part::Header)
         .flex()
         .flex_none()
@@ -57,16 +105,5 @@ pub fn header(
             .child(div().text_color(theme().muted).child("/"))
         })
         .child(ui::cut_off(title).flex_1())
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .gap(px(4.))
-                .child(
-                    button("details", Icon::SquareMenu)
-                        .when(has_details, |button| button.bg(theme().header_button_hover)),
-                )
-                .child(button("bottom-panel", Icon::PanelBottom))
-                .child(button("right-panel", Icon::PanelRight)),
-        )
+        .child(div().flex().flex_none().gap(px(4.)).children(buttons))
 }

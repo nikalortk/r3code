@@ -14,8 +14,9 @@ use tokio::{process::Command, time::timeout};
 use super::Options;
 use crate::{preferences, time::Ts};
 
-/// What this app may do: read everything, start threads and send prompts.
-const SCOPES: [&str; 3] = ["orchestration:read", "orchestration:operate", "filesystem:read"];
+/// What this app may do: read everything, start threads, send prompts and use terminals.
+const SCOPES: [&str; 5] =
+    ["orchestration:read", "orchestration:operate", "filesystem:read", "terminal:read", "terminal:operate"];
 const RENEW_BEFORE_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, thiserror::Error)]
@@ -165,13 +166,15 @@ mod tests {
     }
 
     #[test]
-    fn sessions_that_only_read_are_replaced() {
+    fn sessions_that_may_do_less_are_replaced() {
         let session = |scopes: &str| {
             let raw = format!(r#"{{"sessionId":"s","token":"t","expiresAt":"2999-01-01T00:00:00.000Z"{scopes}}}"#);
             serde_json::from_str::<Session>(&raw).unwrap().is_enough()
         };
         assert!(!session(""));
         assert!(!session(r#","scopes":["orchestration:read","filesystem:read"]"#));
-        assert!(session(r#","scopes":["orchestration:read","orchestration:operate","filesystem:read"]"#));
+        assert!(!session(r#","scopes":["orchestration:read","orchestration:operate","filesystem:read"]"#));
+        let all = SCOPES.map(|scope| format!("\"{scope}\"")).join(",");
+        assert!(session(&format!(r#","scopes":[{all}]"#)));
     }
 }

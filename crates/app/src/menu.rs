@@ -8,6 +8,7 @@ use gpui::{
 
 use crate::{
     assets::{Icon, icon},
+    right_panel::Surface,
     text::Type,
     theme::{Fonts, fade, theme},
 };
@@ -21,6 +22,8 @@ const INSET: f32 = 8.;
 /// Between a choice and the key that does the same.
 const KEY_GAP: f32 = 24.;
 const ARROW: f32 = 16.;
+const ICON: f32 = 16.;
+const ICON_GAP: f32 = 8.;
 /// A line with some space above and below it.
 const LINE: f32 = 9.;
 /// Between the rows and the menu's edge, which has a border.
@@ -60,6 +63,17 @@ pub enum Choice {
     CopyPath,
     Archive,
     Delete,
+
+    // About a terminal.
+    AddToChat,
+    JumpToLatest,
+
+    // About the panel next to a thread.
+    Open(Surface),
+    CloseTab,
+    CloseOtherTabs,
+    CloseTabsToTheRight,
+    CloseAllTabs,
 }
 
 impl Choice {
@@ -89,7 +103,18 @@ impl Choice {
             Self::CopyPath => ("Path", None),
             Self::Archive => ("Archive", None),
             Self::Delete => ("Delete…", None),
+            Self::AddToChat => ("Add to chat", None),
+            Self::JumpToLatest => ("Jump to latest", None),
+            Self::Open(surface) => (surface.label(), None),
+            Self::CloseTab => ("Close", None),
+            Self::CloseOtherTabs => ("Close others", None),
+            Self::CloseTabsToTheRight => ("Close to the right", None),
+            Self::CloseAllTabs => ("Close all", None),
         }
+    }
+
+    fn icon(&self) -> Option<Icon> {
+        if let Self::Open(surface) = self { Some(surface.icon()) } else { None }
     }
 
     /// Whether something is lost for good.
@@ -103,7 +128,8 @@ impl Choice {
 pub struct Item {
     choice: Choice,
     is_enabled: bool,
-    has_key: bool,
+    /// What does the same outside of the menu.
+    key: Option<&'static str>,
     /// Whether it leads to more choices, even if it can't be chosen now.
     has_more: bool,
     more: Vec<Vec<Item>>,
@@ -111,7 +137,8 @@ pub struct Item {
 
 impl Item {
     pub fn new(choice: Choice, is_enabled: bool) -> Self {
-        Self { choice, is_enabled, has_key: true, has_more: false, more: Vec::new() }
+        let key = choice.label().1;
+        Self { choice, is_enabled, key, has_more: false, more: Vec::new() }
     }
 
     /// Leads to another menu with these choices.
@@ -121,7 +148,12 @@ impl Item {
 
     /// Leaves out the key, which would do something else here.
     pub fn without_key(self) -> Self {
-        Self { has_key: false, ..self }
+        Self { key: None, ..self }
+    }
+
+    /// Has another key than usual.
+    pub fn with_key(self, key: &'static str) -> Self {
+        Self { key: Some(key), ..self }
     }
 
     #[cfg(test)]
@@ -135,7 +167,11 @@ impl Item {
     }
 
     fn key(&self) -> Option<String> {
-        let key = self.choice.label().1.filter(|_| self.has_key)?;
+        // This one only works while the menu is open.
+        if let Choice::Open(surface) = self.choice {
+            return Some(surface.key().into());
+        }
+        let key = self.key?;
         Some(match key.strip_prefix("Shift+") {
             _ if !cfg!(target_os = "macos") => format!("Ctrl+{key}"),
             Some(key) => format!("⇧⌘{key}"),
@@ -291,7 +327,13 @@ impl Menu {
                     self.choose(spot, cx);
                 }
             }
-            _ => return,
+            key => {
+                let Some(surface) = Surface::of_key(key) else { return };
+                let Some(index) = self.rows.iter().position(|row| row.item.choice == Choice::Open(surface)) else {
+                    return;
+                };
+                self.choose(Spot::Main(index), cx);
+            }
         }
         cx.stop_propagation();
         cx.notify();
@@ -334,7 +376,6 @@ impl Menu {
             .id(id)
             .flex()
             .items_center()
-            .justify_between()
             .h(px(ROW))
             .px(px(INSET))
             .rounded(px(theme().round(6.)))
@@ -347,7 +388,8 @@ impl Menu {
                 this.point_at(spot, event.position, window, cx);
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.choose(spot, cx)))
-            .child(div().whitespace_nowrap().child(item.choice.label().0))
+            .children(item.choice.icon().map(|symbol| div().mr(px(ICON_GAP)).child(icon(symbol, ICON, color))))
+            .child(div().flex_1().whitespace_nowrap().child(item.choice.label().0))
             .children(item.key().map(|key| div().text_size(px(KEY_TEXT)).text_color(quiet).child(key)))
             .when(item.has_more, |row| {
                 row.child(div().mr(px(-2.)).child(icon(Icon::ChevronRight, ARROW, fade(quiet, 0.8))))
@@ -423,7 +465,8 @@ fn width(rows: &[Row], least: f32, window: &Window, fonts: &Fonts) -> f32 {
     let widths = rows.iter().map(|Row { item, .. }| {
         let key = item.key().map_or(0., |key| KEY_GAP + extent(&key, KEY_TEXT));
         let arrow = if item.has_more { INSET + ARROW - 2. } else { 0. };
-        extent(item.choice.label().0, TEXT) + key + arrow
+        let icon = item.choice.icon().map_or(0., |_| ICON + ICON_GAP);
+        icon + extent(item.choice.label().0, TEXT) + key + arrow
     });
     (widths.fold(0., f32::max) + 2. * (INSET + PADDING)).ceil().max(least)
 }

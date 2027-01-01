@@ -20,6 +20,10 @@ pub struct Preferences {
     pub filter: Filter,
     /// What the user searched for, the last one first.
     pub searches: Vec<Arc<str>>,
+    /// Of the terminals below a thread.
+    pub drawer_height: Option<f32>,
+    /// Of the panel next to a thread.
+    pub panel_width: Option<f32>,
 }
 
 /// Searches from longer ago are forgotten.
@@ -27,7 +31,14 @@ const KEPT_SEARCHES: usize = 10;
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { sidebar_open: true, sidebar_width: None, filter: Filter::default(), searches: Vec::new() }
+        Self {
+            sidebar_open: true,
+            sidebar_width: None,
+            filter: Filter::default(),
+            searches: Vec::new(),
+            drawer_height: None,
+            panel_width: None,
+        }
     }
 }
 
@@ -104,7 +115,14 @@ mod tests {
         for (sidebar_open, sidebar_width) in [(false, None), (true, Some(312.5))] {
             let filter = Filter { projects: vec!["p".into()], excluded_environments: vec!["e".into()] };
             let searches = vec!["sidebar".into()];
-            let preferences = Preferences { sidebar_open, sidebar_width, filter, searches };
+            let preferences = Preferences {
+                sidebar_open,
+                sidebar_width,
+                filter,
+                searches,
+                drawer_height: sidebar_width,
+                panel_width: None,
+            };
             preferences.write(&file).unwrap();
             assert_eq!(Preferences::read(&file), preferences);
         }

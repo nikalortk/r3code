@@ -7,6 +7,7 @@ mod dev;
 mod http;
 mod session;
 mod socket;
+mod terminals;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -15,6 +16,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 pub use self::backend::{Changes, Checkout, Command, Connection, ThreadUpdate, Update};
+pub use self::terminals::{TerminalCommand, TerminalEvent};
 pub(crate) use self::{backend::percent_encode, session::t3_home};
 use crate::{model::Id, raster::Space};
 
