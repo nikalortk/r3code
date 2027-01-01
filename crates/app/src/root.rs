@@ -1,6 +1,7 @@
 //! The window: the sidebar and either a thread or the page that starts one.
 
 mod drafts;
+mod resize;
 
 use std::{rc::Rc, sync::Arc, time::Duration};
 
@@ -23,7 +24,7 @@ use r3code_core::{
 };
 use rustc_hash::FxHashMap;
 
-use self::drafts::Draft;
+use self::{drafts::Draft, resize::Drag};
 use crate::{
     art::Artwork,
     assets::{Icon, icon},
@@ -92,6 +93,8 @@ pub struct Root {
     images: Entity<Images>,
     sidebar: Entity<SidebarView>,
     place: sidebar::Place,
+    /// The sidebar's edge, while the user drags it.
+    drag: Option<Drag>,
     /// Whether the sidebar lies over the page, in a window that is too narrow for both.
     is_sheet_open: bool,
     /// Keeps the keys from the prompt behind the sidebar.
@@ -148,7 +151,9 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Self {
         let images = cx.new(|_| Images::new(client.clone()));
-        let place = sidebar::Place::new(window.viewport_size().width.into(), look.text_scale);
+        let preferences = Preferences::load();
+        let window_width = window.viewport_size().width.into();
+        let place = sidebar::Place::new(window_width, look.text_scale, preferences.sidebar_width);
         let sidebar = cx.new(|cx| SidebarView::new(images.clone(), place, cx));
         let thread = cx.new(|cx| ThreadView::new(client.clone(), images.clone(), cx));
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
@@ -175,6 +180,9 @@ impl Root {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() && matches!(this.overlay, Some(Overlay::Menu(_))) {
                 this.close_overlay(window, cx);
+            }
+            if !window.is_window_active() {
+                this.drop_sidebar(window, cx);
             }
             this.sidebar.update(cx, |sidebar, cx| sidebar.visit(window, cx));
             this.follow_shell(cx);
@@ -206,9 +214,10 @@ impl Root {
             images,
             sidebar,
             place,
+            drag: None,
             is_sheet_open: false,
             sheet_focus: cx.focus_handle(),
-            preferences: Preferences::load(),
+            preferences,
             thread,
             overlay: None,
             awaits_drop: false,
@@ -333,7 +342,11 @@ impl Root {
 
     /// What the sidebar takes from the page. Nothing, while it is hidden or lies over the page.
     fn docked_width(&self) -> f32 {
-        if self.preferences.sidebar_open && !self.place.is_sheet() { self.place.width() } else { 0. }
+        match &self.drag {
+            Some(drag) => drag.shown(),
+            None if self.preferences.sidebar_open && !self.place.is_sheet() => self.place.width(),
+            None => 0.,
+        }
     }
 
     fn is_sidebar_shown(&self) -> bool {
@@ -353,6 +366,7 @@ impl Root {
             }
             return;
         }
+        self.drag = None;
         self.preferences.sidebar_open = !self.preferences.sidebar_open;
         // If that fails, only the next start shows the sidebar as it was before.
         _ = self.preferences.store();
@@ -383,7 +397,13 @@ impl Root {
     /// Finds the place for the thread's column in the window.
     fn fit_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let viewport = window.viewport_size();
-        let place = sidebar::Place::new(viewport.width.into(), self.look.text_scale);
+        let chosen = self.preferences.sidebar_width;
+        let mut place = sidebar::Place::new(viewport.width.into(), self.look.text_scale, chosen);
+        if place.is_sheet() {
+            self.drag = None;
+        } else if let Some(drag) = &self.drag {
+            place = sidebar::Place::Docked(drag.width);
+        }
         if self.place != place {
             self.place = place;
             self.sidebar.update(cx, |sidebar, cx| sidebar.set_place(place, cx));
@@ -868,16 +888,20 @@ impl Render for Root {
             .bg(theme().background)
             .text_color(theme().foreground)
             .font_family(Fonts::get(cx).text.clone())
+            .child(self.drag_area(cx))
             .when(self.docked_width() > 0., |row| {
                 row.child(div().flex_none().w(px(self.docked_width())).h_full().child(kept(&self.sidebar)))
             })
             .child(page)
+            .children(self.grip(cx))
             .when(self.is_sheet_open, |root| root.child(self.sheet(cx)))
             .child(
                 sidebar::toggle(self.is_sidebar_shown())
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
             )
             .children(self.overlay(top, window, cx))
+            // Nothing else gets the pointer until the sidebar is let go.
+            .when(self.drag.is_some(), |root| root.child(div().absolute().inset_0().occlude()))
             // The prompt has the focus even while text in the thread is selected.
             .capture_action(cx.listener(|this, _: &Copy, window, cx| {
                 if this.overlay.is_none() && this.thread.read(cx).has_selection() {

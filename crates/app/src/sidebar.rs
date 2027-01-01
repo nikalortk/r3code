@@ -48,6 +48,16 @@ pub const AFTER_TOGGLE: f32 = TOGGLE_LEFT + TOGGLE + 12.;
 const DOCKED_FROM: f32 = 768.;
 /// What the sidebar leaves free of the page that it lies over.
 const BESIDE_SHEET: f32 = 12.;
+/// How wide a docked sidebar is, unless the user dragged its edge.
+const USUAL_WIDTH: f32 = 256.;
+pub const LEAST_WIDTH: f32 = 208.;
+/// What a docked sidebar leaves for the page, unless it is already as narrow as it gets.
+const BESIDE_DOCKED: f32 = 640.;
+
+/// How wide a docked sidebar can be.
+pub fn most_width(window_width: f32) -> f32 {
+    (window_width.floor() - BESIDE_DOCKED).max(LEAST_WIDTH)
+}
 
 /// Where the sidebar is in the window, and how wide it is there.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,12 +69,13 @@ pub enum Place {
 }
 
 impl Place {
-    /// A docked sidebar leaves some of its room to the thread before it becomes a sheet.
-    pub fn new(window_width: f32, text_scale: f32) -> Self {
+    /// A docked sidebar leaves some of its room to the thread before it becomes a sheet. `chosen` is
+    /// how wide the user made it.
+    pub fn new(window_width: f32, text_scale: f32, chosen: Option<f32>) -> Self {
         if window_width < DOCKED_FROM * text_scale {
             Self::Sheet((window_width - BESIDE_SHEET).max(0.))
         } else {
-            Self::Docked((window_width - 640.).floor().clamp(208., 256.))
+            Self::Docked(chosen.unwrap_or(USUAL_WIDTH).clamp(LEAST_WIDTH, most_width(window_width)))
         }
     }
 
@@ -782,13 +793,22 @@ mod tests {
 
     #[test]
     fn a_narrow_window_has_the_sidebar_over_its_page() {
-        assert_eq!(Place::new(767., 1.), Place::Sheet(755.));
-        assert_eq!(Place::new(768., 1.), Place::Docked(208.));
-        assert_eq!(Place::new(880., 1.), Place::Docked(240.));
-        assert_eq!(Place::new(1512., 1.), Place::Docked(256.));
+        assert_eq!(Place::new(767., 1., None), Place::Sheet(755.));
+        assert_eq!(Place::new(768., 1., None), Place::Docked(208.));
+        assert_eq!(Place::new(880., 1., None), Place::Docked(240.));
+        assert_eq!(Place::new(1512., 1., None), Place::Docked(256.));
         // With larger text, a window needs more room.
-        assert_eq!(Place::new(794., 1.1875), Place::Sheet(782.));
-        assert_eq!(Place::new(911., 1.1875), Place::Sheet(899.));
-        assert_eq!(Place::new(912., 1.1875), Place::Docked(256.));
+        assert_eq!(Place::new(794., 1.1875, None), Place::Sheet(782.));
+        assert_eq!(Place::new(911., 1.1875, None), Place::Sheet(899.));
+        assert_eq!(Place::new(912., 1.1875, None), Place::Docked(256.));
+    }
+
+    #[test]
+    fn a_chosen_width_gives_way_to_the_page() {
+        assert_eq!(Place::new(1512., 1., Some(400.)), Place::Docked(400.));
+        assert_eq!(Place::new(1000., 1., Some(400.)), Place::Docked(360.));
+        assert_eq!(Place::new(768., 1., Some(400.)), Place::Docked(208.));
+        assert_eq!(Place::new(1512., 1., Some(20.)), Place::Docked(208.));
+        assert_eq!(Place::new(767., 1., Some(400.)), Place::Sheet(755.));
     }
 }
