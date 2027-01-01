@@ -14,9 +14,16 @@ use tokio::{process::Command, time::timeout};
 use super::Options;
 use crate::{preferences, time::Ts};
 
-/// What this app may do: read everything, start threads, send prompts and use terminals.
-const SCOPES: [&str; 5] =
-    ["orchestration:read", "orchestration:operate", "filesystem:read", "terminal:read", "terminal:operate"];
+/// What this app may do: read everything, start threads, send prompts, use terminals and read
+/// what the agents cost.
+const SCOPES: [&str; 6] = [
+    "orchestration:read",
+    "orchestration:operate",
+    "filesystem:read",
+    "terminal:read",
+    "terminal:operate",
+    "diagnostics:read",
+];
 const RENEW_BEFORE_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, thiserror::Error)]

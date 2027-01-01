@@ -29,6 +29,7 @@ mod text;
 mod theme;
 mod thread;
 mod ui;
+mod usage;
 mod viewer;
 
 use gpui::{

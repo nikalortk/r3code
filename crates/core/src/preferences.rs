@@ -9,6 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::groups::Filter;
+use crate::usage::{Metric, Period, Provider};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -24,6 +25,8 @@ pub struct Preferences {
     pub drawer_height: Option<f32>,
     /// Of the panel next to a thread.
     pub panel_width: Option<f32>,
+    /// What the usage page showed last.
+    pub usage: UsagePreferences,
 }
 
 /// Searches from longer ago are forgotten.
@@ -38,8 +41,29 @@ impl Default for Preferences {
             searches: Vec::new(),
             drawer_height: None,
             panel_width: None,
+            usage: UsagePreferences::default(),
         }
     }
+}
+
+/// As T3 Code's usage page remembers it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UsagePreferences {
+    #[serde(deserialize_with = "forgiving")]
+    pub metric: Metric,
+    #[serde(deserialize_with = "forgiving")]
+    pub period: Period,
+    /// Providers left out of the page.
+    #[serde(deserialize_with = "crate::usage::known")]
+    pub hidden_providers: Vec<Provider>,
+}
+
+/// A value a later version wrote reads as the default.
+fn forgiving<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(crate::model::lenient(deserializer)?.unwrap_or_default())
 }
 
 impl Preferences {
@@ -115,6 +139,11 @@ mod tests {
         for (sidebar_open, sidebar_width) in [(false, None), (true, Some(312.5))] {
             let filter = Filter { projects: vec!["p".into()], excluded_environments: vec!["e".into()] };
             let searches = vec!["sidebar".into()];
+            let usage = UsagePreferences {
+                metric: Metric::Tokens,
+                period: Period::Week,
+                hidden_providers: vec![Provider::Codex],
+            };
             let preferences = Preferences {
                 sidebar_open,
                 sidebar_width,
@@ -122,6 +151,7 @@ mod tests {
                 searches,
                 drawer_height: sidebar_width,
                 panel_width: None,
+                usage,
             };
             preferences.write(&file).unwrap();
             assert_eq!(Preferences::read(&file), preferences);
@@ -129,6 +159,11 @@ mod tests {
         fs::write(&file, r#"{"sidebarOpen":false}"#).unwrap();
         let older = Preferences { sidebar_open: false, ..Preferences::default() };
         assert_eq!(Preferences::read(&file), older, "an older file");
+        fs::write(&file, r#"{"usage":{"metric":"later","period":"week","hiddenProviders":["claude","later"]}}"#)
+            .unwrap();
+        let usage =
+            UsagePreferences { metric: Metric::Limits, period: Period::Week, hidden_providers: vec![Provider::Claude] };
+        assert_eq!(Preferences::read(&file).usage, usage, "a newer file");
         for broken in ["", "{}", r#"{"sidebarOpen":3}"#] {
             fs::write(&file, broken).unwrap();
             assert_eq!(Preferences::read(&file), Preferences::default(), "{broken}");

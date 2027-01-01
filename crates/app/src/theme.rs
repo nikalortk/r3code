@@ -103,6 +103,18 @@ pub struct Theme {
     pub pull_request_merged: Hsla,
     pub pull_request_closed: Hsla,
 
+    /// Behind a row of choices, one of which is on.
+    pub segments: Hsla,
+    pub segment_hover: Hsla,
+    pub segment_on: Hsla,
+    /// Behind a bar that fills up.
+    pub track: Hsla,
+    /// Of a box with a warning in it.
+    pub warning_surface: Hsla,
+    pub warning_edge: Hsla,
+    /// Of the icon in it.
+    pub warning_icon: Hsla,
+
     /// Of small buttons with a word on them.
     pub button: Hsla,
     pub button_hover: Hsla,
@@ -512,6 +524,15 @@ impl Theme {
             pull_request_open: shown(by(0x5ee9b5, 0x009966), if is_dark { 0.9 } else { 1. }).into_hsla(),
             pull_request_merged: shown(by(0xc4b4ff, 0x7f22fe), if is_dark { 0.9 } else { 1. }).into_hsla(),
             pull_request_closed: shown(by(0xffa2a2, 0xe7000b), if is_dark { 0.9 } else { 1. }).into_hsla(),
+
+            segments: shown(tokens.input, 0.4).into_hsla(),
+            segment_hover: if is_dark { shown(tokens.input, 0.32) } else { shown(tokens.background, 0.55) }.into_hsla(),
+            segment_on: if is_dark { shown(tokens.input, 0.72) } else { tokens.background }.into_hsla(),
+            track: tokens.muted.into_hsla(),
+            warning_surface: role(Role::WarningSurface, shown(tokens.warning, if is_dark { 0.16 } else { 0.08 }))
+                .into_hsla(),
+            warning_edge: shown(tokens.warning, 0.32).into_hsla(),
+            warning_icon: tokens.warning.into_hsla(),
 
             button: button.into_hsla(),
             button_hover: button_hover.into_hsla(),
