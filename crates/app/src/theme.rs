@@ -131,6 +131,8 @@ pub struct Theme {
     pub sidebar: Hsla,
     /// Next to the thread.
     pub sidebar_edge: Hsla,
+    /// Of the edge and its handle under the pointer.
+    pub sidebar_border: Hsla,
     pub sidebar_divider: Hsla,
     pub sidebar_text: Hsla,
     pub sidebar_label: Hsla,
@@ -510,6 +512,7 @@ impl Theme {
 
             sidebar: tokens.sidebar.into_hsla(),
             sidebar_edge: sidebar_edge.into_hsla(),
+            sidebar_border: tokens.sidebar_border.into_hsla(),
             sidebar_divider: shown(tokens.sidebar_border, 0.6).into_hsla(),
             sidebar_text: tokens.sidebar_text.into_hsla(),
             sidebar_label: tokens.sidebar_label.into_hsla(),

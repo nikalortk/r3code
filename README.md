@@ -25,6 +25,8 @@ The filter next to the search limits the list to a project. Click one with Shift
 
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
 
+Drag the edge of the list to make it wider or narrower. Two clicks on the edge bring back the usual width. Drag it all the way to the left to hide the list. To get it back, move the pointer to the middle of the window's left edge, and click the handle there or drag it to the right. R3 Code remembers the width, too.
+
 In a window narrower than 768 pixels, the list lies over the page instead of next to it, as in T3 Code. It is hidden at first, and closes when you open a thread, press Escape or click beside it. If your desktop has larger text, this already happens in wider windows: at a text scale of 1.25, below 960 pixels. R3 Code reads that scale when it starts.
 
 The arrows next to the logo go back to what was open before, and forward again. So do Ctrl+[ and Ctrl+], and the thumb buttons of a mouse.
