@@ -70,7 +70,7 @@ impl ThreadView {
             _ => {}
         }
         if !shown.is_empty() {
-            cx.emit(Gallery { shown, index, is_draft: false });
+            cx.emit(Gallery { shown, index, save: None });
         }
     }
 
@@ -102,7 +102,7 @@ impl ThreadView {
             }
         }
         if !shown.is_empty() {
-            cx.emit(Gallery { shown, index: opened, is_draft: false });
+            cx.emit(Gallery { shown, index: opened, save: None });
         }
     }
 
@@ -117,8 +117,9 @@ impl ThreadView {
             name: ui::shared(&image.name),
             size: None,
             preview: None,
+            file: None,
         });
-        let gallery = Gallery { shown: shown.collect(), index, is_draft: false };
+        let gallery = Gallery { shown: shown.collect(), index, save: None };
         let view = cx.weak_entity();
         move |_, _, cx| _ = view.update(cx, |_, cx| cx.emit(gallery.clone()))
     }
@@ -143,6 +144,6 @@ impl ThreadView {
             Some(Loaded::Pending) | None => None,
         };
         let size = size.map(|size| (size.width, size.height)).filter(|size| size.0 > 0. && size.1 > 0.);
-        Some(Shown { asset: request.asset, name, size, preview })
+        Some(Shown { asset: request.asset, name, size, preview, file: None })
     }
 }

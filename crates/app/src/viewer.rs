@@ -1,19 +1,24 @@
 //! Shows a picture as large as the window allows, on top of everything else.
 
-use std::time::Duration;
+mod drawing;
+
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, DismissEvent, Div, Entity, EventEmitter, FocusHandle, FontWeight,
+    App, AppContext, Bounds, Context, CursorStyle, DismissEvent, Div, Entity, EventEmitter, FocusHandle, FontWeight,
     InteractiveElement, IntoElement, IsZero, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement,
     Styled, Task, Window, canvas, div, point, prelude::FluentBuilder, px, size,
 };
 use r3code_core::{
+    attachment::File,
     client::{Asset, ImageRequest},
+    model::Id,
     raster::{Fit, Space},
     theme::css::Part,
 };
 
+use self::drawing::{Drawing, DrawingEvent};
 use crate::{
     assets::{Icon, icon},
     canvas::Rect,
@@ -50,9 +55,12 @@ const NOTE: (f32, f32) = (512., 192.);
 pub struct Gallery {
     pub shown: Vec<Shown>,
     pub index: usize,
-    /// Whether these belong to a prompt that is still being written.
-    pub is_draft: bool,
+    /// Puts a picture that was drawn on into the place of the original, and returns its new id.
+    /// Only pictures of a prompt that is still being written can change.
+    pub save: Option<Save>,
 }
+
+pub type Save = Rc<dyn Fn(&Id, &Arc<File>, &mut App) -> Option<Id>>;
 
 #[derive(Clone)]
 pub struct Shown {
@@ -62,6 +70,8 @@ pub struct Shown {
     pub size: Option<(f32, f32)>,
     /// A small version, which shows until there is a better one.
     pub preview: Option<Picture>,
+    /// The original, if it is already here.
+    pub file: Option<Arc<File>>,
 }
 
 impl Shown {
@@ -103,12 +113,15 @@ const WHOLE: View = View { zoom: 1., offset: (0., 0.) };
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Stage {
     window: (f32, f32),
+    /// The most room that a picture has.
+    area: (f32, f32),
+    /// What is above the picture, and in the middle of the window together with it.
+    above: f32,
     /// The picture's size when all of it shows.
     size: (f32, f32),
 }
 
 impl Stage {
-    /// The most room that a picture has.
     fn area((width, height): (f32, f32)) -> (f32, f32) {
         // Next to it are the buttons for other pictures, and above it is the bar.
         ((width * PART - 96.).max(1.), (height * 0.86).min(height - 160.).max(1.))
@@ -116,18 +129,29 @@ impl Stage {
 
     /// Fits a picture into the window. Photos are never enlarged.
     fn new(window: (f32, f32), natural: (f32, f32), is_drawing: bool) -> Self {
-        let area = Self::area(window);
+        Self { window, area: Self::area(window), above: BAR + GAP, size: natural }.fitted(is_drawing)
+    }
+
+    /// Fits a picture that is being drawn on. In narrow windows the tools need more room.
+    fn with_tools(window: (f32, f32), natural: (f32, f32)) -> Self {
+        let tools = if window.0 < 768. { 128. } else { 0. };
+        let free = window.1 - 160. - tools;
+        let lower = (100. - free).clamp(0., tools);
+        let area = (Self::area(window).0, (window.1 * 0.86).min(free + lower).max(1.));
+        Self { window, area, above: BAR + GAP + lower, size: natural }.fitted(false)
+    }
+
+    fn fitted(self, is_drawing: bool) -> Self {
         let most = if is_drawing { f32::INFINITY } else { 1. };
-        let scale = (area.0 / natural.0).min(area.1 / natural.1).min(most);
-        Self { window, size: (natural.0 * scale, natural.1 * scale) }
+        let scale = (self.area.0 / self.size.0).min(self.area.1 / self.size.1).min(most);
+        Self { size: (self.size.0 * scale, self.size.1 * scale), ..self }
     }
 
     /// The part of the window that shows the picture. It grows with the picture for as long as
     /// there is room.
     fn frame(self, zoom: f32) -> Rect {
-        let area = Self::area(self.window);
-        let (width, height) = ((self.size.0 * zoom).min(area.0), (self.size.1 * zoom).min(area.1));
-        let top = (self.window.1 - (BAR + GAP + height)) / 2. + BAR + GAP;
+        let (width, height) = ((self.size.0 * zoom).min(self.area.0), (self.size.1 * zoom).min(self.area.1));
+        let top = (self.window.1 - (self.above + height)) / 2. + self.above;
         Rect::new((self.window.0 - width) / 2., top, width, height)
     }
 
@@ -194,6 +218,8 @@ pub struct Viewer {
     awaited: Option<ImageRequest>,
     /// Everything that arrived. It goes when the viewer does.
     loaded: Vec<ImageRequest>,
+    /// What is being drawn on the picture.
+    drawing: Option<Entity<Drawing>>,
     focus: FocusHandle,
 }
 
@@ -224,6 +250,7 @@ impl Viewer {
             is_missing: false,
             awaited: None,
             loaded: Vec::new(),
+            drawing: None,
             focus,
         };
         viewer.show(index, cx);
@@ -257,23 +284,100 @@ impl Viewer {
         cx.notify();
     }
 
+    /// Whether closing it would take away something that the user has made.
+    pub fn is_drawing(&self) -> bool {
+        self.drawing.is_some()
+    }
+
+    /// Lets the user draw on the picture.
+    fn draw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.shown().file.clone().filter(|_| !self.is_missing) else { return };
+        let (home, space) = (self.focus.clone(), self.space(window.scale_factor()));
+        let drawing = cx.new(|cx| Drawing::new(file, home, space, cx));
+        cx.subscribe_in(&drawing, window, |this, drawing, event, window, cx| match event {
+            DrawingEvent::Exit => this.stop_drawing(window, cx),
+            DrawingEvent::Flattened(file, pixels) => {
+                let Asset::Upload(id) = &this.shown().asset else { return };
+                let (id, save) = (id.clone(), this.gallery.save.clone());
+                let Some(id) = save.and_then(|save| save(&id, file, cx)) else {
+                    drawing.update(cx, |drawing, cx| drawing.fail(cx));
+                    return;
+                };
+                let asset = Asset::Upload(id);
+                let request = ImageRequest { asset: asset.clone(), space: drawing.read(cx).space() };
+                this.images.update(cx, |images, cx| images.insert(request, Some(pixels.clone()), window, cx));
+                let index = this.gallery.index;
+                let shown = &mut this.gallery.shown[index];
+                (shown.asset, shown.name) = (asset, ui::shared(&file.name));
+                (shown.file, shown.preview) = (Some(file.clone()), None);
+                this.stop_drawing(window, cx);
+                this.show(index, cx);
+            }
+        })
+        .detach();
+        // The buttons for other pictures depend on whether there is anything to lose.
+        cx.observe(&drawing, |_, _, cx| cx.notify()).detach();
+        self.drawing = Some(drawing);
+        self.press = None;
+        cx.notify();
+    }
+
+    fn stop_drawing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawing = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Drops what was drawn. What is being saved can't be stopped.
+    fn cancel_drawing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drawing.as_ref().is_some_and(|drawing| !drawing.read(cx).is_saving()) {
+            self.stop_drawing(window, cx);
+        }
+    }
+
+    fn has_marks(&self, cx: &App) -> bool {
+        self.drawing.as_ref().is_some_and(|drawing| drawing.read(cx).is_dirty())
+    }
+
+    /// What of the picture shows. While someone draws on it, that is all of it.
+    fn view(&self) -> View {
+        if self.is_drawing() { WHOLE } else { self.view }
+    }
+
     fn shown(&self) -> &Shown {
         &self.gallery.shown[self.gallery.index]
     }
 
     /// Goes to the next picture, or back. After the last one comes the first.
-    fn turn(&mut self, is_forth: bool, cx: &mut Context<Self>) {
+    fn turn(&mut self, is_forth: bool, window: &mut Window, cx: &mut Context<Self>) {
         let count = self.gallery.shown.len();
-        if count > 1 {
+        if count > 1 && !self.has_marks(cx) {
+            if self.is_drawing() {
+                self.stop_drawing(window, cx);
+            }
             self.show((self.gallery.index + if is_forth { 1 } else { count - 1 }) % count, cx);
         }
     }
 
     /// `None` without a picture, or while its size is not known.
     fn stage(&self) -> Option<Stage> {
+        let natural = self.natural()?;
+        Some(if self.is_drawing() {
+            Stage::with_tools(self.window, natural)
+        } else {
+            Stage::new(self.window, natural, self.shown().is_drawing())
+        })
+    }
+
+    fn natural(&self) -> Option<(f32, f32)> {
         let known = self.shown().size.filter(|_| !self.is_missing);
-        let natural = self.whole.as_ref().map(|picture| picture.natural).or(known)?;
-        Some(Stage::new(self.window, natural, self.shown().is_drawing()))
+        self.whole.as_ref().map(|picture| picture.natural).or(known)
+    }
+
+    /// The space that all of a picture has, in physical pixels.
+    fn space(&self, scale: f32) -> Space {
+        let area = Stage::area(self.window);
+        space((area.0 * scale, area.1 * scale))
     }
 
     fn set_view(&mut self, change: impl FnOnce(Stage, View) -> View, cx: &mut Context<Self>) {
@@ -287,6 +391,9 @@ impl Viewer {
     }
 
     fn zoom_by(&mut self, factor: f32, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        if self.is_drawing() {
+            return;
+        }
         self.set_view(|stage, view| stage.zoomed(view, view.zoom * factor, at), cx);
     }
 
@@ -297,16 +404,11 @@ impl Viewer {
     /// Finds the picture for what shows now.
     fn load(&mut self, scale: f32, cx: &mut Context<Self>) {
         let area = Stage::area(self.window);
-        let space = |(width, height): (f32, f32)| Space {
-            width: width.round() as u32,
-            height: height.round() as u32,
-            fit: Fit::Contain,
-        };
-        let whole = space((area.0 * scale, area.1 * scale));
+        let whole = self.space(scale);
         let detail = space(((area.0 * scale).max(DETAIL), (area.1 * scale).max(DETAIL)));
         loop {
             let needs_detail =
-                self.view.zoom > 1. && self.detail.is_none() && self.whole.as_ref().is_some_and(Picture::is_scaled);
+                self.view().zoom > 1. && self.detail.is_none() && self.whole.as_ref().is_some_and(Picture::is_scaled);
             let wanted = if needs_detail { detail } else { whole };
             let asset = self.shown().asset.clone();
             let request = self.awaited.take().unwrap_or(ImageRequest { asset, space: wanted });
@@ -318,6 +420,7 @@ impl Viewer {
                 }
                 Loaded::Missing => {
                     self.is_missing = true;
+                    self.drawing = None;
                     return;
                 }
                 Loaded::Ready(picture) => {
@@ -338,7 +441,20 @@ impl Viewer {
         }
     }
 
-    fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drawing) = self.drawing.clone() {
+            let key = &*event.keystroke.key;
+            if drawing.update(cx, |drawing, cx| drawing.key(event, window, cx)) {
+                // What is written into a field arrives as text after this.
+                if matches!(key, "enter" | "escape") {
+                    cx.stop_propagation();
+                }
+            } else if matches!(key, "left" | "right") {
+                self.turn(key == "right", window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         let modifiers = event.keystroke.modifiers;
         if modifiers.control || modifiers.alt || modifiers.platform {
             return;
@@ -352,8 +468,8 @@ impl Viewer {
             "escape" => cx.emit(DismissEvent),
             "left" if is_wide => pan(self, -STEP, 0., cx),
             "right" if is_wide => pan(self, STEP, 0., cx),
-            "left" => self.turn(false, cx),
-            "right" => self.turn(true, cx),
+            "left" => self.turn(false, window, cx),
+            "right" => self.turn(true, window, cx),
             "up" => pan(self, 0., -STEP, cx),
             "down" => pan(self, 0., STEP, cx),
             "enter" | "space" if !event.is_held => self.toggle_zoom(None, cx),
@@ -366,6 +482,9 @@ impl Viewer {
     }
 
     fn press(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if self.is_drawing() {
+            return;
+        }
         let start = pair(event.position);
         let frame = self.stage().map(|stage| stage.frame(self.view.zoom));
         self.press = match frame {
@@ -376,6 +495,9 @@ impl Viewer {
     }
 
     fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.is_drawing() {
+            return;
+        }
         if event.pressed_button != Some(MouseButton::Left) {
             // It was let go somewhere else.
             if self.press.take().is_some() {
@@ -392,6 +514,9 @@ impl Viewer {
     }
 
     fn release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.is_drawing() {
+            return;
+        }
         let at = pair(event.position);
         let is_beside = self.stage().is_none_or(|stage| !stage.frame(self.view.zoom).contains(at));
         match self.press.take() {
@@ -404,6 +529,9 @@ impl Viewer {
     }
 
     fn wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.is_drawing() {
+            return;
+        }
         let delta = event.delta.pixel_delta(px(20.));
         let (x, y) = (f32::from(delta.x), f32::from(delta.y));
         if event.modifiers.control {
@@ -415,7 +543,7 @@ impl Viewer {
     }
 
     fn picture(&self, stage: Stage) -> Div {
-        let View { zoom, offset } = self.view;
+        let View { zoom, offset } = self.view();
         let picture = self.detail.as_ref().filter(|_| zoom > 1.).or(self.whole.as_ref()).cloned();
         let cursor = match self.press {
             _ if zoom <= 1. => CursorStyle::PointingHand,
@@ -460,10 +588,9 @@ impl Viewer {
             .child(button("close-picture", Icon::X, 16.).on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))))
     }
 
-    /// Puts the picture into the prompt box. For one that is there already, it will be for drawing
-    /// on it, which does nothing yet.
+    /// Puts the picture into the prompt box. For one that is there already, it is for drawing on it.
     fn tool(&self, cx: &Context<Self>) -> Div {
-        let (id, symbol, label) = if self.gallery.is_draft {
+        let (id, symbol, label) = if self.gallery.save.is_some() {
             ("draw-on-image", Icon::Pencil, "Draw on image")
         } else if self.added.is_some() {
             ("add-to-chat", Icon::Check, "Added to chat")
@@ -483,9 +610,11 @@ impl Viewer {
             }
             cx.notify();
         });
-        let click = cx.listener(|this, _, _, cx| {
+        let click = cx.listener(|this, _, window, cx| {
             this.tip = Tip::Hidden;
-            if !this.gallery.is_draft && !this.is_missing {
+            if this.gallery.save.is_some() {
+                this.draw(window, cx);
+            } else if !this.is_missing {
                 let shown = this.shown();
                 cx.emit(AddToChat { asset: shown.asset.clone(), name: shown.file_name() });
             }
@@ -501,12 +630,14 @@ impl Viewer {
         let (id, symbol) =
             if is_forth { ("next-picture", Icon::ChevronRight) } else { ("previous-picture", Icon::ChevronLeft) };
         let edge = px(self.window.0 * (1. - PART) / 2. + 1.);
+        let is_off = self.has_marks(cx);
         button(id, symbol, 20.)
             .absolute()
             .top(px((self.window.1 - BAR) / 2.))
             .map(|button| if is_forth { button.right(edge) } else { button.left(edge) })
             .occlude()
-            .on_click(cx.listener(move |this, _, _, cx| this.turn(is_forth, cx)))
+            .when(is_off, |button| button.opacity(0.64).cursor_default())
+            .on_click(cx.listener(move |this, _, window, cx| this.turn(is_forth, window, cx)))
     }
 }
 
@@ -522,9 +653,13 @@ impl Render for Viewer {
         self.load(window.scale_factor(), cx);
         let stage = self.stage();
         let frame = match stage {
-            Some(stage) => stage.frame(self.view.zoom),
-            None => Stage { window: size, size: NOTE }.frame(1.),
+            Some(stage) => stage.frame(self.view().zoom),
+            None => Stage { window: size, area: NOTE, above: BAR + GAP, size: NOTE }.frame(1.),
         };
+        if let (Some(drawing), Some(natural)) = (&self.drawing, self.natural()) {
+            let space = self.space(window.scale_factor());
+            drawing.update(cx, |drawing, _| drawing.place(frame, natural, space));
+        }
         let has_others = self.gallery.shown.len() > 1;
         div()
             .id("viewer")
@@ -535,7 +670,7 @@ impl Render for Viewer {
             .bg(fade(BLACK, 0.75))
             .text_size(px(14.))
             .line_height(px(20.))
-            .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| this.key(event, window, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event, _, cx| this.press(event, cx)))
             .on_mouse_move(cx.listener(|this, event, _, cx| this.drag(event, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, event, _, cx| this.release(event, cx)))
@@ -547,13 +682,26 @@ impl Render for Viewer {
                 Some(stage) => Some(self.picture(stage)),
                 None => self.is_missing.then(|| note(frame)),
             })
-            .child(self.bar(frame, cx))
+            .map(|viewer| match &self.drawing {
+                Some(drawing) => viewer.child(drawing.clone()).child(
+                    placed(drawing::cancel_place(size, PART)).child(
+                        button("cancel-drawing", Icon::X, 16.)
+                            .occlude()
+                            .on_click(cx.listener(|this, _, window, cx| this.cancel_drawing(window, cx))),
+                    ),
+                ),
+                None => viewer.child(self.bar(frame, cx)),
+            })
             .when(has_others, |viewer| viewer.child(self.turner(false, cx)).child(self.turner(true, cx)))
     }
 }
 
 fn edge() -> gpui::Hsla {
     fade(theme().border, 0.7)
+}
+
+fn space((width, height): (f32, f32)) -> Space {
+    Space { width: width.round() as u32, height: height.round() as u32, fit: Fit::Contain }
 }
 
 fn pair(position: Point<Pixels>) -> (f32, f32) {
@@ -633,7 +781,7 @@ mod tests {
 
     #[test]
     fn files_keep_their_name() {
-        let name = |asset| Shown { asset, name: "A lantern".into(), size: None, preview: None }.file_name();
+        let name = |asset| Shown { asset, name: "A lantern".into(), size: None, preview: None, file: None }.file_name();
         assert_eq!(name(Asset::MediaFile { thread_id: "a".into(), path: "/w/art/lantern.png".into() }), "lantern.png");
         assert_eq!(name(Asset::Attachment { attachment_id: "b".into() }), "A lantern");
     }
@@ -648,6 +796,19 @@ mod tests {
         // The bar and the picture are in the middle together.
         let frame = Stage::new(WINDOW, (100., 60.), false).frame(1.);
         assert_eq!(frame, Rect::new(450., 390., 100., 60.));
+    }
+
+    #[test]
+    fn tools_get_room_in_narrow_windows() {
+        let large = (4000., 4000.);
+        // Nothing moves where there is enough room.
+        assert_eq!(Stage::with_tools(WINDOW, large), Stage::new(WINDOW, large, false));
+        let narrow = Stage::with_tools((720., 480.), large);
+        assert_near(narrow.size, (192., 192.));
+        assert_eq!(narrow.frame(1.), Rect::new(264., 164., 192., 192.));
+        // In a low window the picture moves down before it gets too small.
+        let low = Stage::with_tools((720., 300.), large);
+        assert_near((low.size.1, low.above), (100., 128.));
     }
 
     #[test]
