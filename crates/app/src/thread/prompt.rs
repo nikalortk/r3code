@@ -1,18 +1,19 @@
 //! What was sent to the agent, by the user or by others.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder, px, relative,
+    AnyElement, ClipboardItem, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder, px, relative,
 };
 use r3code_core::{
     client::{Asset, ImageRequest},
     model::{Attachment, ItemStatus, TurnItem},
+    prompt_link::prompt_link,
     raster::Fit,
     theme::css::Part,
-    timeline::{Author, Prompt, Row, Toggle},
+    timeline::{Author, Prompt, Row, RowId, Toggle},
 };
 
 use super::{ThreadView, scroll::ScrollBox, small, small_button, space};
@@ -41,6 +42,15 @@ const MAX_FOLDED: f32 = 384.;
 /// The width of several images together.
 const COLLAGE: f32 = 320.;
 const GROUP: &str = "prompt";
+/// A button shows a check for this long after it copied.
+const COPIED: Duration = Duration::from_secs(1);
+
+/// What a button below a prompt puts on the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Copied {
+    Text,
+    Link,
+}
 
 /// How a prompt stands to its neighbours.
 #[derive(Clone, Copy)]
@@ -108,14 +118,14 @@ impl ThreadView {
             // Another prompt follows closely, so the line below goes to the side.
             column = column.child(bubble.when(joins.next, |bubble| {
                 let beside = div().absolute().top_0().bottom_0().right(relative(1.)).mr(px(8.)).flex().items_center();
-                bubble.child(beside.child(self.actions(index, item)))
+                bubble.child(beside.child(self.actions(index, row, prompt, item, cx)))
             }));
         }
         let shows_actions = !(joins.next && has_text) && (!is_folded || open);
         if shows_actions || prompt.model_switch.is_some() {
             let line = div().flex().items_center().justify_end().gap(px(8.)).pr(px(4.));
             column = column.child(
-                line.when(shows_actions, |line| line.child(self.actions(index, item)))
+                line.when(shows_actions, |line| line.child(self.actions(index, row, prompt, item, cx)))
                     .children(prompt.model_switch.as_ref().map(|switch| small(ui::shared(switch), theme().muted))),
             );
         }
@@ -214,7 +224,22 @@ impl ThreadView {
     }
 
     /// When the prompt was sent, and buttons for it.
-    fn actions(&self, index: usize, item: &TurnItem) -> Div {
+    fn actions(&self, index: usize, row: &Row, prompt: &Prompt, item: &TurnItem, cx: &mut Context<Self>) -> Div {
+        let button = |copy: Copied, cx: &mut Context<Self>| {
+            let (name, symbol) = match copy {
+                Copied::Text => ("copy-prompt", Icon::Copy),
+                Copied::Link => ("link-prompt", Icon::Link),
+            };
+            let has_copied = self.copied.as_ref().is_some_and(|(id, last, _)| *id == row.id && *last == copy);
+            let (symbol, color) =
+                if has_copied { (Icon::Check, theme().primary) } else { (symbol, theme().foreground) };
+            let (id, text) = (row.id.clone(), prompt.text.clone());
+            small_button((name, index), symbol, color)
+                .cursor_pointer()
+                // What is selected stays selected.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| this.copy_prompt(&id, &text, copy, cx)))
+        };
         div()
             .flex()
             .flex_none()
@@ -227,9 +252,26 @@ impl ThreadView {
                 div()
                     .flex()
                     .gap(px(2.))
-                    .child(small_button(("copy-prompt", index), Icon::Copy, theme().foreground))
-                    .child(small_button(("link-prompt", index), Icon::Link, theme().foreground)),
+                    .children((!prompt.text.trim().is_empty()).then(|| button(Copied::Text, cx)))
+                    .children(prompt.has_link.then(|| button(Copied::Link, cx))),
             )
+    }
+
+    fn copy_prompt(&mut self, row: &RowId, text: &str, copy: Copied, cx: &mut Context<Self>) {
+        let text = match copy {
+            Copied::Text => text.to_owned(),
+            Copied::Link => prompt_link(text),
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let reset = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED).await;
+            _ = this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            });
+        });
+        self.copied = Some((row.clone(), copy, reset));
+        cx.notify();
     }
 
     fn images(

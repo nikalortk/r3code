@@ -19,6 +19,8 @@ Start a thread with the button next to the search, or with Ctrl+N. Choose a proj
 
 Drag over the text of a thread to select it, across as many messages as you like, and copy it with Ctrl+C. It is copied as Markdown, so lists, tables and links stay what they are. Two clicks select a word, three a paragraph or a line of code, a click with Shift extends the selection, and Ctrl+A then selects the whole thread. The right mouse button opens a menu with the same, also for links and in the prompt.
 
+Point at a prompt to copy it with the button below it. The button next to that copies a link, which opens T3 Code with the same prompt, ready to send. Prompts of more than 8,000 characters have no link, since T3 Code wouldn't open it.
+
 Click a picture in a reply or among an agent's steps to open it. Click it again to zoom in, or use Ctrl and the wheel, and drag it around. The arrow keys go to the next one, and Escape closes it. The button next to the cross adds it to your prompt.
 
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
