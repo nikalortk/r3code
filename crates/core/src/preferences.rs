@@ -17,11 +17,21 @@ pub struct Preferences {
     pub sidebar_width: Option<f32>,
     /// What the sidebar lists.
     pub filter: Filter,
+    /// Of the terminals below a thread.
+    pub drawer_height: Option<f32>,
+    /// Of the panel next to a thread.
+    pub panel_width: Option<f32>,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { sidebar_open: true, sidebar_width: None, filter: Filter::default() }
+        Self {
+            sidebar_open: true,
+            sidebar_width: None,
+            filter: Filter::default(),
+            drawer_height: None,
+            panel_width: None,
+        }
     }
 }
 
@@ -72,7 +82,8 @@ mod tests {
         assert!(Preferences::read(&file).sidebar_open, "the first start shows everything");
         for (sidebar_open, sidebar_width) in [(false, None), (true, Some(312.5))] {
             let filter = Filter { projects: vec!["p".into()], excluded_environments: vec!["e".into()] };
-            let preferences = Preferences { sidebar_open, sidebar_width, filter };
+            let preferences =
+                Preferences { sidebar_open, sidebar_width, filter, drawer_height: sidebar_width, panel_width: None };
             preferences.write(&file).unwrap();
             assert_eq!(Preferences::read(&file), preferences);
         }

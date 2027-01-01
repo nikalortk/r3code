@@ -27,6 +27,10 @@ Click a picture in a reply or among an agent's steps to open it. Click it again 
 
 Right-click a thread in the list for a menu with what T3 Code offers there. You can pin the thread to the top, rename it in place, copy its link, its ID, its branch or its folder's path, and delete it, which asks first. The other choices are greyed out: R3 Code can't do them yet. Ctrl+Shift+P pins the open thread, and unpins it again.
 
+The two buttons on the right above a thread open terminals: one below the thread, with Ctrl+J, and a panel next to it, with Ctrl+Alt+B. They run where the thread works, and they are T3 Code's own, so they keep running when you hide them, open another thread or close R3 Code. In a terminal, Ctrl+D splits it side by side and Ctrl+Shift+D one below the other, up to four times. Ctrl+N opens another one, Ctrl+Alt+[ and Ctrl+Alt+] go through them, and Ctrl+W closes one for good, which asks first. Drag the edge to make room, and click it twice to go back. Ctrl+Alt+E gives the panel the whole page. So far it can only show terminals: the browser, files, the diff and the rest are greyed out.
+
+Terminals copy with Ctrl+Shift+C and paste with Ctrl+Shift+V. Ctrl+C copies, too, if something is selected, and otherwise stops the program. Ctrl+click opens a link. Shift+Page Up and the wheel scroll back, and Shift selects text in programs that use the mouse themselves.
+
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
 
 Drag the edge of the list to make it wider or narrower. Two clicks on the edge bring back the usual width. Drag it all the way to the left to hide the list. To get it back, move the pointer to the middle of the window's left edge, and click the handle there or drag it to the right. R3 Code remembers the width, too.
@@ -47,7 +51,7 @@ You need [Rust](https://rustup.rs) 1.95 or newer and a running [T3 Code](https:/
 cargo run --release
 ```
 
-On its first start, R3 Code asks T3 Code for a session that can read and send prompts, and keeps it in `~/.config/r3code/sessions`. `t3 auth session list` shows it, and `t3 auth session revoke <id>` ends it.
+On its first start, R3 Code asks T3 Code for a session that can read, send prompts and use terminals, and keeps it in `~/.config/r3code/sessions`. `t3 auth session list` shows it, and `t3 auth session revoke <id>` ends it.
 
 | Variable | Meaning |
 | --- | --- |
