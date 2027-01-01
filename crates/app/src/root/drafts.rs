@@ -1,6 +1,6 @@
 //! What is being written, and how it gets to the server.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{App, AppContext, Context, Entity, Image, PathPromptOptions, SharedString, Window};
 use r3code_core::{
@@ -18,7 +18,7 @@ use crate::{
     editor::{Editor, Pasted},
     landing::Settings,
     ui,
-    viewer::{AddToChat, Gallery, Shown},
+    viewer::{AddToChat, Gallery, Save, Shown},
 };
 
 /// Uploads that take longer say so.
@@ -45,7 +45,7 @@ pub struct Problem {
 }
 
 impl Problem {
-    pub fn new(title: &'static str, reason: impl Into<SharedString>) -> Self {
+    pub(super) fn new(title: &'static str, reason: impl Into<SharedString>) -> Self {
         Self { title, reason: reason.into() }
     }
 }
@@ -360,11 +360,11 @@ impl Root {
             // A prompt should not go out without a picture that belongs to it.
             self.is_eager &= !has_failed;
             if let Some(Overlay::Viewer(viewer)) = self.overlay.clone() {
-                if has_failed {
+                if !has_failed {
+                    viewer.update(cx, |viewer, cx| viewer.confirm(asset, cx));
+                } else if !viewer.read(cx).is_drawing() {
                     // The notice could be behind the picture.
                     self.close_overlay(window, cx);
-                } else {
-                    viewer.update(cx, |viewer, cx| viewer.confirm(asset, cx));
                 }
             }
         }
@@ -420,6 +420,26 @@ impl Root {
         }
     }
 
+    /// Puts a changed file where another one was, and returns its id. `None` if it can't be there,
+    /// or if the other one is gone or on its way to an agent.
+    fn replace(&mut self, old: &Id, file: &Arc<File>, cx: &mut Context<Self>) -> Option<Id> {
+        let has_old = |draft: &&mut Draft| draft.files.iter().any(|attached| attached.id == *old);
+        let draft = self.drafts.values_mut().find(has_old).filter(|draft| draft.sending.is_none())?;
+        let others = draft.files.iter().filter(|attached| attached.id != *old);
+        attachment::check(others.map(|attached| &*attached.file), file).ok()?;
+        let attached = draft.files.iter_mut().find(|attached| attached.id == *old)?;
+        // With a new id, nothing can mistake one file for the other.
+        let (id, file) = (new_id(), file.clone());
+        *attached = Attached { id: id.clone(), file: file.clone(), progress: Progress::Uploading { is_slow: false } };
+        draft.problem = None;
+        self.client.send(Command::Discard(old.clone()));
+        self.client.send(Command::Upload { id: id.clone(), file });
+        Self::watch(id.clone(), cx);
+        self.fit_composer(cx);
+        cx.notify();
+        Some(id)
+    }
+
     /// Shows an attached image together with the others.
     fn open_file(&mut self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
         let images: Vec<_> = self.draft().files.iter().filter(|attached| attached.file.is_image()).collect();
@@ -429,8 +449,12 @@ impl Root {
             name: ui::shared(&attached.file.name),
             size: None,
             preview: None,
+            file: Some(attached.file.clone()),
         });
-        let gallery = Gallery { shown: shown.collect(), index, is_draft: true };
+        let root = cx.weak_entity();
+        let save: Save =
+            Rc::new(move |id, file, cx| root.update(cx, |root, cx| root.replace(id, file, cx)).ok().flatten());
+        let gallery = Gallery { shown: shown.collect(), index, save: Some(save) };
         self.view(&gallery, window, cx);
     }
 

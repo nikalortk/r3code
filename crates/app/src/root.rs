@@ -2,6 +2,7 @@
 
 mod drafts;
 mod resize;
+mod threads;
 
 use std::{rc::Rc, sync::Arc, time::Duration};
 
@@ -13,6 +14,7 @@ use gpui::{
 };
 use r3code_core::{
     client::{Changes, Checkout, Client, Command, Connection, Update, Updates},
+    edit::Change,
     groups::{Filter, Listed, Source},
     history::{Direction, History},
     model::{Environment, Id, ModelSelection, Project, ThreadShell},
@@ -33,6 +35,7 @@ use crate::{
     art::Artwork,
     assets::{Icon, icon},
     composer::{self, Action, Content, Model, OnPress, Press, Tone, composer},
+    confirm::Confirm,
     details,
     editor::{Copy, Cut, Editor, EditorEvent, Paste, SelectAll},
     filter_menu::{FilterEvent, FilterMenu},
@@ -40,7 +43,7 @@ use crate::{
     images::{Images, Picture},
     landing::{Place, landing},
     look::Look,
-    menu::{Choice, Menu},
+    menu::{Choice, Item, Menu},
     model_picker::{self, Chosen, ModelPicker},
     project_picker::{Picked, ProjectPicker},
     sidebar::{self, DraftCard, Limit, SidebarEvent, SidebarView},
@@ -55,16 +58,16 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// Between a popup and what it belongs to, or the window's edge.
 const POPUP_GAP: f32 = 8.;
 
-actions!(root, [NewThread, NewThreadWithoutProject, ChooseModel, ToggleSidebar, GoBack, GoForward]);
+actions!(root, [NewThread, NewThreadWithoutProject, ChooseModel, ToggleSidebar, GoBack, GoForward, TogglePin]);
 
 /// T3 Code's shortcuts.
 pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    let [new, new_too, without, model, sidebar, back, forward] =
-        ["cmd-n", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m", "cmd-b", "cmd-[", "cmd-]"];
+    let [new, new_too, without, model, sidebar, back, forward, pin] =
+        ["cmd-n", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m", "cmd-b", "cmd-[", "cmd-]", "cmd-shift-p"];
     #[cfg(not(target_os = "macos"))]
-    let [new, new_too, without, model, sidebar, back, forward] =
-        ["ctrl-n", "ctrl-shift-o", "ctrl-alt-n", "ctrl-shift-m", "ctrl-b", "ctrl-[", "ctrl-]"];
+    let [new, new_too, without, model, sidebar, back, forward, pin] =
+        ["ctrl-n", "ctrl-shift-o", "ctrl-alt-n", "ctrl-shift-m", "ctrl-b", "ctrl-[", "ctrl-]", "ctrl-shift-p"];
     cx.bind_keys([
         KeyBinding::new(new, NewThread, None),
         KeyBinding::new(new_too, NewThread, None),
@@ -73,6 +76,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(sidebar, ToggleSidebar, None),
         KeyBinding::new(back, GoBack, None),
         KeyBinding::new(forward, GoForward, None),
+        KeyBinding::new(pin, TogglePin, None),
     ]);
 }
 
@@ -92,6 +96,7 @@ enum Overlay {
     Models(Entity<ModelPicker>),
     Menu(Entity<Menu>),
     Filter(Entity<FilterMenu>),
+    Confirm(Entity<Confirm>),
 }
 
 pub struct Root {
@@ -122,6 +127,8 @@ pub struct Root {
     reveals: Option<Id>,
     /// What was open so far.
     history: History<Option<Id>>,
+    /// Threads that are being deleted, and what to open instead of them.
+    leaving: FxHashMap<Id, Option<Id>>,
     /// What is being written to each thread, and to the new one.
     drafts: FxHashMap<Option<Id>, Draft>,
     /// The new thread gets the project and model of this one, unless the user picks others.
@@ -180,6 +187,20 @@ impl Root {
                 this.set_filter(filter, window, cx);
             }
             SidebarEvent::Go(direction) => this.go(*direction, window, cx),
+            SidebarEvent::Menu { thread, at } => {
+                let is_sheet_open = this.is_sheet_open;
+                this.open_thread_menu(thread.clone(), *at, window, cx);
+                // The menu belongs to the list, which stays below it.
+                this.is_sheet_open = is_sheet_open;
+            }
+            SidebarEvent::Renamed { thread, title, has_keys } => {
+                if let Some(title) = title {
+                    this.edit(thread.clone(), Change::Rename(title.clone()), cx);
+                }
+                if *has_keys {
+                    this.focus_editor(window, cx);
+                }
+            }
         })
         .detach();
         cx.subscribe_in(&thread, window, |this, _, gallery: &Gallery, window, cx| this.view(gallery, window, cx))
@@ -190,9 +211,9 @@ impl Root {
         .detach();
         cx.subscribe_in(&thread, window, |this, _, MenuRequest { at, url }, window, cx| {
             let links = url.iter().flat_map(|url| [Choice::OpenLink(url.clone()), Choice::CopyLink(url.clone())]);
-            let links = links.map(|choice| (choice, true)).collect();
+            let links = links.map(|choice| Item::new(choice, true)).collect();
             let has_selection = this.thread.read(cx).has_selection();
-            let groups = vec![links, vec![(Choice::Copy, has_selection), (Choice::SelectAll, true)]];
+            let groups = vec![links, vec![Item::new(Choice::Copy, has_selection), Item::new(Choice::SelectAll, true)]];
             this.open_menu(*at, groups, Self::choose_in_thread, window, cx);
         })
         .detach();
@@ -248,6 +269,7 @@ impl Root {
             open: None,
             reveals: None,
             history: History::new(open.clone()),
+            leaving: FxHashMap::default(),
             drafts: FxHashMap::default(),
             example: None,
             new_project: None,
@@ -328,6 +350,7 @@ impl Root {
             }
             Update::Uploaded { id, result } => self.uploaded(&id, result),
             Update::Sent { prompt, result } => self.sent(&prompt, result, window, cx),
+            Update::Edited { edit, result } => self.edited(&edit, result, window, cx),
             Update::Checkout { folder, checkout } => self.set_checkout(folder, checkout, window, cx),
             Update::Scratch(project) => self.set_scratch(project, cx),
             Update::NotPinned { is_pinned, reason } => {
@@ -380,14 +403,14 @@ impl Root {
         cx.subscribe_in(&menu, window, Self::dismiss).detach();
         cx.subscribe_in(&menu, window, |this, _, event, window, cx| match event {
             FilterEvent::Set(filter) => this.set_filter(filter.clone(), window, cx),
-            FilterEvent::Pin { project, is_pinned } => this.pin(project, *is_pinned),
+            FilterEvent::Pin { project, is_pinned } => this.pin_project(project, *is_pinned),
         })
         .detach();
         self.show_overlay(Overlay::Filter(menu), cx);
     }
 
     /// Pins all folders of a project, or none.
-    fn pin(&self, project: &str, is_pinned: bool) {
+    fn pin_project(&self, project: &str, is_pinned: bool) {
         for member in self.listed.group(project).into_iter().flat_map(|group| &group.members) {
             self.client.send(Command::Pin { project: member.id.clone(), is_pinned });
         }
@@ -681,8 +704,8 @@ impl Root {
     fn open_menu(
         &mut self,
         at: Point<Pixels>,
-        groups: Vec<Vec<(Choice, bool)>>,
-        choose: fn(&mut Self, &Choice, &mut Window, &mut Context<Self>),
+        groups: Vec<Vec<Item>>,
+        choose: impl Fn(&mut Self, &Choice, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -702,7 +725,7 @@ impl Root {
             Choice::CopyLink(url) => cx.write_to_clipboard(ClipboardItem::new_string(url.to_string())),
             Choice::Copy => self.thread.update(cx, |thread, cx| thread.copy(window, cx)),
             Choice::SelectAll => self.thread.update(cx, |thread, cx| thread.select_all(cx)),
-            Choice::Cut | Choice::Paste => {}
+            _ => {}
         }
     }
 
@@ -712,7 +735,7 @@ impl Root {
             Choice::Copy => editor.on_copy(&Copy, window, cx),
             Choice::Paste => editor.on_paste(&Paste, window, cx),
             Choice::SelectAll => editor.on_select_all(&SelectAll, window, cx),
-            Choice::OpenLink(_) | Choice::CopyLink(_) => {}
+            _ => {}
         });
     }
 
@@ -723,6 +746,7 @@ impl Root {
             Overlay::Projects(picker) => return Some(picker.into_any_element()),
             Overlay::Menu(menu) => return Some(menu.into_any_element()),
             Overlay::Filter(menu) => return Some(menu.into_any_element()),
+            Overlay::Confirm(confirm) => return Some(confirm.into_any_element()),
             Overlay::Models(picker) => picker,
         };
         let sidebar = self.docked_width();
@@ -795,10 +819,10 @@ impl Root {
                     let draft = this.draft().editor.read(cx).draft();
                     let (has_text, has_selection) = (!draft.text().is_empty(), !draft.selection().is_empty());
                     let choices = vec![
-                        (Choice::Cut, has_selection),
-                        (Choice::Copy, has_selection),
-                        (Choice::Paste, cx.read_from_clipboard().is_some()),
-                        (Choice::SelectAll, has_text),
+                        Item::new(Choice::Cut, has_selection),
+                        Item::new(Choice::Copy, has_selection),
+                        Item::new(Choice::Paste, cx.read_from_clipboard().is_some()),
+                        Item::new(Choice::SelectAll, has_text),
                     ];
                     this.open_menu(*at, vec![choices], Self::choose_in_prompt, window, cx);
                 }
@@ -1037,6 +1061,7 @@ impl Render for Root {
                 this.start_in(None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
+            .on_action(cx.listener(|this, _: &TogglePin, _, cx| this.toggle_pin(cx)))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go(Direction::Back, window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go(Direction::Forward, window, cx)))
             .map(|root| {

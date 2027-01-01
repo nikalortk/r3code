@@ -1,9 +1,15 @@
 //! Decodes images and draws vector graphics at the size they show in, so that the graphics card
 //! never holds or scales more pixels than the screen displays.
 
-use std::{io::Cursor, sync::OnceLock};
+use std::{
+    io::Cursor,
+    sync::{Arc, OnceLock},
+};
 
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image};
+use fast_image_resize::{
+    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+    images::{Image, ImageRef},
+};
 use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Orientation};
 use resvg::{
     tiny_skia::{Pixmap, Transform},
@@ -33,6 +39,12 @@ pub struct Pixels {
 }
 
 impl Pixels {
+    /// Takes red, green, blue and straight alpha.
+    pub(crate) fn from_rgba(width: u32, height: u32, mut pixels: Vec<u8>) -> Self {
+        swap_red_and_blue(&mut pixels);
+        Self { width, height, bgra: pixels, natural: (width, height), dark: None }
+    }
+
     /// The same image from right to left.
     pub fn mirrored(&self) -> Self {
         let (pixels, _) = self.bgra.as_chunks::<4>();
@@ -101,43 +113,59 @@ pub fn decode(file: &[u8], space: Space) -> Result<Pixels, Unreadable> {
         let Some([light, dark]) = color_scheme::variants(file) else { return draw(file) };
         return Ok(Pixels { dark: Some(Box::new(draw(dark.as_bytes())?)), ..draw(light.as_bytes())? });
     }
-    let reader = ImageReader::new(Cursor::new(file)).with_guessed_format().map_err(|_| Unreadable)?;
-    let mut decoder = reader.into_decoder().map_err(|_| Unreadable)?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let has_alpha = decoder.color_type().has_alpha();
-    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| Unreadable)?;
-    image.apply_orientation(orientation);
-    let natural = (image.width(), image.height());
-    let scale = space.scale((natural.0 as f32, natural.1 as f32));
-    let mut bgra = image.into_rgba8().into_raw();
-    let (mut width, mut height) = natural;
-    if scale < 1. {
-        let source = Image::from_vec_u8(width, height, bgra, PixelType::U8x4).map_err(|_| Unreadable)?;
-        width = scaled(width as f32, scale);
-        height = scaled(height as f32, scale);
-        let mut resized = Image::new(width, height, PixelType::U8x4);
-        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Hamming)).use_alpha(has_alpha);
-        Resizer::new().resize(&source, &mut resized, &options).map_err(|_| Unreadable)?;
-        bgra = resized.into_vec();
+    Photo::read(file)?.fit(space)
+}
+
+/// An image with all of its pixels.
+pub(crate) struct Photo {
+    pub width: u32,
+    pub height: u32,
+    /// Four bytes for each pixel: red, green, blue and straight alpha.
+    pub rgba: Vec<u8>,
+    pub has_alpha: bool,
+    /// What the colors mean, if the file says so.
+    pub profile: Option<Vec<u8>>,
+}
+
+impl Photo {
+    /// Decodes a file that is no drawing, the right way up.
+    pub fn read(file: &[u8]) -> Result<Self, Unreadable> {
+        let reader = ImageReader::new(Cursor::new(file)).with_guessed_format().map_err(|_| Unreadable)?;
+        let mut decoder = reader.into_decoder().map_err(|_| Unreadable)?;
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let has_alpha = decoder.color_type().has_alpha();
+        // Others are not about the red, green and blue that come out here.
+        let profile = decoder.icc_profile().ok().flatten().filter(|profile| profile.get(16..20) == Some(b"RGB "));
+        let mut image = DynamicImage::from_decoder(decoder).map_err(|_| Unreadable)?;
+        image.apply_orientation(orientation);
+        let (width, height) = (image.width(), image.height());
+        Ok(Self { width, height, rgba: image.into_rgba8().into_raw(), has_alpha, profile })
     }
-    swap_red_and_blue(&mut bgra);
-    Ok(space.cut(Pixels { width, height, bgra, natural, dark: None }))
+
+    /// Makes it ready for a space on the screen.
+    pub fn fit(self, space: Space) -> Result<Pixels, Unreadable> {
+        let natural = (self.width, self.height);
+        let scale = space.scale((natural.0 as f32, natural.1 as f32));
+        let photo = if scale < 1. { self.shrunk(scale)? } else { self };
+        let pixels = Pixels { natural, ..Pixels::from_rgba(photo.width, photo.height, photo.rgba) };
+        Ok(space.cut(pixels))
+    }
+
+    pub fn shrunk(&self, scale: f32) -> Result<Self, Unreadable> {
+        let source = ImageRef::new(self.width, self.height, &self.rgba, PixelType::U8x4).map_err(|_| Unreadable)?;
+        let (width, height) = (scaled(self.width as f32, scale), scaled(self.height as f32, scale));
+        let mut resized = Image::new(width, height, PixelType::U8x4);
+        let options =
+            ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Hamming)).use_alpha(self.has_alpha);
+        Resizer::new().resize(&source, &mut resized, &options).map_err(|_| Unreadable)?;
+        let (has_alpha, profile) = (self.has_alpha, self.profile.clone());
+        Ok(Self { width, height, rgba: resized.into_vec(), has_alpha, profile })
+    }
 }
 
 /// Draws an SVG file at a multiple of its own size.
 pub fn draw(svg: &[u8], scale: impl FnOnce((f32, f32)) -> f32) -> Result<Pixels, Unreadable> {
-    static FONTS: OnceLock<std::sync::Arc<fontdb::Database>> = OnceLock::new();
-    let mut options = usvg::Options::default();
-    if memchr::memmem::find(svg, b"<text").is_some() {
-        options.fontdb = FONTS
-            .get_or_init(|| {
-                let mut fonts = fontdb::Database::new();
-                fonts.load_system_fonts();
-                fonts.into()
-            })
-            .clone();
-    }
-    let tree = usvg::Tree::from_data(svg, &options).map_err(|_| Unreadable)?;
+    let tree = parse(svg)?;
     let size = (tree.size().width(), tree.size().height());
     let scale = scale(size).min(MAX_SIDE / size.0.max(size.1));
     let (width, height) = (scaled(size.0, scale), scaled(size.1, scale));
@@ -148,6 +176,30 @@ pub fn draw(svg: &[u8], scale: impl FnOnce((f32, f32)) -> f32) -> Result<Pixels,
     swap_red_and_blue(&mut bgra);
     let natural = (size.0.ceil() as u32, size.1.ceil() as u32);
     Ok(Pixels { width, height, bgra, natural, dark: None })
+}
+
+/// Finds the fonts that text in drawings is set in, which takes a moment the first time.
+pub fn load_fonts() {
+    fonts();
+}
+
+fn fonts() -> Arc<fontdb::Database> {
+    static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
+    FONTS
+        .get_or_init(|| {
+            let mut fonts = fontdb::Database::new();
+            fonts.load_system_fonts();
+            fonts.into()
+        })
+        .clone()
+}
+
+pub(crate) fn parse(svg: &[u8]) -> Result<usvg::Tree, Unreadable> {
+    let mut options = usvg::Options::default();
+    if memchr::memmem::find(svg, b"<text").is_some() {
+        options.fontdb = fonts();
+    }
+    usvg::Tree::from_data(svg, &options).map_err(|_| Unreadable)
 }
 
 fn scaled(side: f32, scale: f32) -> u32 {

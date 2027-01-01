@@ -52,6 +52,10 @@ pub struct Theme {
     pub link: Hsla,
     /// Of what is chosen, and of places to drop files.
     pub primary: Hsla,
+    /// Of text on that.
+    pub primary_text: Hsla,
+    /// Around the field that is written in.
+    pub focus: Hsla,
     pub selection: Hsla,
     pub scroll_thumb: Hsla,
 
@@ -81,6 +85,8 @@ pub struct Theme {
     pub success: Hsla,
     pub warning: Hsla,
     pub error: Hsla,
+    /// Behind what can't be undone.
+    pub danger: Hsla,
     /// Of the icon in front of a step that went wrong.
     pub failed: Hsla,
     /// Of the dots on icons.
@@ -440,6 +446,8 @@ impl Theme {
             rule: if is_dark { tokens.muted_text } else { tokens.border }.into_hsla(),
             link: by(0x51a2ff, 0x1447e6).into_hsla(),
             primary: role(Role::MessageAction, primary).into_hsla(),
+            primary_text: role(Role::MessageActionForeground, Color::WHITE).into_hsla(),
+            focus: role(Role::Focus, primary).into_hsla(),
             // Browsers have this one, and themes may replace it.
             selection: selection.unwrap_or(shown(Color::hex(0x0041c6), if is_dark { 0.8 } else { 0.25 })).into_hsla(),
             scroll_thumb: scroll_thumb.unwrap_or(shown(by(0xffffff, 0x18181b), 0.2)).into_hsla(),
@@ -471,6 +479,7 @@ impl Theme {
             success: by(0x00d492, 0x007a55).into_hsla(),
             warning: tokens.warning_text.into_hsla(),
             error: tokens.error_text.into_hsla(),
+            danger: tokens.error.into_hsla(),
             failed: shown(tokens.error_icon, 0.4).into_hsla(),
             dot_done: Color::hex(0x00bc7d).into_hsla(),
             dot_working: Color::hex(0x2b7fff).into_hsla(),
@@ -631,9 +640,17 @@ impl IntoHsla for Color {
     }
 }
 
+/// The opposite of [`IntoHsla`].
+pub fn color(color: Hsla) -> Color {
+    let Rgba { r, g, b, a } = color.into();
+    Color { red: r.into(), green: g.into(), blue: b.into(), alpha: a.into() }
+}
+
 /// The families that text is set in.
 #[derive(Clone, Debug)]
 pub struct Fonts {
+    /// The system's own, for what has nothing to do with the theme.
+    pub system: SharedString,
     pub text: SharedString,
     pub code: SharedString,
 }
@@ -669,6 +686,7 @@ mod tests {
         for rgb in [0x000000, 0xffffff, 0x51a2ff, 0x0d9ab4, 0xd97757, 0xffb900, 0x00d492, 0x346bf1, 0xc4b4ff, 0x8f8f8f]
         {
             assert_eq!(bytes(hex(rgb)), format!("{rgb:06x}"));
+            assert_eq!(bytes(color(hex(rgb)).into_hsla()), format!("{rgb:06x}"));
         }
     }
 

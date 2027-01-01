@@ -14,6 +14,7 @@ use crate::{
     assets::{Icon, icon},
     editor::{self, Editor},
     images::Images,
+    root::TogglePin,
     sidebar::{self, Place},
     theme::{fade, theme},
     ui,
@@ -187,11 +188,6 @@ impl FilterMenu {
         let modifiers = event.keystroke.modifiers;
         let has_others = modifiers.control || modifiers.alt || modifiers.platform;
         match (&*event.keystroke.key, self.active) {
-            ("p", active) if modifiers.secondary(cx) && modifiers.shift && !modifiers.alt => {
-                if let Some(active) = active {
-                    self.toggle_pin(active, cx);
-                }
-            }
             ("enter", active) if !has_others => {
                 // Only projects can be added to others.
                 let fits = |active: &usize| !modifiers.shift || matches!(self.rows[*active], Row::Project(_));
@@ -508,6 +504,12 @@ impl Render for FilterMenu {
             .inset_0()
             .occlude()
             .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
+            // Here it is about the highlighted project, not about the open thread.
+            .on_action(cx.listener(|this, _: &TogglePin, _, cx| {
+                if let Some(active) = this.active {
+                    this.toggle_pin(active, cx);
+                }
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .on_mouse_move(cx.listener(|this, event, _, cx| this.drag_to(event, cx)))

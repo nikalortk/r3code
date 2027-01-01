@@ -45,7 +45,7 @@ use self::{
     detail::{Content, Panel},
     layouts::Layouts,
     motion::Motion,
-    prompt::Joins,
+    prompt::{Copied, Joins},
     selection::Selection,
 };
 use crate::{
@@ -102,6 +102,8 @@ pub struct ThreadView {
     is_loading_history: bool,
     /// The reply that the pointer is on.
     hovered: Option<Id>,
+    /// The prompt whose button has just copied something, and what resets the button.
+    copied: Option<(RowId, Copied, Task<()>)>,
     /// The row of the step that the pointer is on.
     pointed_step: Option<usize>,
     /// Whether there is much more below what shows.
@@ -147,6 +149,7 @@ impl ThreadView {
             has_history: false,
             is_loading_history: false,
             hovered: None,
+            copied: None,
             pointed_step: None,
             is_away: false,
             left: 0.,
@@ -177,6 +180,7 @@ impl ThreadView {
         self.has_history = false;
         self.is_loading_history = false;
         self.hovered = None;
+        self.copied = None;
         self.pointed_step = None;
         self.is_away = false;
         self.selection = None;

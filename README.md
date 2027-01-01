@@ -15,13 +15,17 @@ All your coding agents in one native app that opens instantly and barely touches
 
 R3 Code connects to the T3 Code on your computer and shows its threads live: prompts, replies, code, images, plans, questions, and everything your agents do in between.
 
-Start a thread with the button next to the search, or with Ctrl+N. Choose a project and a model, then write your prompt. The paperclip attaches pictures and documents, and so do pasting and dropping them. Click an attached picture to see it in full, and the cross to remove it. Prompts to threads that are already there work the same way, even while the agent is busy.
+Start a thread with the button next to the search, or with Ctrl+N. Choose a project and a model, then write your prompt. The paperclip attaches pictures and documents, and so do pasting and dropping them. Click an attached picture to see it in full, and the cross to remove it. The pencil above the full picture lets you draw on it: lines, arrows and text (D, A and T) in six colors, and an eraser (E). Ctrl+Z undoes, Enter saves, and Escape leaves the picture as it was. Prompts to threads that are already there work the same way, even while the agent is busy.
 
 The filter next to the search limits the list to a project. Click one with Shift to add it to the others, or to take it out again, and use the pin to keep a project at the top, in T3 Code as well. Clones of a repository count as one project. The arrow keys, Enter, Shift+Enter and Ctrl+Shift+P do the same as the mouse. While the list shows a single project, the button for a new thread and Ctrl+N start right there. Opening a thread that the filter hides, such as with the back button, adds its project. R3 Code remembers the filter for its next start.
 
 Drag over the text of a thread to select it, across as many messages as you like, and copy it with Ctrl+C. It is copied as Markdown, so lists, tables and links stay what they are. Two clicks select a word, three a paragraph or a line of code, a click with Shift extends the selection, and Ctrl+A then selects the whole thread. The right mouse button opens a menu with the same, also for links and in the prompt.
 
+Point at a prompt to copy it with the button below it. The button next to that copies a link, which opens T3 Code with the same prompt, ready to send. Prompts of more than 8,000 characters have no link, since T3 Code wouldn't open it.
+
 Click a picture in a reply or among an agent's steps to open it. Click it again to zoom in, or use Ctrl and the wheel, and drag it around. The arrow keys go to the next one, and Escape closes it. The button next to the cross adds it to your prompt.
+
+Right-click a thread in the list for a menu with what T3 Code offers there. You can pin the thread to the top, rename it in place, copy its link, its ID, its branch or its folder's path, and delete it, which asks first. The other choices are greyed out: R3 Code can't do them yet. Ctrl+Shift+P pins the open thread, and unpins it again.
 
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
 
@@ -33,7 +37,7 @@ The arrows next to the logo go back to what was open before, and forward again. 
 
 It looks like your T3 Code, too: see [Themes](#themes).
 
-Much is still missing: you can't answer an agent's questions, stop it, or draw on pictures yet, and new threads take their branch and permissions from T3 Code's settings. Buttons for such things are there, but do nothing.
+Much is still missing: you can't answer an agent's questions or stop it yet, and new threads take their branch and permissions from T3 Code's settings. Buttons for such things are there, but do nothing.
 
 ## Run it
 

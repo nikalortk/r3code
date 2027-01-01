@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 
-use crate::time::Ts;
+use crate::{client::percent_encode, time::Ts};
 
 pub type Id = Arc<str>;
 
@@ -376,6 +376,23 @@ pub struct Environment {
 pub struct Capabilities {
     /// Whether projects can be pinned.
     pub project_organization: bool,
+}
+
+impl ThreadShell {
+    /// Whether the user is done with it.
+    pub fn is_settled(&self) -> bool {
+        self.settled_override.as_deref() == Some("settled")
+    }
+}
+
+impl Environment {
+    /// Opens one of its threads from anywhere, in whichever T3 Code app there is.
+    pub fn thread_link(&self, thread: &str) -> String {
+        // A period could look like the end of a sentence.
+        let [environment, thread] =
+            [&*self.environment_id, thread].map(|id| percent_encode(id).replace('.', "%2E").replace('~', "%7E"));
+        format!("https://app.t3.codes/threads/{environment}/{thread}")
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1169,6 +1186,13 @@ pub struct Handoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_open_a_thread_from_anywhere() {
+        let environment: Environment = serde_json::from_str(r#"{"environmentId":"a-1"}"#).unwrap();
+        assert_eq!(environment.thread_link("b_2"), "https://app.t3.codes/threads/a-1/b_2");
+        assert_eq!(environment.thread_link("a/b.c~"), "https://app.t3.codes/threads/a-1/a%2Fb%2Ec%7E");
+    }
 
     #[test]
     fn unknown_and_malformed_bodies_do_not_fail_the_item() {

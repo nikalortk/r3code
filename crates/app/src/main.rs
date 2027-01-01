@@ -5,6 +5,7 @@ mod assets;
 mod attachments;
 mod canvas;
 mod composer;
+mod confirm;
 mod details;
 mod document;
 mod editor;

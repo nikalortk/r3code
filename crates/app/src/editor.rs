@@ -64,8 +64,8 @@ enum Target {
     LineEnd,
 }
 
-fn text_look() -> Type {
-    Type { color: theme().foreground, ..Type::body() }
+fn text_look(size: f32) -> Type {
+    Type { size, color: theme().foreground, ..Type::body() }
 }
 
 type Keys<const N: usize> = [(&'static str, &'static str, Target); N];
@@ -170,8 +170,8 @@ struct Paragraph {
 }
 
 impl Paragraph {
-    fn new(source: &str, width: f32, window: &Window, fonts: &Fonts) -> Self {
-        let text = Text::new(&RichText::plain(source), text_look(), false, window, fonts);
+    fn new(source: &str, size: f32, width: f32, window: &Window, fonts: &Fonts) -> Self {
+        let text = Text::new(&RichText::plain(source), text_look(size), false, window, fonts);
         let lines = text.lines(width);
         let mut canvas = Canvas::default();
         text.place(&lines, (0., 0.), width, Align::Start, None, &mut canvas);
@@ -214,11 +214,15 @@ struct Drag {
 pub struct Editor {
     focus: FocusHandle,
     draft: Draft,
+    /// Of the letters.
+    size: f32,
     /// The width that lines have for themselves.
     width: f32,
     paragraphs: Vec<Paragraph>,
     /// How far the text is scrolled up.
     scroll: f32,
+    /// How far a single line is moved to the left, so that the caret shows.
+    slide: f32,
     /// The distance from the left that the caret keeps while it moves up and down.
     column: Option<f32>,
     drag: Option<Drag>,
@@ -237,10 +241,26 @@ impl EventEmitter<EditorEvent> for Editor {}
 impl Editor {
     /// A field for one short line, such as a search.
     pub fn line(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::line_of_size(Type::body().size, window, cx)
+    }
+
+    /// The same with smaller or larger letters.
+    pub fn line_of_size(size: f32, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut editor = Self::new(window, cx);
         editor.is_line = true;
-        // What does not fit is cut off instead of going to the next line.
+        editor.size = size;
+        // What does not fit moves out of the field instead of going to the next line.
         editor.set_width(f32::from(i16::MAX), window, cx);
+        editor
+    }
+
+    /// A field for one short line that is already there, such as a title. All of it is selected.
+    pub fn line_with(text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self::line(window, cx);
+        editor.draft = Draft::new(text.replace('\n', " "));
+        // With the caret in front, a long line shows its beginning.
+        editor.draft.select(Selection { anchor: editor.draft.text().len(), head: 0 });
+        editor.lay_out(window, cx);
         editor
     }
 
@@ -249,9 +269,11 @@ impl Editor {
         let mut editor = Self {
             focus: cx.focus_handle(),
             draft: Draft::default(),
+            size: Type::body().size,
             width: 0.,
             paragraphs: Vec::new(),
             scroll: 0.,
+            slide: 0.,
             column: None,
             drag: None,
             bounds: Bounds::default(),
@@ -287,6 +309,10 @@ impl Editor {
         self.lay_out(window, cx);
         self.show_caret(window, cx);
         cx.notify();
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -339,7 +365,7 @@ impl Editor {
         let last = known.split_off(known.len() - after);
         known.truncate(before);
         let changed = &sources[before..sources.len() - after];
-        known.extend(changed.iter().map(|source| Paragraph::new(source, self.width, window, fonts)));
+        known.extend(changed.iter().map(|source| Paragraph::new(source, self.size, self.width, window, fonts)));
         known.extend(last);
         let mut start = 0;
         for paragraph in &mut known {
@@ -411,7 +437,7 @@ impl Editor {
 
     /// Where the text begins in the window.
     fn origin(&self) -> Point<Pixels> {
-        self.bounds.origin + point(px(EDGE), px(EDGE - self.scroll))
+        self.bounds.origin + point(px(EDGE - self.slide), px(EDGE - self.scroll))
     }
 
     fn find(&mut self, target: Target) -> usize {
@@ -609,6 +635,12 @@ impl Editor {
 
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.bounds = bounds;
+        if self.is_line {
+            let room = f32::from(bounds.size.width) - 2. * EDGE;
+            let (caret, _) = self.position(self.draft.selection().head);
+            let (end, _) = self.position(self.draft.text().len());
+            self.slide = slid(self.slide, caret, end, room);
+        }
         window.handle_input(&self.focus, ElementInputHandler::new(bounds, cx.entity()), cx);
         let origin = self.origin();
         let (from, to) = (f32::from(bounds.top() - origin.y), f32::from(bounds.bottom() - origin.y));
@@ -636,7 +668,7 @@ impl Editor {
         }
         if self.has_caret && selection.is_empty() {
             let (left, top) = self.position(selection.head);
-            let (above, height) = text_look().letters(window, Fonts::get(cx));
+            let (above, height) = text_look(self.size).letters(window, Fonts::get(cx));
             let corner = origin + point(px(left), px(top + above));
             window.paint_quad(fill(Bounds::new(corner, size(px(1.), px(height))), theme().foreground));
         }
@@ -692,6 +724,14 @@ impl Render for Editor {
         let field = field.on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_click));
         field
     }
+}
+
+/// How far to move a line to the left, so that the caret shows and no room is wasted.
+fn slid(slide: f32, caret: f32, end: f32, room: f32) -> f32 {
+    // The caret needs some space behind the text, too.
+    const CARET: f32 = 1.;
+    let room = (room - CARET).max(0.);
+    slide.clamp(caret - room, caret).min(end - room).max(0.)
 }
 
 /// The files in the clipboard. Copied files can also come as text that names them. Any other text
@@ -854,6 +894,17 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_line_moves_with_the_caret() {
+        assert_eq!(slid(0., 50., 80., 101.), 0., "all of it fits");
+        assert_eq!(slid(0., 0., 300., 101.), 0.);
+        assert_eq!(slid(0., 300., 300., 101.), 200.);
+        assert_eq!(slid(200., 250., 300., 101.), 200., "the caret moves first");
+        assert_eq!(slid(200., 150., 300., 101.), 150.);
+        assert_eq!(slid(200., 220., 220., 101.), 120., "the text got shorter");
+        assert_eq!(slid(0., 30., 30., 0.), 30.);
+    }
 
     #[test]
     fn copied_files_are_recognized() {

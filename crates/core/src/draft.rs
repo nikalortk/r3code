@@ -101,6 +101,11 @@ pub struct Draft {
 }
 
 impl Draft {
+    /// Goes on with a text that is already there.
+    pub fn new(text: String) -> Self {
+        Self { text, ..Self::default() }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }

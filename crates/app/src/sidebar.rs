@@ -3,9 +3,10 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, App, BoxShadow, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Task, Window, div, img, point, prelude::FluentBuilder, px, transparent_black,
+    AnyElement, App, AppContext, BoxShadow, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
+    img, point, prelude::FluentBuilder, px, transparent_black,
 };
 use r3code_core::{
     groups::{Group, Listed},
@@ -23,8 +24,10 @@ use rustc_hash::FxHashSet;
 
 use crate::{
     assets::{Icon, icon},
+    editor::{self, Editor},
     header,
     images::{Images, Picture},
+    text::BODY_LINE,
     theme::{WHITE, fade, styled, theme},
     ui,
 };
@@ -117,6 +120,27 @@ pub enum SidebarEvent {
     Filter,
     ShowAll(Limit),
     Go(Direction),
+    /// The user wants a thread's menu at this place in the window.
+    Menu {
+        thread: Id,
+        at: Point<Pixels>,
+    },
+    /// The user is done with the field for a thread's title.
+    Renamed {
+        thread: Id,
+        /// `None` if it stays as it is.
+        title: Option<Arc<str>>,
+        /// Whether the keys still go to the field, which is gone now.
+        has_keys: bool,
+    },
+}
+
+/// The field that stands in for a thread's title.
+struct Renaming {
+    thread: Id,
+    title: Arc<str>,
+    editor: Entity<Editor>,
+    _blur: Subscription,
 }
 
 /// What the list can be limited to.
@@ -152,6 +176,7 @@ pub struct SidebarView {
     /// Threads with something that was written, but not sent.
     unsent: FxHashSet<Id>,
     open: Option<Id>,
+    renaming: Option<Renaming>,
     can_go_back: bool,
     can_go_forward: bool,
     visits: Visits,
@@ -179,6 +204,7 @@ impl SidebarView {
             draft: None,
             unsent: FxHashSet::default(),
             open: None,
+            renaming: None,
             can_go_back: false,
             can_go_forward: false,
             visits: Visits::default(),
@@ -210,6 +236,8 @@ impl SidebarView {
             self.settled_shown = SETTLED_FIRST_PAGE;
         }
         self.listed = listed;
+        // A thread that the filter hides has no field either.
+        self.renaming.take_if(|renaming| self.listed.shown.thread(&renaming.thread).is_none());
         self.visit(window, cx);
     }
 
@@ -220,6 +248,61 @@ impl SidebarView {
     pub fn set_open(&mut self, open: Option<Id>, window: &Window, cx: &mut Context<Self>) {
         self.open = open;
         self.visit(window, cx);
+    }
+
+    /// Lets the user write another title in the thread's row.
+    pub fn rename(&mut self, thread: &ThreadShell, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = cx.new(|cx| Editor::line_with(&thread.title, window, cx));
+        editor.update(cx, |editor, cx| editor.focus(window, cx));
+        let focus = editor.read(cx).focus_handle().clone();
+        let _blur = cx.on_blur(&focus, window, |this, window, cx| this.end_renaming(true, window, cx));
+        self.renaming = Some(Renaming { thread: thread.id.clone(), title: thread.title.clone(), editor, _blur });
+        cx.notify();
+    }
+
+    fn end_renaming(&mut self, is_kept: bool, window: &Window, cx: &mut Context<Self>) {
+        let Some(Renaming { thread, title, editor, .. }) = self.renaming.take() else { return };
+        let editor = editor.read(cx);
+        let new = new_title(&title, editor.draft().text()).filter(|_| is_kept);
+        cx.emit(SidebarEvent::Renamed { thread, title: new, has_keys: editor.is_focused(window) });
+        cx.notify();
+    }
+
+    /// The field for a thread's title, if the user is writing another one.
+    fn title_field(&self, thread: &ThreadShell, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let renaming = self.renaming.as_ref().filter(|renaming| renaming.thread == thread.id)?;
+        // The row's line is lower than the field, which has some space around its text, too.
+        const HEIGHT: f32 = 20.;
+        const BORDER: f32 = 1.;
+        let line = div()
+            .absolute()
+            .top(px((HEIGHT - BODY_LINE) / 2. - editor::EDGE - BORDER))
+            .left(px(-BORDER))
+            .right(px(-BORDER))
+            .h(px(BODY_LINE + 2. * editor::EDGE))
+            .child(renaming.editor.clone());
+        let field = div()
+            .id("title")
+            .relative()
+            .min_w_0()
+            .h(px(HEIGHT))
+            .overflow_hidden()
+            .rounded(px(theme().round(6.)))
+            .border(px(BORDER))
+            .border_color(theme().foreground)
+            .bg(theme().card)
+            // The row would open the thread or its menu.
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.end_renaming(true, window, cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = &*event.keystroke.key;
+                if matches!(key, "enter" | "escape") {
+                    this.end_renaming(key == "enter", window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(line);
+        Some(field)
     }
 
     pub fn set_place(&mut self, place: Place, cx: &mut Context<Self>) {
@@ -427,6 +510,7 @@ impl SidebarView {
             .text_color(theme().sidebar_label)
             .when(self.is_unsent(thread), |line| line.child(pen()))
             .when_some(project, |line, project| line.children(self.project(&project, window, cx)))
+            .when(thread.pinned_at.is_some(), |line| line.child(pin()))
             .child(div().flex_1())
             .child(trailing);
         let environment = self.listed.source(&thread.environment).map(|source| &source.environment);
@@ -458,21 +542,23 @@ impl SidebarView {
             .child(
                 div().flex_none().opacity(0.6).child(ui::provider_icon(thread.provider_instance_id.as_deref(), 14.)),
             );
+        let title = match self.title_field(thread, cx) {
+            Some(field) => field.into_any_element(),
+            None => div()
+                .h(px(20.))
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(title_color)
+                .truncate()
+                .child(ui::shared(&thread.title))
+                .into_any_element(),
+        };
         self.row(thread, 78., is_open, cx)
             .when(recedes && is_busy, |row| row.opacity(0.7).hover(|style| style.opacity(1.)))
             .px(px(10.))
             .pt(px(10.))
             .child(first_line)
-            .child(
-                div()
-                    .mt(px(6.))
-                    .h(px(20.))
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .text_color(title_color)
-                    .truncate()
-                    .child(ui::shared(&thread.title)),
-            )
+            .child(div().mt(px(6.)).child(title))
             .child(last_line)
             .into_any_element()
     }
@@ -502,6 +588,16 @@ impl SidebarView {
         let is_open = self.is_open(thread);
         let project = self.project_of(thread).cloned();
         let title_color = if is_open { theme().sidebar_text } else { theme().sidebar_label };
+        let title = match self.title_field(thread, cx) {
+            Some(field) => field.flex_1().mx(px(-4.)).into_any_element(),
+            None => ui::cut_off(ui::shared(&thread.title))
+                .flex_1()
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(title_color)
+                .when(is_open, |title| title.font_weight(FontWeight::MEDIUM))
+                .into_any_element(),
+        };
         self.row(thread, 36., is_open, cx)
             .flex_row()
             .items_center()
@@ -509,23 +605,21 @@ impl SidebarView {
             .gap(px(10.))
             .child(self.quiet_icon(project.as_deref(), is_settled || !is_open, window, cx))
             .when(self.is_unsent(thread), |line| line.child(pen()))
-            .child(
-                ui::cut_off(ui::shared(&thread.title))
-                    .flex_1()
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .text_color(title_color)
-                    .when(is_open, |title| title.font_weight(FontWeight::MEDIUM)),
-            )
+            .child(title)
+            .when(thread.pinned_at.is_some(), |line| line.child(pin()))
             .child(time)
             .into_any_element()
     }
 
     fn row(&self, thread: &Arc<ThreadShell>, height: f32, is_open: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let id = thread.id.clone();
+        let (id, same) = (thread.id.clone(), thread.id.clone());
+        let menu = move |_: &mut Self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+            cx.emit(SidebarEvent::Menu { thread: same.clone(), at: event.position });
+        };
         card_surface(SharedString::from(thread.id.clone()), height, is_open, self.is_unsent(thread))
             .group(ROW_GROUP)
             .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Open(id.clone()))))
+            .on_mouse_down(MouseButton::Right, cx.listener(menu))
     }
 
     fn shelf_header(&self, label: &'static str, count: usize, expanded: bool) -> Stateful<Div> {
@@ -735,6 +829,12 @@ impl SidebarView {
     }
 }
 
+/// What to call a thread from now on, unless that is nothing new.
+fn new_title(old: &str, written: &str) -> Option<Arc<str>> {
+    let title = written.trim();
+    (!title.is_empty() && title != old).then(|| title.into())
+}
+
 /// What a row is on. `is_unsent` is for what the user wrote and did not send.
 fn card_surface(id: impl Into<ElementId>, height: f32, is_open: bool, is_unsent: bool) -> Stateful<Div> {
     let hover = if is_unsent { fade(theme().unsent, 0.08) } else { theme().row_hover };
@@ -763,6 +863,10 @@ fn card_surface(id: impl Into<ElementId>, height: f32, is_open: bool, is_unsent:
 
 fn pen() -> impl IntoElement {
     icon(Icon::SquarePen, 12., theme().warning)
+}
+
+fn pin() -> impl IntoElement {
+    icon(Icon::Pin, 12., fade(theme().sidebar_muted, 0.65))
 }
 
 /// Cards stand further apart than the lines of the shelves.
@@ -954,6 +1058,13 @@ mod tests {
         assert_eq!(Place::new(794., 1.1875, None), Place::Sheet(782.));
         assert_eq!(Place::new(911., 1.1875, None), Place::Sheet(899.));
         assert_eq!(Place::new(912., 1.1875, None), Place::Docked(256.));
+    }
+
+    #[test]
+    fn a_title_is_only_kept_if_it_is_a_new_one() {
+        assert_eq!(new_title("Old", "  New title ").as_deref(), Some("New title"));
+        assert_eq!(new_title("Old", "Old "), None);
+        assert_eq!(new_title("Old", "  "), None);
     }
 
     #[test]
