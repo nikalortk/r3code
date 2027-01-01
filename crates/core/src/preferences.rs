@@ -7,15 +7,17 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Preferences {
     pub sidebar_open: bool,
+    /// Without one, the sidebar is as wide as usual.
+    pub sidebar_width: Option<f32>,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { sidebar_open: true }
+        Self { sidebar_open: true, sidebar_width: None }
     }
 }
 
@@ -64,11 +66,13 @@ mod tests {
         let folder = env::temp_dir().join(format!("r3code-preferences-{}", std::process::id()));
         let file = folder.join("r3code/preferences.json");
         assert!(Preferences::read(&file).sidebar_open, "the first start shows everything");
-        for sidebar_open in [false, true] {
-            let preferences = Preferences { sidebar_open };
+        for (sidebar_open, sidebar_width) in [(false, None), (true, Some(312.5))] {
+            let preferences = Preferences { sidebar_open, sidebar_width };
             preferences.write(&file).unwrap();
             assert_eq!(Preferences::read(&file), preferences);
         }
+        fs::write(&file, r#"{"sidebarOpen":false}"#).unwrap();
+        assert_eq!(Preferences::read(&file), Preferences { sidebar_open: false, sidebar_width: None }, "an older file");
         for broken in ["", "{}", r#"{"sidebarOpen":3}"#] {
             fs::write(&file, broken).unwrap();
             assert_eq!(Preferences::read(&file), Preferences::default(), "{broken}");
