@@ -35,7 +35,7 @@ impl Sidebar {
             }
             let section = if is_snoozed(thread, now) {
                 &mut sidebar.snoozed
-            } else if is_settled(thread) {
+            } else if thread.is_settled() {
                 &mut sidebar.settled
             } else if thread.pinned_at.is_some() {
                 &mut pinned
@@ -77,6 +77,23 @@ pub fn written_last(shell: &Shell) -> Option<&Arc<ThreadShell>> {
     threads.max_by_key(|thread| thread.latest_user_authored_message_at.unwrap_or(thread.created_at))
 }
 
+/// What to show instead of a thread that goes away: the one in the same project that the user wrote
+/// in last, unless it is settled or snoozed.
+pub fn fallback(shell: &Shell, gone: &str, now: Ts) -> Option<Id> {
+    let project = shell.thread(gone)?.project_id.as_ref();
+    let fits = |thread: &&Arc<ThreadShell>| {
+        *thread.id != *gone
+            && thread.project_id.as_ref() == project
+            && is_listed(thread)
+            && !thread.is_settled()
+            && !is_snoozed(thread, now)
+    };
+    let used = |thread: &&Arc<ThreadShell>| {
+        (thread.latest_user_authored_message_at.unwrap_or(thread.created_at), thread.id.clone())
+    };
+    shell.threads.iter().filter(fits).max_by_key(used).map(|thread| thread.id.clone())
+}
+
 /// Newest return first. Threads the user arranged by hand follow, in that arrangement, until
 /// they return again.
 fn active_key(thread: &ThreadShell) -> (Option<Arc<str>>, Reverse<Ts>, Id) {
@@ -100,15 +117,11 @@ fn latest_activity(thread: &ThreadShell) -> Ts {
 
 /// When the row's relative time starts.
 pub fn shown_time(thread: &ThreadShell) -> Ts {
-    if is_settled(thread) {
+    if thread.is_settled() {
         thread.settled_at.unwrap_or_else(|| latest_activity(thread))
     } else {
         latest_activity(thread)
     }
-}
-
-fn is_settled(thread: &ThreadShell) -> bool {
-    thread.settled_override.as_deref() == Some("settled")
 }
 
 /// Hidden until a time the user chose, unless the thread needs them earlier.
@@ -165,7 +178,7 @@ impl Rest {
     pub fn of(thread: &ThreadShell, visits: &Visits, now: Ts) -> Option<Self> {
         if is_snoozed(thread, now) {
             thread.snoozed_until.map(Self::Snoozed)
-        } else if is_settled(thread) {
+        } else if thread.is_settled() {
             Some(Self::Settled(thread.settled_at))
         } else {
             woke(thread, visits, now).then_some(Self::Woke)
@@ -472,6 +485,30 @@ mod tests {
         assert_eq!(ids(&sidebar.working), ["busy"]);
         assert_eq!(ids(&sidebar.snoozed), ["snoozed-shortly", "snoozed"]);
         assert_eq!(ids(&sidebar.settled), ["settled-later", "settled", "woke"]);
+    }
+
+    #[test]
+    fn the_thread_written_in_last_replaces_one_that_goes_away() {
+        let in_project = |id: &str, project: &str, hour: u32, extra: &str| {
+            let at = format!("2026-01-01T{hour:02}:00:00.000Z");
+            thread(id, &format!(r#""projectId":"{project}","latestUserAuthoredMessageAt":"{at}"{extra}"#))
+        };
+        let shell = Shell {
+            projects: vec![],
+            threads: vec![
+                in_project("gone", "p", 9, ""),
+                in_project("older", "p", 1, ""),
+                in_project("newer", "p", 2, ""),
+                in_project("settled", "p", 3, r#","settledOverride":"settled""#),
+                in_project("snoozed", "p", 4, r#","snoozedUntil":"2026-02-01T00:00:00.000Z""#),
+                in_project("child", "p", 5, r#","lineage":{"relationshipToParent":"subagent"}"#),
+                in_project("elsewhere", "q", 6, ""),
+            ],
+        };
+        let now = Ts::parse(NOW).unwrap();
+        assert_eq!(fallback(&shell, "gone", now).as_deref(), Some("newer"));
+        assert_eq!(fallback(&shell, "elsewhere", now), None);
+        assert_eq!(fallback(&shell, "unknown", now), None);
     }
 
     #[test]

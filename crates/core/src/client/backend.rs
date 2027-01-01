@@ -16,6 +16,7 @@ use super::{Asset, ImageRequest, Options, http, session, socket, socket::Socket}
 use crate::{
     PROTOCOL_VERSION,
     attachment::{File, Kind},
+    edit::Edit,
     model::{Environment, Id, TurnItem},
     models::Models,
     prompt::{Prompt, Uploaded},
@@ -72,6 +73,8 @@ pub enum Command {
     Discard(Id),
     /// Sends a prompt as soon as all its files are there.
     Send(Arc<Prompt>),
+    /// Changes a thread itself.
+    Edit(Arc<Edit>),
     /// Finds out what a new thread in this folder can start from.
     LoadCheckout(Arc<str>),
     /// Asks for the project of threads that belong to no project.
@@ -110,6 +113,11 @@ pub enum Update {
     /// Whether the server took a prompt. For a new thread, it exists then.
     Sent {
         prompt: Arc<Prompt>,
+        result: Result<(), String>,
+    },
+    /// Whether the server took a change to a thread.
+    Edited {
+        edit: Arc<Edit>,
         result: Result<(), String>,
     },
     Checkout {
@@ -316,6 +324,7 @@ enum Call {
     /// Removes a file that no prompt needs, by the server's name for it.
     Remove(Arc<str>),
     Prompt(Id),
+    Edit(Arc<Edit>),
     Branches(Arc<str>),
     /// Comes after the branches, to complete what is known about a folder.
     ProjectFile(Arc<str>),
@@ -454,6 +463,7 @@ impl State {
                 self.prompts.push(prompt);
                 self.send_prompts();
             }
+            Command::Edit(edit) => self.want(Call::Edit(edit)),
             Command::LoadCheckout(folder) => self.want(Call::Branches(folder)),
             Command::LoadScratch => self.want(Call::Scratch),
             Command::Reconnect => {}
@@ -664,6 +674,10 @@ impl State {
                     _ => None,
                 });
                 let (tag, payload) = prompt.request(files.collect());
+                request(&id, tag, payload)
+            }
+            Call::Edit(edit) => {
+                let (tag, payload) = edit.request();
                 request(&id, tag, payload)
             }
             Call::Branches(folder) => {
@@ -891,6 +905,11 @@ impl State {
                 let failure = (!matches!(exit, Exit::Success(_))).then_some(reason);
                 self.prompt_ended(&id, failure);
             }
+            Call::Edit(edit) => {
+                self.wanted.remove(&Call::Edit(edit.clone()));
+                let result = if matches!(exit, Exit::Success(_)) { Ok(()) } else { Err(reason) };
+                _ = self.updates.send(Update::Edited { edit, result });
+            }
             Call::Branches(folder) => {
                 let found = value.and_then(|value| serde_json::from_str::<Branches>(value).ok());
                 let checkout = found.map(|found| {
@@ -1090,7 +1109,7 @@ fn shortened(reason: &str) -> String {
 }
 
 /// Escapes everything that has a meaning in a URL.
-fn percent_encode(text: &str) -> String {
+pub fn percent_encode(text: &str) -> String {
     use std::fmt::Write;
     let mut encoded = String::with_capacity(text.len());
     for byte in text.bytes() {

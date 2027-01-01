@@ -6,6 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use r3code_core::{
     attachment::File,
     client::{Asset, Client, Command, Connection, ImageRequest, Options, Update, Updates},
+    edit::{Change, Edit},
     model::ModelSelection,
     prompt::{Prompt, Target, Workspace},
     raster::{Fit, Space},
@@ -110,12 +111,16 @@ async fn serve(mut stream: TcpStream, requests: mpsc::UnboundedSender<Value>) {
             Some("attachments.createUploadUrl") => {
                 json!({ "attachmentId": "stored", "relativeUrl": "/api/attachments/upload/token", "expiresAt": AT })
             }
+            Some("orchestration.dispatchCommand") => json!({ "sequence": 1 }),
             Some("orchestration.launchThread") => json!({ "threadId": request["payload"]["threadId"] }),
             _ => continue,
         };
         let is_stream = request["tag"].as_str().is_some_and(|tag| tag.contains("subscribe"));
         let reply = if is_stream {
             json!({ "_tag": "Chunk", "requestId": request["id"], "values": [value] })
+        } else if request["payload"]["threadId"] == "gone" {
+            let cause = json!([{ "_tag": "Fail", "error": { "_tag": "NotFound", "message": "No such thread" } }]);
+            json!({ "_tag": "Exit", "requestId": request["id"], "exit": { "_tag": "Failure", "cause": cause } })
         } else {
             json!({ "_tag": "Exit", "requestId": request["id"], "exit": { "_tag": "Success", "value": value } })
         };
@@ -204,6 +209,24 @@ async fn starts_a_thread_with_a_file() {
     let message = &launch.unwrap()["payload"]["initialMessage"];
     let file = json!({ "type": "file", "id": "stored", "name": "notes.txt", "mimeType": "text/plain", "sizeBytes": FILE.len() });
     assert_eq!((&message["text"], &message["attachments"]), (&"Read this".into(), &json!([file])));
+}
+
+#[tokio::test]
+async fn changes_a_thread() {
+    let (client, mut updates, mut requests) = start().await;
+    assert!(matches!(next(&mut updates).await, Update::Connection(Connection::Online(_))));
+    let mut edited = async |thread: &str, change: Change| {
+        client.send(Command::Edit(Edit::new(thread.into(), change).into()));
+        let Update::Edited { edit, result } = answer_to_request(&mut updates).await else { panic!("no answer") };
+        assert_eq!(&*edit.thread, thread);
+        result
+    };
+    assert_eq!(edited("a", Change::Rename("Better".into())).await, Ok(()));
+    assert_eq!(edited("gone", Change::Delete).await, Err("No such thread".into()));
+    let commands = std::iter::from_fn(|| requests.try_recv().ok())
+        .filter(|request| request["tag"] == "orchestration.dispatchCommand")
+        .map(|request| request["payload"]["type"].clone());
+    assert_eq!(commands.collect::<Vec<_>>(), ["thread.metadata.update", "thread.delete"]);
 }
 
 #[tokio::test]

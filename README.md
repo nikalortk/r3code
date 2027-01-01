@@ -21,6 +21,8 @@ Drag over the text of a thread to select it, across as many messages as you like
 
 Click a picture in a reply or among an agent's steps to open it. Click it again to zoom in, or use Ctrl and the wheel, and drag it around. The arrow keys go to the next one, and Escape closes it. The button next to the cross adds it to your prompt.
 
+Right-click a thread in the list for a menu with what T3 Code offers there. You can pin the thread to the top, rename it in place, copy its link, its ID, its branch or its folder's path, and delete it, which asks first. The other choices are greyed out: R3 Code can't do them yet. Ctrl+Shift+P pins the open thread, and unpins it again.
+
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
 
 Drag the edge of the list to make it wider or narrower. Two clicks on the edge bring back the usual width. Drag it all the way to the left to hide the list. To get it back, move the pointer to the middle of the window's left edge, and click the handle there or drag it to the right. R3 Code remembers the width, too.
