@@ -15,7 +15,7 @@ All your coding agents in one native app that opens instantly and barely touches
 
 R3 Code connects to the T3 Code on your computer and shows its threads live: prompts, replies, code, images, plans, questions, and everything your agents do in between.
 
-Start a thread with the button next to the search, or with Ctrl+N. Choose a project and a model, then write your prompt. The paperclip attaches pictures and documents, and so do pasting and dropping them. Click an attached picture to see it in full, and the cross to remove it. Prompts to threads that are already there work the same way, even while the agent is busy.
+Start a thread with the button next to the search, or with Ctrl+N. Choose a project and a model, then write your prompt. The paperclip attaches pictures and documents, and so do pasting and dropping them. Click an attached picture to see it in full, and the cross to remove it. The pencil above the full picture lets you draw on it: lines, arrows and text (D, A and T) in six colors, and an eraser (E). Ctrl+Z undoes, Enter saves, and Escape leaves the picture as it was. Prompts to threads that are already there work the same way, even while the agent is busy.
 
 Drag over the text of a thread to select it, across as many messages as you like, and copy it with Ctrl+C. It is copied as Markdown, so lists, tables and links stay what they are. Two clicks select a word, three a paragraph or a line of code, a click with Shift extends the selection, and Ctrl+A then selects the whole thread. The right mouse button opens a menu with the same, also for links and in the prompt.
 
@@ -31,7 +31,7 @@ The arrows next to the logo go back to what was open before, and forward again. 
 
 It looks like your T3 Code, too: see [Themes](#themes).
 
-Much is still missing: you can't answer an agent's questions, stop it, or draw on pictures yet, and new threads take their branch and permissions from T3 Code's settings. Buttons for such things are there, but do nothing.
+Much is still missing: you can't answer an agent's questions or stop it yet, and new threads take their branch and permissions from T3 Code's settings. Buttons for such things are there, but do nothing.
 
 ## Run it
 
