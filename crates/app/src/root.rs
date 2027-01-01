@@ -15,6 +15,7 @@ use gpui::{
 use r3code_core::{
     client::{Changes, Checkout, Client, Command, Connection, Update, Updates},
     edit::Change,
+    groups::{Filter, Listed, Source},
     history::{Direction, History},
     model::{Environment, Id, ModelSelection, Project, ThreadShell},
     models::Models,
@@ -26,7 +27,10 @@ use r3code_core::{
 };
 use rustc_hash::FxHashMap;
 
-use self::{drafts::Draft, resize::Drag};
+use self::{
+    drafts::{Draft, Problem},
+    resize::Drag,
+};
 use crate::{
     art::Artwork,
     assets::{Icon, icon},
@@ -34,6 +38,7 @@ use crate::{
     confirm::Confirm,
     details,
     editor::{Copy, Cut, Editor, EditorEvent, Paste, SelectAll},
+    filter_menu::{FilterEvent, FilterMenu},
     header::{self, header},
     images::{Images, Picture},
     landing::{Place, landing},
@@ -41,7 +46,7 @@ use crate::{
     menu::{Choice, Item, Menu},
     model_picker::{self, Chosen, ModelPicker},
     project_picker::{Picked, ProjectPicker},
-    sidebar::{self, DraftCard, SidebarEvent, SidebarView},
+    sidebar::{self, DraftCard, Limit, SidebarEvent, SidebarView},
     theme::{BLACK, Fonts, fade, theme},
     thread::{COMPOSER_MARGIN, MenuRequest, Selecting, ThreadView},
     ui,
@@ -90,6 +95,7 @@ enum Overlay {
     Projects(Entity<ProjectPicker>),
     Models(Entity<ModelPicker>),
     Menu(Entity<Menu>),
+    Filter(Entity<FilterMenu>),
     Confirm(Entity<Confirm>),
 }
 
@@ -110,11 +116,15 @@ pub struct Root {
     /// Whether files are being dragged over the page.
     awaits_drop: bool,
     shell: Arc<Shell>,
+    /// What the sidebar lists of that.
+    listed: Arc<Listed>,
     environment: Option<Arc<Environment>>,
     models: Arc<Models>,
     offline: Option<Offline>,
     /// The open thread. Without one, there is the page for a new thread.
     open: Option<Id>,
+    /// A thread that was just opened, and has to be listed whatever the filter says.
+    reveals: Option<Id>,
     /// What was open so far.
     history: History<Option<Id>>,
     /// Threads that are being deleted, and what to open instead of them.
@@ -166,7 +176,16 @@ impl Root {
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
             SidebarEvent::Open(id) => this.open(Some(id.clone()), window, cx),
             SidebarEvent::OpenDraft => this.open(None, window, cx),
-            SidebarEvent::NewThread => this.pick_project(window, cx),
+            SidebarEvent::NewThread { is_here } => this.start(*is_here, window, cx),
+            SidebarEvent::Filter => this.open_filter(window, cx),
+            SidebarEvent::ShowAll(limit) => {
+                let mut filter = this.preferences.filter.clone();
+                match limit {
+                    Limit::Projects => filter.projects.clear(),
+                    Limit::Environments => filter.excluded_environments.clear(),
+                }
+                this.set_filter(filter, window, cx);
+            }
             SidebarEvent::Go(direction) => this.go(*direction, window, cx),
             SidebarEvent::Menu { thread, at } => {
                 let is_sheet_open = this.is_sheet_open;
@@ -243,10 +262,12 @@ impl Root {
             overlay: None,
             awaits_drop: false,
             shell: Arc::default(),
+            listed: Arc::default(),
             environment: None,
             models: Arc::default(),
             offline: None,
             open: None,
+            reveals: None,
             history: History::new(open.clone()),
             leaving: FxHashMap::default(),
             drafts: FxHashMap::default(),
@@ -295,13 +316,13 @@ impl Root {
         match update {
             Update::Connection(Connection::Online(environment)) => {
                 self.set_offline(None, cx);
-                self.sidebar.update(cx, |sidebar, cx| sidebar.set_environment(environment.clone(), cx));
                 self.environment = Some(environment);
+                self.list(window, cx);
             }
             Update::Connection(Connection::Offline(reason)) => self.set_offline(Some(reason.into()), cx),
             Update::Shell(shell) => {
-                self.sidebar.update(cx, |sidebar, cx| sidebar.set_shell(shell.clone(), window, cx));
                 self.shell = shell;
+                self.list(window, cx);
                 if self.example.is_none() {
                     self.example = written_last(&self.shell).cloned();
                 }
@@ -324,6 +345,7 @@ impl Root {
                     picker.update(cx, |picker, cx| picker.set_models(models.clone(), cx));
                 }
                 self.models = models;
+                self.list(window, cx);
                 self.send_if_ready(window, cx);
             }
             Update::Uploaded { id, result } => self.uploaded(&id, result),
@@ -331,11 +353,86 @@ impl Root {
             Update::Edited { edit, result } => self.edited(&edit, result, window, cx),
             Update::Checkout { folder, checkout } => self.set_checkout(folder, checkout, window, cx),
             Update::Scratch(project) => self.set_scratch(project, cx),
+            Update::NotPinned { is_pinned, reason } => {
+                let title = if is_pinned { "Failed to pin project" } else { "Failed to unpin project" };
+                self.complain(&self.open.clone(), Problem::new(title, reason), cx);
+            }
             Update::Item { item, content, .. } => {
                 self.thread.update(cx, |thread, cx| thread.set_content(&item, content, cx))
             }
         }
         cx.notify();
+    }
+
+    /// Works out what the sidebar lists.
+    fn list(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let sources = self.environment.iter();
+        let sources =
+            sources.map(|environment| Source { environment: environment.clone(), models: self.models.clone() });
+        let mut listed = Listed::new(self.shell.clone(), sources.collect(), self.preferences.filter.clone());
+        // Which threads are without a project is only known once the models are here.
+        let revealed = self.reveals.as_ref().filter(|_| self.models.is_known()).and_then(|id| self.shell.thread(id));
+        if let Some(thread) = revealed {
+            self.reveals = None;
+            if let Some(filter) = listed.reveal(thread) {
+                self.preferences.filter = filter.clone();
+                _ = self.preferences.store();
+                listed = Listed::new(listed.all, listed.sources, filter);
+            }
+        }
+        self.listed = Arc::new(listed);
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_listed(self.listed.clone(), window, cx));
+        if let Some(Overlay::Filter(menu)) = &self.overlay {
+            menu.update(cx, |menu, cx| menu.set_listed(self.listed.clone(), cx));
+        }
+    }
+
+    /// Changes what the sidebar lists.
+    fn set_filter(&mut self, filter: Filter, window: &Window, cx: &mut Context<Self>) {
+        self.preferences.filter = filter;
+        // If that fails, only the next start lists what it did before.
+        _ = self.preferences.store();
+        self.list(window, cx);
+        self.sidebar.update(cx, |sidebar, _| sidebar.scroll_to_start());
+        cx.notify();
+    }
+
+    fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (images, listed, place) = (self.images.clone(), self.listed.clone(), self.place);
+        let menu = cx.new(|cx| FilterMenu::new(images, listed, place, window, cx));
+        cx.subscribe_in(&menu, window, Self::dismiss).detach();
+        cx.subscribe_in(&menu, window, |this, _, event, window, cx| match event {
+            FilterEvent::Set(filter) => this.set_filter(filter.clone(), window, cx),
+            FilterEvent::Pin { project, is_pinned } => this.pin_project(project, *is_pinned),
+        })
+        .detach();
+        self.show_overlay(Overlay::Filter(menu), cx);
+    }
+
+    /// Pins all folders of a project, or none.
+    fn pin_project(&self, project: &str, is_pinned: bool) {
+        for member in self.listed.group(project).into_iter().flat_map(|group| &group.members) {
+            self.client.send(Command::Pin { project: member.id.clone(), is_pinned });
+        }
+    }
+
+    /// Starts a new thread. That needs no dialog if only one project is listed, or if it is for
+    /// the project that the user is in.
+    fn start(&mut self, is_here: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.current_project().filter(|project| project.archived_at.is_none());
+        let project = if is_here { current } else { self.listed.only_project(current) };
+        match project.map(|project| project.id.clone()) {
+            Some(project) => self.start_in(Some(project), window, cx),
+            None => self.pick_project(window, cx),
+        }
+    }
+
+    /// The project of the open thread, or of the new one.
+    fn current_project(&self) -> Option<&Arc<Project>> {
+        match self.open.as_ref().and_then(|id| self.shell.thread(id)) {
+            Some(thread) => self.project_of(thread),
+            None => self.project(),
+        }
     }
 
     fn set_offline(&mut self, reason: Option<SharedString>, cx: &mut Context<Self>) {
@@ -377,6 +474,10 @@ impl Root {
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(Overlay::Filter(_))) {
+            // The button that it belongs to goes.
+            self.close_overlay(window, cx);
+        }
         if self.place.is_sheet() {
             // A wider window still has the sidebar that the user chose there.
             if self.is_sheet_open {
@@ -430,8 +531,15 @@ impl Root {
             place = sidebar::Place::Docked(drag.width);
         }
         if self.place != place {
+            let is_moved = self.place.is_sheet() != place.is_sheet();
             self.place = place;
             self.sidebar.update(cx, |sidebar, cx| sidebar.set_place(place, cx));
+            match &self.overlay {
+                // The button that it belongs to may be hidden now.
+                Some(Overlay::Filter(_)) if is_moved => self.close_overlay(window, cx),
+                Some(Overlay::Filter(menu)) => menu.update(cx, |menu, cx| menu.set_place(place, cx)),
+                _ => {}
+            }
             if !place.is_sheet() {
                 self.close_sheet(window, cx);
             }
@@ -534,8 +642,10 @@ impl Root {
         self.is_eager = false;
         self.client.send(Command::Open(id.clone()));
         self.thread.update(cx, |thread, cx| thread.show(id.clone(), cx));
+        self.reveals = id.clone();
         self.open = id;
         self.asked = None;
+        self.list(window, cx);
         self.open_editor(window, cx);
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_open(self.open.clone(), window, cx));
         self.follow_history(cx);
@@ -552,9 +662,9 @@ impl Root {
     }
 
     fn show_overlay(&mut self, overlay: Overlay, cx: &mut Context<Self>) {
+        // It would hide what just opened, unless that belongs to it.
+        self.is_sheet_open &= matches!(overlay, Overlay::Filter(_));
         self.overlay = Some(overlay);
-        // It would hide what just opened.
-        self.is_sheet_open = false;
         cx.notify();
     }
 
@@ -570,12 +680,7 @@ impl Root {
 
     /// Asks which project a new thread is for.
     fn pick_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let thread = self.open.as_ref().and_then(|id| self.shell.thread(id));
-        let current = match thread {
-            Some(thread) => self.project_of(thread),
-            None => self.project(),
-        };
-        let current = current.map(|project| project.id.clone());
+        let current = self.current_project().map(|project| project.id.clone());
         let computer = self.environment.as_ref().map(|_| "Local".into());
         let (images, shell, models) = (self.images.clone(), self.shell.clone(), self.models.clone());
         let picker = cx.new(|cx| ProjectPicker::new(images, computer, &shell, &models, current, window, cx));
@@ -640,6 +745,7 @@ impl Root {
             Overlay::Viewer(viewer) => return Some(viewer.into_any_element()),
             Overlay::Projects(picker) => return Some(picker.into_any_element()),
             Overlay::Menu(menu) => return Some(menu.into_any_element()),
+            Overlay::Filter(menu) => return Some(menu.into_any_element()),
             Overlay::Confirm(confirm) => return Some(confirm.into_any_element()),
             Overlay::Models(picker) => picker,
         };
@@ -943,8 +1049,9 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &NewThread, window, cx| {
                 this.overlay = None;
+                let only = this.listed.only_project(this.current_project()).map(|project| project.id.clone());
                 let thread = this.open.as_ref().and_then(|id| this.shell.thread(id));
-                match thread.and_then(|thread| thread.project_id.clone()) {
+                match only.or_else(|| thread?.project_id.clone()) {
                     Some(project) => this.start_in(Some(project), window, cx),
                     None => this.open(None, window, cx),
                 }

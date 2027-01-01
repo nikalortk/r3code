@@ -17,7 +17,7 @@ use crate::{
     PROTOCOL_VERSION,
     attachment::{File, Kind},
     edit::Edit,
-    model::{Environment, Id, TurnItem},
+    model::{Environment, Id, TurnItem, new_id},
     models::Models,
     prompt::{Prompt, Uploaded},
     raster::{self, Pixels},
@@ -79,6 +79,11 @@ pub enum Command {
     LoadCheckout(Arc<str>),
     /// Asks for the project of threads that belong to no project.
     LoadScratch,
+    /// Keeps a project at the top of lists, or no longer does.
+    Pin {
+        project: Id,
+        is_pinned: bool,
+    },
     /// Tries to connect now instead of a little later.
     Reconnect,
 }
@@ -125,6 +130,11 @@ pub enum Update {
         checkout: Checkout,
     },
     Scratch(Result<Id, String>),
+    /// Why a project could not be pinned, or its pin not be removed.
+    NotPinned {
+        is_pinned: bool,
+        reason: String,
+    },
 }
 
 /// What a new thread in a folder can start from.
@@ -329,6 +339,10 @@ enum Call {
     /// Comes after the branches, to complete what is known about a folder.
     ProjectFile(Arc<str>),
     Scratch,
+    Pin {
+        project: Id,
+        is_pinned: bool,
+    },
 }
 
 /// A file for a prompt.
@@ -416,6 +430,7 @@ impl State {
     fn connected(&mut self, server: Arc<Server>, environment: Environment) {
         self.server = Some(server);
         self.offline_reason = None;
+        self.shell.set_environment(&environment.environment_id);
         _ = self.updates.send(Update::Connection(Connection::Online(environment.into())));
         self.call(Call::Shell);
         if let Some(open) = self.open.clone() {
@@ -466,6 +481,12 @@ impl State {
             Command::Edit(edit) => self.want(Call::Edit(edit)),
             Command::LoadCheckout(folder) => self.want(Call::Branches(folder)),
             Command::LoadScratch => self.want(Call::Scratch),
+            // By the time there is a connection again, the user may want something else.
+            Command::Pin { is_pinned, .. } if self.server.is_none() => {
+                let reason = "T3 Code is not connected.".to_owned();
+                _ = self.updates.send(Update::NotPinned { is_pinned, reason });
+            }
+            Command::Pin { project, is_pinned } => self.call(Call::Pin { project, is_pinned }),
             Command::Reconnect => {}
         }
     }
@@ -623,6 +644,15 @@ impl State {
             relative_path: &'a str,
             allow_missing: bool,
         }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Pin<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+            command_id: Id,
+            project_id: &'a str,
+            pinned: bool,
+        }
 
         if self.server.is_none() {
             return;
@@ -688,6 +718,11 @@ impl State {
                 request(&id, "projects.readFile", payload)
             }
             Call::Scratch => request(&id, "projects.ensureScratch", Empty {}),
+            Call::Pin { project, is_pinned } => {
+                let payload =
+                    Pin { kind: "project.update", command_id: new_id(), project_id: project, pinned: *is_pinned };
+                request(&id, "projects.mutate", payload)
+            }
         };
         self.last_call = number;
         self.outbox.push(message);
@@ -939,6 +974,11 @@ impl State {
                 self.wanted.remove(&Call::Scratch);
                 let project = value.and_then(|value| serde_json::from_str::<Scratch>(value).ok());
                 _ = self.updates.send(Update::Scratch(project.map(|project| project.project_id).ok_or(reason)));
+            }
+            Call::Pin { is_pinned, .. } => {
+                if !matches!(exit, Exit::Success(_)) {
+                    _ = self.updates.send(Update::NotPinned { is_pinned, reason });
+                }
             }
         }
         Ok(())

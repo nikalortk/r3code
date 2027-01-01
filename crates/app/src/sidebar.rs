@@ -3,15 +3,15 @@
 use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    AnyElement, App, AppContext, BoxShadow, Context, Div, ElementId, Entity, EventEmitter, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, img,
-    point, prelude::FluentBuilder, px, transparent_black,
+    AnyElement, App, AppContext, BoxShadow, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
+    img, point, prelude::FluentBuilder, px, transparent_black,
 };
 use r3code_core::{
+    groups::{Group, Listed},
     history::Direction,
-    model::{Environment, Id, Project, ThreadShell},
-    shell::Shell,
+    model::{Id, Project, ThreadShell},
     sidebar::{
         SETTLED_FIRST_PAGE, SETTLED_PAGE, Sidebar, Status, Visits, shown_pull_request, shown_time, until_wake,
         working_duration,
@@ -96,11 +96,29 @@ impl Place {
     }
 }
 
+/// How far the search field is from the header.
+const SEARCH_GAP: f32 = 8.;
+const SEARCH: f32 = 32.;
+/// The side of the buttons next to it.
+const BUTTON: f32 = 28.;
+
+/// Where the button for the filter begins, and where it ends at the bottom.
+pub fn filter_place(place: Place) -> (f32, f32) {
+    let left = 8. + f32::from(place.row_width()) - 2. * BUTTON;
+    (left, header::HEIGHT + SEARCH_GAP + (SEARCH + BUTTON) / 2.)
+}
+
 pub enum SidebarEvent {
     Open(Id),
     /// Goes back to the thread that was not started yet.
     OpenDraft,
-    NewThread,
+    NewThread {
+        /// Whether it is for the project that the user is in, whatever is listed.
+        is_here: bool,
+    },
+    /// Opens the popup that says what is listed.
+    Filter,
+    ShowAll(Limit),
     Go(Direction),
     /// The user wants a thread's menu at this place in the window.
     Menu {
@@ -125,6 +143,13 @@ struct Renaming {
     _blur: Subscription,
 }
 
+/// What the list can be limited to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Projects,
+    Environments,
+}
+
 /// A thread that was not started yet, but already has some text.
 pub struct DraftCard {
     pub project: Option<Arc<Project>>,
@@ -142,8 +167,7 @@ pub struct Art {
 }
 
 pub struct SidebarView {
-    shell: Arc<Shell>,
-    environment: Option<Arc<Environment>>,
+    listed: Arc<Listed>,
     images: Entity<Images>,
     place: Place,
     art: Art,
@@ -172,8 +196,7 @@ impl SidebarView {
     pub fn new(images: Entity<Images>, place: Place, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         Self {
-            shell: Arc::default(),
-            environment: None,
+            listed: Arc::default(),
             images,
             place,
             art: Art::default(),
@@ -200,23 +223,26 @@ impl SidebarView {
             while let Ok(wait) = this.read_with(cx, |this, _| this.until_change()) {
                 cx.background_executor().timer(wait).await;
                 _ = this.update(cx, |this, cx| {
-                    this.sections = Sidebar::new(&this.shell, Ts::now());
+                    this.sections = Sidebar::new(&this.listed.shown, Ts::now());
                     cx.notify();
                 });
             }
         })
     }
 
-    pub fn set_shell(&mut self, shell: Arc<Shell>, window: &Window, cx: &mut Context<Self>) {
-        self.sections = Sidebar::new(&shell, Ts::now());
-        self.shell = shell;
-        self.renaming.take_if(|renaming| self.shell.thread(&renaming.thread).is_none());
+    pub fn set_listed(&mut self, listed: Arc<Listed>, window: &Window, cx: &mut Context<Self>) {
+        self.sections = Sidebar::new(&listed.shown, Ts::now());
+        if self.listed.filter.projects != listed.filter.projects {
+            self.settled_shown = SETTLED_FIRST_PAGE;
+        }
+        self.listed = listed;
+        // A thread that the filter hides has no field either.
+        self.renaming.take_if(|renaming| self.listed.shown.thread(&renaming.thread).is_none());
         self.visit(window, cx);
     }
 
-    pub fn set_environment(&mut self, environment: Arc<Environment>, cx: &mut Context<Self>) {
-        self.environment = Some(environment);
-        cx.notify();
+    pub fn scroll_to_start(&self) {
+        self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
     pub fn set_open(&mut self, open: Option<Id>, window: &Window, cx: &mut Context<Self>) {
@@ -299,7 +325,7 @@ impl SidebarView {
 
     /// The open thread has no news for the user, as long as the window is in front.
     pub fn visit(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let open = self.open.as_ref().and_then(|id| self.shell.thread(id));
+        let open = self.open.as_ref().and_then(|id| self.listed.all.thread(id));
         if let Some(thread) = open.filter(|_| window.is_window_active()) {
             self.visits.record(thread, Ts::now());
         }
@@ -334,7 +360,48 @@ impl SidebarView {
     }
 
     fn project_of(&self, thread: &ThreadShell) -> Option<&Arc<Project>> {
-        self.shell.project(thread.project_id.as_deref()?)
+        self.listed.all.project(thread.project_id.as_deref()?)
+    }
+
+    fn project_icon(&self, project: &Project, is_gray: bool, window: &Window, cx: &mut App) -> Div {
+        match self.listed.group_of(project) {
+            Some(group) => ui::group_icon(project, group, 16., is_gray, &self.images, window, cx),
+            None => ui::project_icon(project, 16., is_gray, &self.images, window, cx),
+        }
+    }
+
+    /// The project's icon, and what it is called here. Folders of a repository have one name.
+    fn project(&self, project: &Project, window: &Window, cx: &mut Context<Self>) -> [Div; 2] {
+        let group = self.listed.group_of(project);
+        let name = group.map_or_else(|| project.title.clone(), |group| group.name_of(project));
+        [self.project_icon(project, false, window, cx), ui::cut_off(ui::shared(&name))]
+    }
+
+    /// The thread that was not started yet, if its project is listed.
+    fn shown_draft(&self) -> Option<&DraftCard> {
+        let is_listed = |project: &Arc<Project>| self.listed.shows(project);
+        self.draft.as_ref().filter(|draft| draft.project.as_ref().is_none_or(is_listed))
+    }
+
+    /// Why nothing is listed, and what would change that. Only the filter needs a reason.
+    fn emptiness(&self) -> Option<(SharedString, Limit)> {
+        let Sidebar { cards, working, snoozed, settled } = &self.sections;
+        let is_empty = cards.is_empty() && working.is_empty() && snoozed.is_empty() && self.shown_draft().is_none();
+        // Before anything is known, nothing is missing.
+        if !is_empty || self.listed.all.projects.is_empty() {
+            return None;
+        }
+        let because = match (&*self.listed.chosen(), settled.is_empty()) {
+            ([], true) if self.listed.is_excluding() => {
+                return Some(("No threads in the selected environments".into(), Limit::Environments));
+            }
+            ([], _) => return None,
+            ([only], true) => format!("No threads in {} yet", only.label).into(),
+            ([only], false) => format!("No active threads in {}", only.label).into(),
+            (_, true) => "No threads in these projects yet".into(),
+            (_, false) => "No active threads in these projects".into(),
+        };
+        Some((because, Limit::Projects))
     }
 
     fn is_open(&self, thread: &ThreadShell) -> bool {
@@ -342,8 +409,7 @@ impl SidebarView {
     }
 
     fn draft_card(&self, draft: &DraftCard, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let icon =
-            draft.project.as_ref().map(|project| ui::project_icon(project, 16., false, &self.images, window, cx));
+        let project = draft.project.as_ref().map(|project| self.project(project, window, cx));
         card_surface("draft", 78., self.open.is_none(), true)
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenDraft)))
             .px(px(10.))
@@ -358,8 +424,7 @@ impl SidebarView {
                     .line_height(px(16.))
                     .text_color(theme().sidebar_label)
                     .child(pen())
-                    .children(icon)
-                    .children(draft.project.as_ref().map(|project| ui::cut_off(ui::shared(&project.title)))),
+                    .children(project.into_iter().flatten()),
             )
             .child(
                 div()
@@ -444,15 +509,13 @@ impl SidebarView {
             .line_height(px(16.))
             .text_color(theme().sidebar_label)
             .when(self.is_unsent(thread), |line| line.child(pen()))
-            .when_some(project, |line, project| {
-                line.child(ui::project_icon(&project, 16., false, &self.images, window, cx))
-                    .child(ui::cut_off(ui::shared(&project.title)))
-            })
+            .when_some(project, |line, project| line.children(self.project(&project, window, cx)))
             .when(thread.pinned_at.is_some(), |line| line.child(pin()))
             .child(div().flex_1())
             .child(trailing);
-        let machine = self.environment.as_ref().and_then(|environment| environment.platform.machine.as_deref());
-        let label = self.environment.as_ref().map(|environment| ui::shared(&environment.label)).unwrap_or_default();
+        let environment = self.listed.source(&thread.environment).map(|source| &source.environment);
+        let machine = environment.and_then(|environment| environment.platform.machine.as_deref());
+        let label = environment.map(|environment| ui::shared(&environment.label)).unwrap_or_default();
         let pull_request = shown_pull_request(thread).map(|pull_request| {
             let (symbol, color) = ui::pull_request_look(pull_request);
             div()
@@ -504,11 +567,11 @@ impl SidebarView {
     fn quiet_icon(&self, project: Option<&Project>, is_quiet: bool, window: &Window, cx: &mut App) -> Div {
         let tile = div().relative().flex_none().size(px(16.));
         let Some(project) = project else { return tile };
-        let icon = ui::project_icon(project, 16., false, &self.images, window, cx);
+        let icon = self.project_icon(project, false, window, cx);
         if !is_quiet {
             return tile.child(icon);
         }
-        let quiet = ui::project_icon(project, 16., true, &self.images, window, cx);
+        let quiet = self.project_icon(project, true, window, cx);
         tile.child(quiet.absolute().inset_0().opacity(0.4).group_hover(ROW_GROUP, |style| style.invisible()))
             .child(icon.absolute().inset_0().invisible().group_hover(ROW_GROUP, |style| style.visible()))
     }
@@ -587,7 +650,7 @@ impl SidebarView {
         let now = Ts::now();
         let Sidebar { cards, working, snoozed, settled } = &self.sections;
         let mut rows = Vec::with_capacity(cards.len() + self.settled_shown + 8);
-        let draft = self.draft.as_ref().map(|draft| {
+        let draft = self.shown_draft().map(|draft| {
             let line = div().absolute().top(px(87.)).left(px(10.)).right(px(10.)).h(px(1.)).bg(theme().sidebar_divider);
             div().relative().flex_none().h(px(96.)).child(self.draft_card(draft, window, cx)).child(line)
         });
@@ -651,8 +714,96 @@ impl SidebarView {
                 .pb(px(4.))
                 .gap(px(1.))
                 .children(draft)
+                .children(self.emptiness().map(|(note, limit)| empty_note(note, limit, cx)))
                 .children(spaced(rows, cards.len())),
         )
+    }
+
+    /// The search field and the buttons next to it, and below that what the list is limited to.
+    fn search_row(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let chosen = self.listed.chosen();
+        let row = div()
+            .flex()
+            .items_center()
+            .h(px(SEARCH))
+            .child(
+                div()
+                    .id("search")
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .h(px(SEARCH))
+                    .pl(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(theme().round(8.)))
+                    .text_size(px(14.))
+                    .line_height(px(20.))
+                    .text_color(theme().sidebar_muted)
+                    .hover(|style| style.bg(theme().row_hover))
+                    .child(icon(Icon::Search, 16., theme().sidebar_muted))
+                    .child("Search"),
+            )
+            .child(self.filter_button(&chosen, window, cx).ml(px(4.)))
+            .child(
+                ui::icon_button("new-thread", Icon::SquarePen, BUTTON, 16., theme().sidebar_muted)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|_, event: &ClickEvent, _, cx| {
+                        cx.emit(SidebarEvent::NewThread { is_here: event.modifiers().shift });
+                    })),
+            );
+        let chip = (!chosen.is_empty() && self.emptiness().is_none()).then(|| {
+            let names: Vec<_> = chosen.iter().map(|group| &*group.label).collect();
+            let chip = ui::outline_button("show-all-projects", icon(Icon::ListFilter, 14., theme().muted))
+                .flex_shrink(1.)
+                .min_w_0()
+                .gap(px(6.))
+                .cursor_pointer()
+                .child(ui::cut_off(names.join(", ")))
+                .child(icon(Icon::X, 14., theme().muted))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ShowAll(Limit::Projects))));
+            div().flex().mt(px(4.)).px(px(8.)).child(chip)
+        });
+        div().flex_none().mt(px(SEARCH_GAP)).ml(px(8.)).w(self.place.row_width()).child(row).children(chip)
+    }
+
+    /// Shows the icons of the projects that the list is limited to.
+    fn filter_button(&self, chosen: &[&Group], window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut picture =
+            |group: &Group, side| ui::group_icon(&group.project, group, side, false, &self.images, window, cx);
+        let content = match chosen {
+            [] => icon(Icon::ListFilter, 16., theme().sidebar_muted).into_any_element(),
+            [only] => picture(only, 16.).into_any_element(),
+            [first, second, ..] => {
+                let second = div()
+                    .flex_none()
+                    .m(px(-2.))
+                    .ml(px(-6.))
+                    .p(px(2.))
+                    .rounded(px(theme().fixed(5.5)))
+                    .bg(theme().sidebar)
+                    .child(picture(second, 14.));
+                div().flex().flex_none().items_center().child(picture(first, 14.)).child(second).into_any_element()
+            }
+        };
+        let dot = self.listed.is_excluding().then(|| {
+            let dot = div().size(px(6.)).rounded(px(theme().circle(6.))).bg(theme().warning);
+            let ring = div().absolute().top(px(2.)).right(px(2.)).p(px(2.)).rounded(px(theme().circle(10.)));
+            ring.bg(theme().sidebar).child(dot)
+        });
+        div()
+            .id("filter")
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(BUTTON))
+            .rounded(px(theme().corner(Part::Button, 8.)))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme().accent))
+            .child(content)
+            .children(dot)
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Filter)))
     }
 
     fn show_more(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -800,7 +951,7 @@ impl Render for SidebarView {
             .children(grain)
             .children(forge)
             .child(self.title_bar(cx))
-            .child(search_row(self.place, cx))
+            .child(self.search_row(window, cx))
             .child(self.list(window, cx))
             .child(footer())
     }
@@ -824,38 +975,41 @@ fn title_button_colors() -> (Hsla, Hsla) {
     (theme().sidebar_title, if theme().has_artwork { fade(WHITE, 0.1) } else { theme().accent })
 }
 
-fn search_row(place: Place, cx: &Context<SidebarView>) -> impl IntoElement + use<> {
+/// Says why the list is empty, with a button that changes that.
+fn empty_note(note: SharedString, limit: Limit, cx: &Context<SidebarView>) -> impl IntoElement + use<> {
+    let label = match limit {
+        Limit::Projects => "Show all projects",
+        Limit::Environments => "Show all environments",
+    };
+    let button = div()
+        .id("show-all")
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(theme().round(6.)))
+        .border_1()
+        .border_color(theme().sidebar_divider)
+        .cursor_pointer()
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme().sidebar_muted)
+        .hover(|style| style.bg(theme().row_hover).text_color(theme().sidebar_text))
+        .child(label)
+        .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::ShowAll(limit))));
     div()
         .flex()
+        .flex_col()
         .flex_none()
         .items_center()
-        .mt(px(8.))
-        .ml(px(8.))
-        .w(place.row_width())
-        .h(px(32.))
-        .child(
-            div()
-                .id("search")
-                .flex()
-                .items_center()
-                .flex_1()
-                .h(px(32.))
-                .pl(px(8.))
-                .gap(px(8.))
-                .rounded(px(theme().round(8.)))
-                .text_size(px(14.))
-                .line_height(px(20.))
-                .text_color(theme().sidebar_muted)
-                .hover(|style| style.bg(theme().row_hover))
-                .child(icon(Icon::Search, 16., theme().sidebar_muted))
-                .child("Search"),
-        )
-        .child(ui::icon_button("filter", Icon::ListFilter, 28., 16., theme().sidebar_muted).ml(px(4.)))
-        .child(
-            ui::icon_button("new-thread", Icon::SquarePen, 28., 16., theme().sidebar_muted)
-                .cursor_pointer()
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewThread))),
-        )
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(24.))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_center()
+        .text_color(fade(theme().muted, 0.6))
+        .child(note)
+        .child(button)
 }
 
 fn footer() -> impl IntoElement {

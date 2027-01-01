@@ -10,6 +10,7 @@ mod details;
 mod document;
 mod editor;
 mod files;
+mod filter_menu;
 mod header;
 mod images;
 mod landing;

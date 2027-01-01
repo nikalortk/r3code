@@ -51,6 +51,8 @@ type RawFields = BTreeMap<String, Box<RawValue>>;
 
 #[derive(Default)]
 pub struct ShellState {
+    /// Where all of this is from.
+    environment: Id,
     sequence: u64,
     shell: Shell,
     /// Each thread's fields as sent, because patches replace single fields.
@@ -97,13 +99,19 @@ fn parse<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Option<T> {
     serde_json::from_str(raw.get()).ok()
 }
 
-fn read_thread(fields: &RawFields) -> Option<ThreadShell> {
-    serde_json::from_str(&serde_json::to_string(fields).ok()?).ok()
-}
-
 impl ShellState {
+    /// Says where everything that follows is from.
+    pub fn set_environment(&mut self, environment: &Id) {
+        self.environment.clone_from(environment);
+    }
+
     pub fn shell(&self) -> &Shell {
         &self.shell
+    }
+
+    fn read_thread(&self, fields: &RawFields) -> Option<ThreadShell> {
+        let thread: ThreadShell = serde_json::from_str(&serde_json::to_string(fields).ok()?).ok()?;
+        Some(ThreadShell { environment: self.environment.clone(), ..thread })
     }
 
     /// Applies one item of the subscription.
@@ -143,7 +151,7 @@ impl ShellState {
                 let Some(fields) = update.thread.and_then(parse::<RawFields>) else {
                     return Applied::Unchanged;
                 };
-                let Some(thread) = read_thread(&fields) else {
+                let Some(thread) = self.read_thread(&fields) else {
                     return Applied::Unchanged;
                 };
                 if archived {
@@ -175,7 +183,7 @@ impl ShellState {
                     return Applied::Unchanged;
                 };
                 self.raw_threads[index].extend(patch);
-                match read_thread(&self.raw_threads[index]) {
+                match self.read_thread(&self.raw_threads[index]) {
                     Some(thread) => self.shell.threads[index] = Arc::new(thread),
                     None => return Applied::OutOfSync,
                 }
@@ -194,6 +202,7 @@ impl ShellState {
         self.sequence = snapshot.snapshot_sequence;
         let before = std::mem::take(&mut self.shell.projects);
         for mut project in snapshot.projects.into_iter().filter_map(parse::<Project>) {
+            project.environment = self.environment.clone();
             if let Some(known) = before.iter().find(|known| known.id == project.id) {
                 keep_identity(&mut project, known);
             }
@@ -202,8 +211,8 @@ impl ShellState {
         self.shell.threads.clear();
         self.raw_threads.clear();
         for raw in snapshot.threads {
-            if let (Some(thread), Some(fields)) = (parse(raw), parse(raw)) {
-                self.shell.threads.push(Arc::new(thread));
+            if let (Some(thread), Some(fields)) = (parse::<ThreadShell>(raw), parse(raw)) {
+                self.shell.threads.push(Arc::new(ThreadShell { environment: self.environment.clone(), ..thread }));
                 self.raw_threads.push(fields);
             }
         }
@@ -243,6 +252,7 @@ impl ShellState {
     }
 
     fn upsert_project(&mut self, mut project: Project) -> Applied {
+        project.environment = self.environment.clone();
         match self.shell.projects.iter_mut().find(|known| known.id == project.id) {
             Some(known) => {
                 keep_identity(&mut project, known);
@@ -281,6 +291,23 @@ mod tests {
     #[test]
     fn unreadable_threads_do_not_hide_the_others() {
         assert_eq!(state().shell().threads.len(), 1);
+    }
+
+    #[test]
+    fn everything_knows_its_environment() {
+        let mut state = ShellState::default();
+        state.set_environment(&"here".into());
+        let project = r#"{"id":"p","title":"One","workspaceRoot":"/one"}"#;
+        state.replace(&format!(r#"{{"snapshotSequence":1,"projects":[{project}],"threads":[{}]}}"#, thread("a", "A")));
+        for update in [
+            r#"{"kind":"thread.patched","sequence":2,"threadId":"a","patch":{"pinnedAt":null}}"#.to_owned(),
+            format!(r#"{{"kind":"project.updated","sequence":3,"project":{project}}}"#),
+        ] {
+            let shell = state.shell();
+            assert_eq!([&*shell.projects[0].environment, &*shell.threads[0].environment], ["here"; 2]);
+            assert_eq!(state.apply(&update), Applied::Changed);
+        }
+        assert_eq!([&*state.shell().projects[0].environment, &*state.shell().threads[0].environment], ["here"; 2]);
     }
 
     #[test]

@@ -93,8 +93,14 @@ impl InputIntent {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
+    /// The environment it is in. The server leaves that out, because it only knows its own projects.
+    #[serde(skip)]
+    pub environment: Id,
     pub id: Id,
     pub title: Arc<str>,
+    /// Whether the user chose the title. Otherwise it is the folder's name.
+    #[serde(default, deserialize_with = "nullable")]
+    pub has_custom_title: bool,
     #[serde(default, deserialize_with = "nullable")]
     pub workspace_root: Arc<str>,
     #[serde(default)]
@@ -114,6 +120,8 @@ pub struct Project {
     pub pinned_at: Option<Ts>,
     #[serde(default)]
     pub archived_at: Option<Ts>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub updated_at: Option<Ts>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -125,6 +133,25 @@ pub struct RepositoryIdentity {
     pub owner: Option<Arc<str>>,
     #[serde(default)]
     pub name: Option<Arc<str>>,
+    /// The same for all clones of a repository, on every computer.
+    #[serde(default)]
+    pub canonical_key: Option<Arc<str>>,
+    #[serde(default)]
+    pub display_name: Option<Arc<str>>,
+    /// The repository's own folder, which can be above the project's.
+    #[serde(default)]
+    pub root_path: Option<Arc<str>>,
+    /// The repository that a fork counts as.
+    #[serde(default, deserialize_with = "lenient")]
+    pub origin: Option<RepositoryOrigin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryOrigin {
+    pub canonical_key: Arc<str>,
+    #[serde(default)]
+    pub display_name: Option<Arc<str>>,
 }
 
 /// An icon the user chose for a project.
@@ -236,6 +263,9 @@ pub struct PullRequestSnapshot {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadShell {
+    /// The environment it is in, which the server leaves out.
+    #[serde(skip)]
+    pub environment: Id,
     pub id: Id,
     #[serde(default)]
     pub project_id: Option<Id>,
@@ -336,6 +366,16 @@ pub struct Environment {
     pub server_version: Option<Arc<str>>,
     #[serde(default)]
     pub orchestration_protocol_version: Option<u32>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub capabilities: Capabilities,
+}
+
+/// What not every server can do.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Capabilities {
+    /// Whether projects can be pinned.
+    pub project_organization: bool,
 }
 
 impl ThreadShell {

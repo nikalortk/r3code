@@ -65,7 +65,7 @@ impl Sidebar {
     }
 }
 
-fn is_listed(thread: &ThreadShell) -> bool {
+pub(crate) fn is_listed(thread: &ThreadShell) -> bool {
     thread.archived_at.is_none() && thread.deleted_at.is_none() && thread.lineage.is_listed()
 }
 

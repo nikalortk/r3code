@@ -3,11 +3,13 @@
 
 pub mod attachment;
 pub mod client;
+mod color_scheme;
 pub mod draft;
 pub mod drawing;
 pub mod edit;
 pub mod excerpt;
 pub mod file_link;
+pub mod groups;
 pub mod highlight;
 pub mod history;
 pub mod markdown;
