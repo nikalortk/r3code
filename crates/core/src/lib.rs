@@ -19,6 +19,7 @@ pub mod preferences;
 pub mod prompt;
 pub mod prompt_link;
 pub mod raster;
+pub mod search;
 pub mod shell;
 pub mod sidebar;
 pub mod terminal;

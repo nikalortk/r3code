@@ -205,7 +205,7 @@ impl Root {
         let preferences = Preferences::load();
         let window_width = window.viewport_size().width.into();
         let place = sidebar::Place::new(window_width, look.text_scale, preferences.sidebar_width);
-        let sidebar = cx.new(|cx| SidebarView::new(images.clone(), place, cx));
+        let sidebar = cx.new(|cx| SidebarView::new(images.clone(), place, &preferences.searches, window, cx));
         let thread = cx.new(|cx| ThreadView::new(client.clone(), images.clone(), cx));
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
             SidebarEvent::Open(id) => this.open(Some(id.clone()), window, cx),
@@ -235,6 +235,19 @@ impl Root {
                     this.focus_back(window, cx);
                 }
             }
+            // Otherwise Ctrl+C would copy that instead of the search.
+            SidebarEvent::Searching => this.thread.update(cx, |thread, cx| thread.deselect(cx)),
+            SidebarEvent::Search(query) => this.client.send(Command::Search(query.clone())),
+            SidebarEvent::Searched(query) => {
+                if this.preferences.remember_search(query) {
+                    this.store_searches(cx);
+                }
+            }
+            SidebarEvent::ForgetSearches => {
+                this.preferences.searches.clear();
+                this.store_searches(cx);
+            }
+            SidebarEvent::LeaveSearch => this.focus_editor(window, cx),
         })
         .detach();
         cx.subscribe_in(&thread, window, |this, _, gallery: &Gallery, window, cx| this.view(gallery, window, cx))
@@ -394,6 +407,9 @@ impl Root {
             Update::Edited { edit, result } => self.edited(&edit, result, window, cx),
             Update::Checkout { folder, checkout } => self.set_checkout(folder, checkout, window, cx),
             Update::Scratch(project) => self.set_scratch(project, cx),
+            Update::Found { query, matches } => {
+                self.sidebar.update(cx, |sidebar, cx| sidebar.set_found(&query, matches, cx));
+            }
             Update::NotPinned { is_pinned, reason } => {
                 let title = if is_pinned { "Failed to pin project" } else { "Failed to unpin project" };
                 self.complain(&self.open.clone(), Problem::new(title, reason), cx);
@@ -441,6 +457,12 @@ impl Root {
         self.list(window, cx);
         self.sidebar.update(cx, |sidebar, _| sidebar.scroll_to_start());
         cx.notify();
+    }
+
+    fn store_searches(&self, cx: &mut Context<Self>) {
+        // If that fails, only the next start has the searches from before.
+        _ = self.preferences.store();
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_recent(&self.preferences.searches, cx));
     }
 
     fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -598,6 +620,10 @@ impl Root {
             self.thread.update(cx, |thread, cx| thread.set_column(column.left, column.width, cx));
             self.fit_editor(window, cx);
             cx.notify();
+        }
+        // A hidden field can't keep the keys.
+        if !self.is_sidebar_shown() && self.sidebar.update(cx, |sidebar, cx| sidebar.is_search_focused(window, cx)) {
+            self.focus_editor(window, cx);
         }
     }
 
@@ -924,6 +950,7 @@ impl Root {
         for draft in self.drafts.values() {
             draft.editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
         }
+        self.sidebar.update(cx, |sidebar, cx| sidebar.lay_out_again(window, cx));
         self.fit_composer(cx);
         cx.refresh_windows();
     }

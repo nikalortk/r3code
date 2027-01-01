@@ -108,7 +108,7 @@ fn active_key(thread: &ThreadShell) -> (Option<Arc<str>>, Reverse<Ts>, Id) {
     (arranged, Reverse(returned), thread.id.clone())
 }
 
-fn latest_activity(thread: &ThreadShell) -> Ts {
+pub fn latest_activity(thread: &ThreadShell) -> Ts {
     [thread.latest_user_message_at, thread.latest_run_requested_at, run_completed_at(thread)]
         .into_iter()
         .flatten()

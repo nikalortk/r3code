@@ -406,6 +406,11 @@ impl Editor {
         self.changed(window, cx);
     }
 
+    /// Puts something else in the field. The user can undo that.
+    pub fn set_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+        self.write(0..self.draft.text().len(), text, window, cx);
+    }
+
     /// Where a place in the text is, as the left end and top of its line's part before it.
     fn position(&self, place: usize) -> (f32, f32) {
         let index = self.paragraphs.partition_point(|paragraph| paragraph.start <= place).saturating_sub(1);
