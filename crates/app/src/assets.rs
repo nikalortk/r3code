@@ -36,6 +36,7 @@ icons! {
     ArrowRight = "arrow-right",
     ArrowRightLeft = "arrow-right-left",
     ArrowUp = "arrow-up",
+    ArrowUpLeft = "arrow-up-left",
     Bot = "bot",
     Brain = "brain",
     CalendarClock = "calendar-clock",

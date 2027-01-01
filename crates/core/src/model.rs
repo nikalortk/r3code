@@ -232,9 +232,55 @@ pub struct PullRequest {
     pub number: u64,
     #[serde(default)]
     pub url: Option<Arc<str>>,
+    /// How it came to the thread.
+    #[serde(default)]
+    pub source: Option<Arc<str>>,
+    #[serde(default)]
+    pub linked_at: Option<Ts>,
     #[serde(default, deserialize_with = "lenient")]
     pub snapshot: Option<PullRequestSnapshot>,
 }
+
+impl PullRequest {
+    /// Whether the user removed it from the thread.
+    pub fn is_dismissed(&self) -> bool {
+        self.source.as_deref() == Some("stack-dismissed")
+    }
+
+    pub fn updated_at(&self) -> Option<Ts> {
+        self.snapshot.as_ref().and_then(|snapshot| snapshot.updated_at).or(self.linked_at)
+    }
+}
+
+/// An issue that a thread is linked to.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Issue {
+    /// Such as "#12" or "ENG-12".
+    pub display_key: Arc<str>,
+    /// Where it is, such as a repository.
+    #[serde(default, deserialize_with = "nullable")]
+    pub scope: Arc<str>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub url: Arc<str>,
+}
+
+/// How often the user opened a thread.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Opens {
+    /// In milliseconds, like the other time.
+    pub opened_at: f64,
+    /// When the score was right, if that was at another time. It fades.
+    #[serde(default)]
+    pub scored_at: Option<f64>,
+    pub score: f64,
+}
+
+wire_enum!(
+    /// Who wrote a message.
+    Author { User = "user", Assistant = "assistant" }
+);
 
 wire_enum!(PullRequestState { Open = "open", Closed = "closed", Merged = "merged" });
 
@@ -287,6 +333,10 @@ pub struct ThreadShell {
     pub pull_requests: Option<Vec<PullRequest>>,
     #[serde(default, deserialize_with = "lenient")]
     pub branch_pull_request: Option<PullRequest>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub issues: Option<Vec<Issue>>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub opens: Option<Opens>,
     #[serde(default, deserialize_with = "nullable")]
     pub lineage: Lineage,
     #[serde(default)]

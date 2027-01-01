@@ -57,6 +57,11 @@ impl Group {
         self.projects().any(|member| *member.id == *project && *member.environment == *environment)
     }
 
+    /// Whether it stands for threads without a project.
+    pub fn is_scratch(&self) -> bool {
+        *self.key == *SCRATCH
+    }
+
     /// What one of its projects is called in the sidebar. Folders inside of a repository keep their
     /// own names.
     pub fn name_of(&self, project: &Project) -> Arc<str> {
@@ -333,6 +338,16 @@ impl Listed {
     /// The projects that the sidebar is limited to, if it is.
     pub fn chosen(&self) -> Vec<&Group> {
         self.filter.chosen(&self.groups)
+    }
+
+    /// The ids of all projects that the sidebar is limited to, if it is.
+    pub fn chosen_projects(&self) -> Option<Vec<Id>> {
+        let chosen = self.chosen();
+        let mut projects: Vec<_> =
+            chosen.iter().flat_map(|group| group.projects()).map(|project| project.id.clone()).collect();
+        // Their own order changes whenever the user writes something.
+        projects.sort();
+        (!chosen.is_empty()).then_some(projects)
     }
 
     /// The projects that can be chosen.
