@@ -4,6 +4,7 @@
 pub mod attachment;
 pub mod client;
 pub mod draft;
+pub mod drawing;
 pub mod edit;
 pub mod excerpt;
 pub mod file_link;
@@ -14,6 +15,7 @@ pub mod model;
 pub mod models;
 pub mod preferences;
 pub mod prompt;
+pub mod prompt_link;
 pub mod raster;
 pub mod shell;
 pub mod sidebar;

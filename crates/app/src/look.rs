@@ -125,6 +125,7 @@ impl Families {
             "DejaVu Sans Mono",
         ];
         Fonts {
+            system: first(&[], &text[2..]).unwrap_or_else(|| "sans-serif".into()).into(),
             text: first(&styles.text, &text).unwrap_or_else(|| ".SystemUIFont".into()).into(),
             code: first(&styles.code, &code).unwrap_or_else(|| "monospace".into()).into(),
         }
@@ -154,7 +155,7 @@ mod tests {
             let list = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
             let mut styles = Styles::default();
             (styles.text, styles.code) = (list(text), list(code));
-            let Fonts { text, code } = families.choose(&styles, &installed);
+            let Fonts { text, code, .. } = families.choose(&styles, &installed);
             [text.to_string(), code.to_string()]
         };
         assert_eq!(fonts(&[], &[]), ["Cantarell", "Liberation Mono"]);

@@ -9,7 +9,7 @@ use serde::Serialize;
 /// How many files a prompt can have.
 pub const MOST: usize = 100;
 /// Agents take larger images as files.
-const LARGEST_IMAGE: usize = 10 << 20;
+pub(crate) const LARGEST_IMAGE: usize = 10 << 20;
 const LARGEST_FILE: u64 = 50 << 20;
 /// What all images of a prompt may take up together.
 const MOST_IMAGE_BYTES: usize = 80 << 20;
