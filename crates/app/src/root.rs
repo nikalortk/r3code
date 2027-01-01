@@ -18,7 +18,7 @@ use r3code_core::{
     edit::Change,
     groups::{Filter, Listed, Source},
     history::{Direction, History},
-    model::{Environment, Id, ModelSelection, Project, ThreadShell},
+    model::{Environment, Id, ModelSelection, Project, ThreadShell, new_id},
     models::Models,
     preferences::Preferences,
     raster,
@@ -41,7 +41,7 @@ use crate::{
     details,
     editor::{Copy, Cut, Editor, EditorEvent, Paste, SelectAll},
     filter_menu::{FilterEvent, FilterMenu},
-    header::{self, Toggles, header},
+    header::{self, header},
     images::{Images, Picture},
     landing::{Place, landing},
     look::Look,
@@ -153,6 +153,8 @@ pub struct Root {
     offline: Option<Offline>,
     /// The open thread. Without one, there is the page for a new thread.
     open: Option<Id>,
+    /// The id that the new thread will have. Its terminals use it before it is sent.
+    new_thread: Id,
     /// A thread that was just opened, and has to be listed whatever the filter says.
     reveals: Option<Id>,
     /// What was open so far.
@@ -300,6 +302,7 @@ impl Root {
             models: Arc::default(),
             offline: None,
             open: None,
+            new_thread: new_id(),
             reveals: None,
             history: History::new(open.clone()),
             leaving: FxHashMap::default(),
@@ -1027,7 +1030,7 @@ impl Root {
         let settings = self.settings();
         let composer = self.composer(Action::Idle, on_press, window, cx);
         let (landing, top) = landing(width, &place, composer, settings.clone(), on_press, window, Fonts::get(cx));
-        let buttons = [header::details_button(has_card)].into_iter().chain(Toggles::DISABLED.show(on_act));
+        let buttons = [header::details_button(has_card)].into_iter().chain(self.toggles().show(on_act));
         let page = page
             .child(landing.left(px(left)))
             .child(header(project, "New thread".into(), self.title_left(), buttons, &self.images, window, cx))

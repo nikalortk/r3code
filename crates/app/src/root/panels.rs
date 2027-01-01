@@ -148,29 +148,40 @@ fn panel_place(chosen: Option<f32>, is_maximized: bool, window_width: f32, avail
 }
 
 impl Root {
-    fn panels(&self) -> Option<&Panels> {
-        self.around.panels.get(self.open.as_ref()?)
+    /// The thread whose terminals surround the open page. Before the first prompt is sent, it is
+    /// the id that the new thread will have.
+    fn panel_thread(&self) -> Id {
+        self.open.clone().unwrap_or_else(|| self.new_thread.clone())
     }
 
-    fn panels_mut(&mut self) -> Option<&mut Panels> {
-        let thread = self.open.clone()?;
+    fn panels(&self) -> Option<&Panels> {
+        self.around.panels.get(&self.panel_thread())
+    }
+
+    fn panels_mut(&mut self) -> &mut Panels {
+        let thread = self.panel_thread();
         let listed = self.around.listed_of(&thread);
-        Some(self.around.panels.entry(thread).or_insert_with(|| {
+        self.around.panels.entry(thread).or_insert_with(|| {
             let mut panels = Panels::default();
             panels.follow(listed);
             panels
-        }))
+        })
     }
 
-    /// Where the open thread's terminals start. `None` without a thread, or without a folder.
+    /// Where the open page's terminals start. `None` without a project.
     fn launch(&self) -> Option<Launch> {
-        let thread = self.shell.thread(self.open.as_ref()?)?;
-        let project = self.project_of(thread)?.workspace_root.clone();
-        let worktree = thread.worktree_path.clone().filter(|folder| !folder.is_empty());
-        Some(Launch { project, worktree }).filter(|launch| !launch.folder().is_empty())
+        if let Some(id) = &self.open {
+            let thread = self.shell.thread(id)?;
+            let project = self.project_of(thread)?.workspace_root.clone();
+            let worktree = thread.worktree_path.clone().filter(|folder| !folder.is_empty());
+            return Some(Launch { project, worktree }).filter(|launch| !launch.folder().is_empty());
+        }
+        // A new thread's worktree is made when its prompt is sent, so terminals start in the project.
+        let project = self.project()?.workspace_root.clone();
+        Some(Launch { project, worktree: None }).filter(|launch| !launch.folder().is_empty())
     }
 
-    fn toggles(&self) -> Toggles {
+    pub(super) fn toggles(&self) -> Toggles {
         let panels = self.panels();
         Toggles {
             is_enabled: self.launch().is_some(),
@@ -239,14 +250,13 @@ impl Root {
         if self.launch().is_none() {
             return;
         }
-        let Some(panels) = self.panels_mut() else { return };
+        let panels = self.panels_mut();
         match act {
             Act::Toggle(side) => {
                 match side {
                     Side::Drawer => panels.toggle_drawer(),
                     Side::Panel => panels.toggle_panel(),
                 }
-                // The drawer belongs to the thread, which has to be there for that.
                 panels.is_maximized &= *side == Side::Panel;
                 let (is_open, active) = (panels.is_open(*side), panels.layout(*side).active().cloned());
                 self.around.chosen = None;
@@ -340,7 +350,7 @@ impl Root {
     }
 
     fn key_of(&self, terminal: &Id) -> Option<Key> {
-        Some(Key { thread: self.open.clone()?, terminal: terminal.clone() })
+        Some(Key { thread: self.panel_thread(), terminal: terminal.clone() })
     }
 
     fn terminal(&self, terminal: &Id) -> Option<Entity<TerminalView>> {
@@ -394,9 +404,8 @@ impl Root {
 
     fn typing_in(&mut self, terminal: &Id, cx: &mut Context<Self>) {
         self.around.typing_in = Some(terminal.clone());
-        if let Some(panels) = self.panels_mut()
-            && let Some(side) = panels.side_of(terminal)
-        {
+        let panels = self.panels_mut();
+        if let Some(side) = panels.side_of(terminal) {
             panels.layout_mut(side).activate(terminal);
         }
         cx.notify();
@@ -488,7 +497,7 @@ impl Root {
     }
 
     fn ask_to_close(&mut self, terminals: Vec<Id>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.open.clone() else { return };
+        let thread = self.panel_thread();
         let (question, note) = match &*terminals {
             [] => return,
             [terminal] => (
@@ -628,9 +637,10 @@ impl Root {
     /// Goes to the next terminal, or to the one before.
     fn step_terminal(&mut self, is_forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let side = self.typing_side();
-        let Some(panels) = self.panels_mut() else { return };
+        let panels = self.panels_mut();
         panels.layout_mut(side).step(is_forward);
-        if let Some(terminal) = panels.layout(side).active().cloned() {
+        let active = panels.layout(side).active().cloned();
+        if let Some(terminal) = active {
             self.show_terminal(&terminal, window, cx);
         }
     }
@@ -725,13 +735,13 @@ impl Root {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let thread = self.open.as_ref()?;
+        let thread = self.panel_thread();
         let layout = self.panels().filter(|panels| panels.is_drawer_open)?.layout(Side::Drawer);
         let panes = Panes {
             side: Side::Drawer,
             layout,
             view: &|terminal| self.terminal(terminal),
-            name: &|terminal| self.around.name(thread, terminal),
+            name: &|terminal| self.around.name(&thread, terminal),
             on_act,
         };
         let edge = div()
@@ -762,14 +772,14 @@ impl Root {
     }
 
     pub(super) fn panel(&self, on_act: &OnAct, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
-        let thread = self.open.as_ref()?;
+        let thread = self.panel_thread();
         let (place, panels) = (self.panel_place(window)?, self.panels()?);
         let is_maximized = place == PanelPlace::Maximized;
         let left = if is_maximized && self.docked_width() == 0. { sidebar::AFTER_TOGGLE } else { 8. };
         let panel = Panel {
             layout: panels.layout(Side::Panel),
             view: &|terminal| self.terminal(terminal),
-            name: &|terminal| self.around.name(thread, terminal),
+            name: &|terminal| self.around.name(&thread, terminal),
             left,
             toggles: self.toggles(),
             is_maximized: (!matches!(place, PanelPlace::Sheet(_))).then_some(is_maximized),

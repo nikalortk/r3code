@@ -28,9 +28,6 @@ pub struct Toggles {
 }
 
 impl Toggles {
-    /// Where there is nothing to open.
-    pub const DISABLED: Self = Self { is_enabled: false, is_drawer_open: false, is_panel_open: false };
-
     pub fn show(self, on_act: &OnAct) -> [Stateful<Div>; 2] {
         let sides = [
             ("bottom-panel", Icon::PanelBottom, Side::Drawer, self.is_drawer_open),
