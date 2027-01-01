@@ -5,6 +5,7 @@ pub mod attachment;
 pub mod client;
 pub mod draft;
 pub mod drawing;
+pub mod edit;
 pub mod excerpt;
 pub mod file_link;
 pub mod highlight;

@@ -85,6 +85,8 @@ pub struct Theme {
     pub success: Hsla,
     pub warning: Hsla,
     pub error: Hsla,
+    /// Behind what can't be undone.
+    pub danger: Hsla,
     /// Of the icon in front of a step that went wrong.
     pub failed: Hsla,
     /// Of the dots on icons.
@@ -477,6 +479,7 @@ impl Theme {
             success: by(0x00d492, 0x007a55).into_hsla(),
             warning: tokens.warning_text.into_hsla(),
             error: tokens.error_text.into_hsla(),
+            danger: tokens.error.into_hsla(),
             failed: shown(tokens.error_icon, 0.4).into_hsla(),
             dot_done: Color::hex(0x00bc7d).into_hsla(),
             dot_working: Color::hex(0x2b7fff).into_hsla(),
