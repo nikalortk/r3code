@@ -70,12 +70,12 @@ pub fn bind_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
     let ([right, down, new, close, next, previous], others) = (
         ["cmd-d", "cmd-shift-d", "cmd-n", "cmd-w", "cmd-shift-]", "cmd-shift-["],
-        ["cmd-[", "cmd-]", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m", "cmd-shift-p", "cmd-t"],
+        ["cmd-[", "cmd-]", "cmd-shift-o", "cmd-alt-n", "cmd-shift-m", "cmd-shift-p", "cmd-t", "cmd-u"],
     );
     #[cfg(not(target_os = "macos"))]
     let ([right, down, new, close, next, previous], others) = (
         ["ctrl-d", "ctrl-shift-d", "ctrl-n", "ctrl-w", "ctrl-alt-]", "ctrl-alt-["],
-        ["ctrl-[", "ctrl-]", "ctrl-shift-o", "ctrl-alt-n", "ctrl-shift-m", "ctrl-shift-p", "ctrl-t"],
+        ["ctrl-[", "ctrl-]", "ctrl-shift-o", "ctrl-alt-n", "ctrl-shift-m", "ctrl-shift-p", "ctrl-t", "ctrl-u"],
     );
     cx.bind_keys(others.map(|keys| KeyBinding::new(keys, NoAction, CONTEXT)));
     cx.bind_keys([
