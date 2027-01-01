@@ -7,9 +7,10 @@ use r3code_core::{
     attachment::File,
     client::{Asset, Client, Command, Connection, ImageRequest, Options, Update, Updates},
     edit::{Change, Edit},
-    model::ModelSelection,
+    model::{Author, ModelSelection},
     prompt::{Prompt, Target, Workspace},
     raster::{Fit, Space},
+    search::MessageQuery,
     time::Ts,
     timeline::rows::{Kind, Open},
     usage::{self, Period},
@@ -116,6 +117,12 @@ async fn serve(mut stream: TcpStream, requests: mpsc::UnboundedSender<Value>) {
             Some("projects.mutate") => json!({ "sequence": 5 }),
             Some("orchestration.dispatchCommand") => json!({ "sequence": 1 }),
             Some("orchestration.launchThread") => json!({ "threadId": request["payload"]["threadId"] }),
+            Some("orchestration.searchThreads") if request["payload"]["query"] == "slow" => {
+                requests.send(request).unwrap();
+                continue;
+            }
+            Some("orchestration.searchThreads") => json!({ "matches": [{ "threadId": "a", "projectId": "p",
+                "source": "user", "snippet": "the sidebar", "messageCreatedAt": AT, "quality": 1, "hits": 2 }] }),
             // The records are read again until the client waits for them.
             Some("server.getUsageSummary") => {
                 let is_settled = request["payload"]["awaitRefresh"] == true;
@@ -278,6 +285,30 @@ async fn follows_a_thread_across_connections() {
         }
     }
     assert_eq!(resumed, [None, Some(3.into())]);
+}
+
+#[tokio::test]
+async fn only_the_last_search_is_answered() {
+    let (client, mut updates, mut requests) = start().await;
+    assert!(matches!(next(&mut updates).await, Update::Connection(Connection::Online(_))));
+    let mut search = async |text: &str, projects: Option<Vec<_>>| {
+        let query = Arc::new(MessageQuery::new(text, projects).unwrap());
+        client.send(Command::Search(Some(query.clone())));
+        loop {
+            let request = timeout(Duration::from_secs(10), requests.recv()).await.unwrap().unwrap();
+            if request["tag"] == "orchestration.searchThreads" {
+                break (query, request["payload"].clone());
+            }
+        }
+    };
+    assert_eq!(search("slow", None).await.1, json!({ "query": "slow" }));
+    let (asked, payload) = search("sidebar", Some(vec!["p".into()])).await;
+    assert_eq!(payload, json!({ "query": "sidebar", "projectIds": ["p"] }));
+    let Update::Found { query, matches: Ok(matches) } = answer_to_request(&mut updates).await else {
+        panic!("nothing found")
+    };
+    assert_eq!(query, asked);
+    assert_eq!((&*matches[0].thread_id, matches[0].author, matches[0].hits), ("a", Author::User, Some(2)));
 }
 
 #[tokio::test]

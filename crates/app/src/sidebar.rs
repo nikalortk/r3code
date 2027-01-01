@@ -12,6 +12,7 @@ use r3code_core::{
     groups::{Group, Listed},
     history::Direction,
     model::{Id, Project, ThreadShell},
+    search::MessageQuery,
     sidebar::{
         SETTLED_FIRST_PAGE, SETTLED_PAGE, Sidebar, Status, Visits, shown_pull_request, shown_time, until_wake,
         working_duration,
@@ -21,6 +22,10 @@ use r3code_core::{
 };
 
 use rustc_hash::FxHashSet;
+
+mod search;
+
+use search::Search;
 
 use crate::{
     assets::{Icon, icon},
@@ -135,6 +140,15 @@ pub enum SidebarEvent {
         /// Whether the keys still go to the field, which is gone now.
         has_keys: bool,
     },
+    /// The user is in the search field.
+    Searching,
+    /// Asks for threads with these messages, and for no others any more.
+    Search(Option<Arc<MessageQuery>>),
+    /// The user is done with this search.
+    Searched(Arc<str>),
+    ForgetSearches,
+    /// The user does not want to search any more.
+    LeaveSearch,
 }
 
 /// The field that stands in for a thread's title.
@@ -179,6 +193,7 @@ pub struct SidebarView {
     unsent: FxHashSet<Id>,
     open: Option<Id>,
     renaming: Option<Renaming>,
+    search: Search,
     can_go_back: bool,
     can_go_forward: bool,
     visits: Visits,
@@ -195,7 +210,14 @@ pub struct SidebarView {
 impl EventEmitter<SidebarEvent> for SidebarView {}
 
 impl SidebarView {
-    pub fn new(images: Entity<Images>, place: Place, cx: &mut Context<Self>) -> Self {
+    /// `searches` are those from before, the last one first.
+    pub fn new(
+        images: Entity<Images>,
+        place: Place,
+        searches: &[Arc<str>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         Self {
             listed: Arc::default(),
@@ -207,6 +229,7 @@ impl SidebarView {
             unsent: FxHashSet::default(),
             open: None,
             renaming: None,
+            search: Search::new(searches, window, cx),
             can_go_back: false,
             can_go_forward: false,
             visits: Visits::default(),
@@ -240,6 +263,7 @@ impl SidebarView {
         self.listed = listed;
         // A thread that the filter hides has no field either.
         self.renaming.take_if(|renaming| self.listed.shown.thread(&renaming.thread).is_none());
+        self.search_again(cx);
         self.visit(window, cx);
     }
 
@@ -614,13 +638,25 @@ impl SidebarView {
     }
 
     fn row(&self, thread: &Arc<ThreadShell>, height: f32, is_open: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (id, same) = (thread.id.clone(), thread.id.clone());
+        let id = thread.id.clone();
+        self.row_surface(thread, height, is_open, cx)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Open(id.clone()))))
+    }
+
+    /// A row that only has the thread's menu so far.
+    fn row_surface(
+        &self,
+        thread: &Arc<ThreadShell>,
+        height: f32,
+        is_open: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = thread.id.clone();
         let menu = move |_: &mut Self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
-            cx.emit(SidebarEvent::Menu { thread: same.clone(), at: event.position });
+            cx.emit(SidebarEvent::Menu { thread: id.clone(), at: event.position });
         };
         card_surface(SharedString::from(thread.id.clone()), height, is_open, self.is_unsent(thread))
             .group(ROW_GROUP)
-            .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Open(id.clone()))))
             .on_mouse_down(MouseButton::Right, cx.listener(menu))
     }
 
@@ -728,23 +764,7 @@ impl SidebarView {
             .flex()
             .items_center()
             .h(px(SEARCH))
-            .child(
-                div()
-                    .id("search")
-                    .flex()
-                    .items_center()
-                    .flex_1()
-                    .h(px(SEARCH))
-                    .pl(px(8.))
-                    .gap(px(8.))
-                    .rounded(px(theme().round(8.)))
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .text_color(theme().sidebar_muted)
-                    .hover(|style| style.bg(theme().row_hover))
-                    .child(icon(Icon::Search, 16., theme().sidebar_muted))
-                    .child("Search"),
-            )
+            .child(self.search_field(window, cx))
             .child(self.filter_button(&chosen, window, cx).ml(px(4.)))
             .child(
                 ui::icon_button("new-thread", Icon::SquarePen, BUTTON, 16., theme().sidebar_muted)
@@ -943,6 +963,7 @@ impl Render for SidebarView {
             let image = &grain.image;
             places.clone().map(|[top, left]| img(image.clone()).absolute().top(top).left(left).size(px(GRAIN)))
         });
+        let results = self.results(window, cx);
         let base = div().border_r_1().border_color(theme().sidebar_edge).bg(theme().sidebar);
         styled(base.text_color(theme().sidebar_text), Part::Sidebar)
             .relative()
@@ -954,8 +975,14 @@ impl Render for SidebarView {
             .children(forge)
             .child(self.title_bar(cx))
             .child(self.search_row(window, cx))
-            .child(self.list(window, cx))
+            .child(results.unwrap_or_else(|| self.list(window, cx).into_any_element()))
             .child(footer(cx))
+            // Whatever is clicked there, the keys no longer belong here.
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                if this.is_search_focused(window, cx) {
+                    cx.emit(SidebarEvent::LeaveSearch);
+                }
+            }))
     }
 }
 

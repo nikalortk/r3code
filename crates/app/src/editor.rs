@@ -406,6 +406,11 @@ impl Editor {
         self.changed(window, cx);
     }
 
+    /// Puts something else in the field. The user can undo that.
+    pub fn set_text(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+        self.write(0..self.draft.text().len(), text, window, cx);
+    }
+
     /// Where a place in the text is, as the left end and top of its line's part before it.
     fn position(&self, place: usize) -> (f32, f32) {
         let index = self.paragraphs.partition_point(|paragraph| paragraph.start <= place).saturating_sub(1);
@@ -666,7 +671,7 @@ impl Editor {
             let corner = origin + point(px(left), px(top + LINE - 4.));
             window.paint_quad(fill(Bounds::new(corner, size(px((right - left).max(0.)), px(1.))), theme().foreground));
         }
-        if self.has_caret && selection.is_empty() {
+        if self.has_caret && self.focus.is_focused(window) && selection.is_empty() {
             let (left, top) = self.position(selection.head);
             let (above, height) = text_look(self.size).letters(window, Fonts::get(cx));
             let corner = origin + point(px(left), px(top + above));

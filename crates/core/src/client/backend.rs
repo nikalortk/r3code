@@ -12,7 +12,11 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until},
 };
 
-use super::{Asset, ImageRequest, Options, http, session, socket, socket::Socket};
+use super::{
+    Asset, ImageRequest, Options, http, session, socket,
+    socket::Socket,
+    terminals::{Next, TerminalCommand, TerminalEvent, Terminals, close_request},
+};
 use crate::{
     PROTOCOL_VERSION,
     attachment::{File, Kind},
@@ -21,10 +25,12 @@ use crate::{
     models::Models,
     prompt::{Prompt, Uploaded},
     raster::{self, Pixels},
+    search::{MessageMatch, MessageQuery},
     shell::{Applied, Shell, ShellState},
+    terminal::{self, Summary},
     thread::ThreadState,
     timeline::{entry::Cache, rows::Timeline},
-    usage::{self, Summary, limits::Limits},
+    usage::{self, limits::Limits},
     wire::{self, ClientMessage, Exit},
 };
 
@@ -87,6 +93,9 @@ pub enum Command {
         project: Id,
         is_pinned: bool,
     },
+    /// Finds threads by their messages. Only the last search is answered.
+    Search(Option<Arc<MessageQuery>>),
+    Terminal(terminal::Key, TerminalCommand),
     /// Reads what the agents cost and how many tokens they used. `fresh` reads all their records
     /// again, instead of what the server read a little earlier.
     LoadUsage {
@@ -129,7 +138,7 @@ pub enum Update {
     /// their records: `is_final` says the last one. `None` leaves what came before.
     Usage {
         window: Arc<usage::Window>,
-        summary: Option<Result<Arc<Summary>, String>>,
+        summary: Option<Result<Arc<usage::Summary>, String>>,
         is_final: bool,
     },
     Limits(Result<Arc<Limits>, String>),
@@ -152,6 +161,16 @@ pub enum Update {
         checkout: Checkout,
     },
     Scratch(Result<Id, String>),
+    Found {
+        query: Arc<MessageQuery>,
+        matches: Result<Vec<MessageMatch>, String>,
+    },
+    /// Every terminal that the server has.
+    Terminals(Arc<[Summary]>),
+    /// Something happened in a terminal that is open.
+    Terminal(terminal::Key, TerminalEvent),
+    /// Why a terminal could not be closed.
+    NotClosed(String),
     /// Why a project could not be pinned, or its pin not be removed.
     NotPinned {
         is_pinned: bool,
@@ -365,6 +384,10 @@ enum Call {
         project: Id,
         is_pinned: bool,
     },
+    Search(Arc<MessageQuery>),
+    Terminals,
+    Terminal(terminal::Key, Next),
+    CloseTerminal(terminal::Key),
     Usage {
         window: Arc<usage::Window>,
         stage: Stage,
@@ -437,13 +460,14 @@ struct State {
     /// The thread opened last comes first.
     threads: Vec<Loaded>,
     published_at: Instant,
-    /// The answer is large, so it waits for everything that shows first.
+    /// The answer is large, so it waits for everything that shows first. So do the terminals.
     needs_configuration: bool,
     uploads: FxHashMap<Id, Upload>,
     /// Those the server has not taken yet.
     prompts: Vec<Arc<Prompt>>,
     /// Folders of which only the branches are known so far.
     checkouts: FxHashMap<Arc<str>, Checkout>,
+    terminals: Terminals,
     offline_reason: Option<String>,
 }
 
@@ -466,6 +490,7 @@ impl State {
             uploads: FxHashMap::default(),
             prompts: Vec::new(),
             checkouts: FxHashMap::default(),
+            terminals: Terminals::default(),
             offline_reason: None,
         }
     }
@@ -480,6 +505,9 @@ impl State {
             self.subscribe(&open);
         }
         self.needs_configuration = true;
+        for terminal in self.terminals.opened() {
+            self.call(Call::Terminal(terminal, Next::Attach));
+        }
         for call in self.wanted.clone() {
             self.call(call);
         }
@@ -489,6 +517,7 @@ impl State {
         self.server = None;
         self.outbox.clear();
         self.calls.clear();
+        self.terminals.disconnected();
         let reason = error.to_string();
         if self.offline_reason.as_ref() != Some(&reason) {
             _ = self.updates.send(Update::Connection(Connection::Offline(reason.clone())));
@@ -530,6 +559,16 @@ impl State {
                 _ = self.updates.send(Update::NotPinned { is_pinned, reason });
             }
             Command::Pin { project, is_pinned } => self.call(Call::Pin { project, is_pinned }),
+            Command::Search(query) => {
+                let before = self.wanted.extract_if(|call| matches!(call, Call::Search(_))).collect::<Vec<_>>();
+                for call in before {
+                    self.cancel(&call);
+                }
+                if let Some(query) = query {
+                    self.want(Call::Search(query));
+                }
+            }
+            Command::Terminal(key, command) => self.terminal(key, command),
             Command::LoadUsage { window, fresh } => {
                 self.wanted.retain(|call| !matches!(call, Call::Usage { .. }));
                 let stage = if fresh { Stage::Read } else { Stage::Provisional };
@@ -537,6 +576,34 @@ impl State {
             }
             Command::LoadLimits { fresh } => self.want(Call::RefreshLimits { fresh }),
             Command::Reconnect => {}
+        }
+    }
+
+    fn terminal(&mut self, key: terminal::Key, command: TerminalCommand) {
+        let next = match command {
+            TerminalCommand::Open { launch, grid } => {
+                let is_open = self.terminals.is_open(&key);
+                self.terminals.open(&key, launch, grid);
+                (!is_open).then_some(Next::Attach)
+            }
+            TerminalCommand::Leave => {
+                self.terminals.leave(&key);
+                return self.cancel(&Call::Terminal(key, Next::Attach));
+            }
+            TerminalCommand::Forget => {
+                self.terminals.forget(&key);
+                return self.cancel(&Call::Terminal(key, Next::Attach));
+            }
+            TerminalCommand::Write { text, is_reply } => self.terminals.write(&key, text, is_reply),
+            TerminalCommand::Resize(grid) => self.terminals.resize(&key, grid),
+            TerminalCommand::Close => {
+                self.terminals.forget(&key);
+                self.cancel(&Call::Terminal(key.clone(), Next::Attach));
+                return self.want(Call::CloseTerminal(key));
+            }
+        };
+        if let Some(next) = next {
+            self.call(Call::Terminal(key, next));
         }
     }
 
@@ -624,8 +691,12 @@ impl State {
     }
 
     fn unsubscribe(&mut self, id: &Id) {
-        let call = Call::Thread(id.clone());
-        if let Some(number) = self.calls.iter().find_map(|(&number, known)| (*known == call).then_some(number)) {
+        self.cancel(&Call::Thread(id.clone()));
+    }
+
+    /// Lets the server stop working on a request.
+    fn cancel(&mut self, call: &Call) {
+        if let Some(number) = self.calls.iter().find_map(|(&number, known)| (known == call).then_some(number)) {
             self.calls.remove(&number);
             self.outbox.push(wire::control(&ClientMessage::Interrupt { request_id: &number.to_string() }));
         }
@@ -708,6 +779,13 @@ impl State {
             project_id: &'a str,
             pinned: bool,
         }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SearchThreads<'a> {
+            query: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            project_ids: Option<&'a [Id]>,
+        }
 
         if self.server.is_none() {
             return;
@@ -777,6 +855,27 @@ impl State {
                 let payload =
                     Pin { kind: "project.update", command_id: new_id(), project_id: project, pinned: *is_pinned };
                 request(&id, "projects.mutate", payload)
+            }
+            Call::Terminals => request(&id, "subscribeTerminalMetadata", Empty {}),
+            Call::Terminal(terminal, next) => {
+                let message = match next {
+                    Next::Attach => {
+                        self.terminals.attach_request(terminal).map(|payload| request(&id, "terminal.attach", payload))
+                    }
+                    Next::Write => {
+                        self.terminals.write_request(terminal).map(|payload| request(&id, "terminal.write", payload))
+                    }
+                    Next::Resize => {
+                        self.terminals.resize_request(terminal).map(|payload| request(&id, "terminal.resize", payload))
+                    }
+                };
+                let Some(message) = message else { return };
+                message
+            }
+            Call::CloseTerminal(terminal) => request(&id, "terminal.close", close_request(terminal)),
+            Call::Search(query) => {
+                let payload = SearchThreads { query: &query.text, project_ids: query.projects.as_deref() };
+                request(&id, "orchestration.searchThreads", payload)
             }
             Call::Usage { window, stage, fresh } => {
                 let max_stale_ms = (!fresh && *stage != Stage::Provisional).then_some(USAGE_MAX_STALE_MS);
@@ -879,6 +978,22 @@ impl State {
                 }
                 applied
             }
+            Call::Terminals => {
+                if let Some(terminals) = self.terminals.list(raw) {
+                    _ = self.updates.send(Update::Terminals(terminals));
+                }
+                Applied::Unchanged
+            }
+            Call::Terminal(key, Next::Attach) => {
+                let (events, next) = self.terminals.apply(key, raw);
+                for event in events {
+                    _ = self.updates.send(Update::Terminal(key.clone(), event));
+                }
+                if let Some(next) = next {
+                    self.call(Call::Terminal(key.clone(), next));
+                }
+                Applied::Unchanged
+            }
             _ => Applied::Unchanged,
         }
     }
@@ -949,6 +1064,10 @@ impl State {
         #[serde(rename_all = "camelCase")]
         struct Scratch {
             project_id: Id,
+        }
+        #[derive(Deserialize)]
+        struct Matches {
+            matches: Vec<MessageMatch>,
         }
 
         let (value, reason) = match exit {
@@ -1050,12 +1169,40 @@ impl State {
                     _ = self.updates.send(Update::NotPinned { is_pinned, reason });
                 }
             }
+            // Without the list, only the terminals of this app show. The next connection asks again.
+            Call::Terminals => {}
+            Call::Terminal(key, Next::Attach) => {
+                // The next attempt is up to the user, or to the next connection.
+                self.terminals.leave(&key);
+                let event = match exit {
+                    Exit::Failure { .. } => TerminalEvent::Problem(reason),
+                    _ => TerminalEvent::Ended,
+                };
+                _ = self.updates.send(Update::Terminal(key, event));
+            }
+            Call::Terminal(key, done) => {
+                if let Some(next) = self.terminals.done(&key, done) {
+                    self.call(Call::Terminal(key, next));
+                }
+            }
+            Call::CloseTerminal(key) => {
+                self.wanted.remove(&Call::CloseTerminal(key));
+                if !matches!(exit, Exit::Success(_)) {
+                    _ = self.updates.send(Update::NotClosed(reason));
+                }
+            }
+            Call::Search(query) => {
+                self.wanted.remove(&Call::Search(query.clone()));
+                let found = value.and_then(|value| serde_json::from_str::<Matches>(value).ok());
+                let matches = found.map(|found| found.matches).ok_or(reason);
+                _ = self.updates.send(Update::Found { query, matches });
+            }
             Call::Usage { window, stage, fresh } => {
                 if !self.wanted.remove(&Call::Usage { window: window.clone(), stage, fresh }) {
                     // The user wanted another window since.
                     return Ok(());
                 }
-                let summary = value.and_then(|value| Summary::parse(value).ok());
+                let summary = value.and_then(|value| usage::Summary::parse(value).ok());
                 let next = match (&summary, stage) {
                     (Some(summary), Stage::Provisional) if summary.is_refreshing() => Some(Stage::Read),
                     (Some(summary), Stage::Read) if summary.is_refreshing() => Some(Stage::Settled),
@@ -1201,6 +1348,7 @@ impl State {
                 .is_none_or(|open| self.loaded(&open).is_some_and(|open| open.thread.is_loaded() || open.failures > 0));
             if is_answered && std::mem::take(&mut self.needs_configuration) {
                 self.call(Call::Configuration);
+                self.call(Call::Terminals);
             }
         }
         if let Some(open) = self.open.clone()
@@ -1497,6 +1645,52 @@ mod tests {
     fn urls_are_escaped() {
         assert_eq!(percent_encode("import:claude/é a-1._~"), "import%3Aclaude%2F%C3%A9%20a-1._~");
         assert_eq!([1, 2, 5, 60].map(|n| retry_after(n).as_millis()), [250, 500, 4000, 5000]);
+    }
+
+    #[test]
+    fn terminals_come_back_after_a_reconnection() {
+        let (mut state, mut updates) = state();
+        connect(&mut state);
+        sent(&mut state);
+        let key = terminal::Key { thread: "a".into(), terminal: "term-1".into() };
+        let launch = terminal::Launch { project: "/p".into(), worktree: None };
+        let grid = terminal::Grid { cols: 80, rows: 24 };
+        let tell = |state: &mut State, command| state.command(Command::Terminal(key.clone(), command));
+        tell(&mut state, TerminalCommand::Open { launch: launch.clone(), grid });
+        tell(&mut state, TerminalCommand::Open { launch, grid });
+        let request = sent(&mut state).pop().unwrap();
+        assert!(state.outbox.is_empty(), "once is enough");
+        assert_eq!((&request["tag"], &request["payload"]["cwd"]), (&"terminal.attach".into(), &"/p".into()));
+        let write = |text: &str| TerminalCommand::Write { text: text.into(), is_reply: false };
+        tell(&mut state, write("too early"));
+        assert!(state.outbox.is_empty());
+        let snapshot = json!({ "status": "running", "history": "$ ", "sequence": 1, "sessionGeneration": "g" });
+        state.receive(&chunk(&request, &json!({ "type": "snapshot", "snapshot": snapshot }))).unwrap();
+        let shown = std::iter::from_fn(|| updates.try_recv().ok())
+            .any(|update| matches!(update, Update::Terminal(_, TerminalEvent::Replaced(text)) if text == "$ "));
+        assert!(shown);
+        sent(&mut state);
+        tell(&mut state, write("ls\r"));
+        let typed = sent(&mut state).pop().unwrap();
+        assert_eq!((&typed["tag"], &typed["payload"]["data"]), (&"terminal.write".into(), &"ls\r".into()));
+
+        state.disconnected(&socket::Error::Lost.into());
+        connect(&mut state);
+        let requests = sent(&mut state);
+        let resumed = requests.iter().find(|request| request["tag"] == "terminal.attach").unwrap();
+        assert_eq!(resumed["payload"]["afterSequence"], 1);
+        assert!(requests.iter().all(|request| request["tag"] != "terminal.write"), "nothing runs twice");
+
+        tell(&mut state, TerminalCommand::Close);
+        let messages = sent(&mut state);
+        assert_eq!(messages[0], json!({ "_tag": "Interrupt", "requestId": resumed["id"] }));
+        assert_eq!(messages[1]["tag"], "terminal.close");
+        state.receive(&failure(&messages[1], "Still busy")).unwrap();
+        assert!(
+            std::iter::from_fn(|| updates.try_recv().ok())
+                .any(|update| matches!(update, Update::NotClosed(reason) if reason == "Still busy"))
+        );
+        assert!(state.wanted.is_empty());
     }
 
     fn success(request: &Value, value: &Value) -> String {

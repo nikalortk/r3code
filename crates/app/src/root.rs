@@ -1,6 +1,7 @@
 //! The window: the sidebar and either a thread or the page that starts one.
 
 mod drafts;
+mod panels;
 mod resize;
 mod threads;
 
@@ -17,7 +18,7 @@ use r3code_core::{
     edit::Change,
     groups::{Filter, Listed, Source},
     history::{Direction, History},
-    model::{Environment, Id, ModelSelection, Project, ThreadShell},
+    model::{Environment, Id, ModelSelection, Project, ThreadShell, new_id},
     models::Models,
     preferences::Preferences,
     raster,
@@ -30,6 +31,7 @@ use rustc_hash::FxHashMap;
 
 use self::{
     drafts::{Draft, Problem},
+    panels::Around,
     resize::Drag,
 };
 use crate::{
@@ -46,6 +48,7 @@ use crate::{
     look::Look,
     menu::{Choice, Item, Menu},
     model_picker::{self, Chosen, ModelPicker},
+    panes::OnAct,
     project_picker::{Picked, ProjectPicker},
     sidebar::{self, DraftCard, Limit, SidebarEvent, SidebarView},
     theme::{BLACK, Fonts, fade, theme},
@@ -62,7 +65,21 @@ const POPUP_GAP: f32 = 8.;
 
 actions!(
     root,
-    [NewThread, NewThreadWithoutProject, ChooseModel, ToggleSidebar, GoBack, GoForward, TogglePin, ToggleUsage]
+    [
+        NewThread,
+        NewThreadWithoutProject,
+        ChooseModel,
+        ToggleSidebar,
+        GoBack,
+        GoForward,
+        TogglePin,
+        ToggleDrawer,
+        TogglePanel,
+        MaximizePanel,
+        OfferSurfaces,
+        CloseTab,
+        ToggleUsage,
+    ]
 );
 
 /// T3 Code's shortcuts.
@@ -92,6 +109,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(forward, GoForward, None),
         KeyBinding::new(pin, TogglePin, None),
         KeyBinding::new(usage, ToggleUsage, None),
+    ]);
+    #[cfg(target_os = "macos")]
+    let [drawer, panel, maximize, offer, close] = ["cmd-j", "cmd-alt-b", "cmd-alt-e", "cmd-t", "cmd-w"];
+    #[cfg(not(target_os = "macos"))]
+    let [drawer, panel, maximize, offer, close] = ["ctrl-j", "ctrl-alt-b", "ctrl-alt-e", "ctrl-t", "ctrl-w"];
+    cx.bind_keys([
+        KeyBinding::new(drawer, ToggleDrawer, None),
+        KeyBinding::new(panel, TogglePanel, None),
+        KeyBinding::new(maximize, MaximizePanel, None),
+        KeyBinding::new(offer, OfferSurfaces, None),
+        KeyBinding::new(close, CloseTab, None),
     ]);
 }
 
@@ -141,6 +169,8 @@ pub struct Root {
     offline: Option<Offline>,
     /// The open thread. Without one, there is the page for a new thread.
     open: Option<Id>,
+    /// The id that the new thread will have. Its terminals use it before it is sent.
+    new_thread: Id,
     /// A thread that was just opened, and has to be listed whatever the filter says.
     reveals: Option<Id>,
     /// What was open so far.
@@ -168,6 +198,8 @@ pub struct Root {
     /// The folder whose changes were asked for last, and when the latest run in it had ended.
     asked: Option<(Arc<str>, Option<Ts>)>,
     column: Column,
+    /// The drawer and the panel of each thread.
+    around: Around,
     look: Look,
     /// The sky on the send button.
     sky: Option<Picture>,
@@ -189,7 +221,7 @@ impl Root {
         let preferences = Preferences::load();
         let window_width = window.viewport_size().width.into();
         let place = sidebar::Place::new(window_width, look.text_scale, preferences.sidebar_width);
-        let sidebar = cx.new(|cx| SidebarView::new(images.clone(), place, cx));
+        let sidebar = cx.new(|cx| SidebarView::new(images.clone(), place, &preferences.searches, window, cx));
         let thread = cx.new(|cx| ThreadView::new(client.clone(), images.clone(), cx));
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
             SidebarEvent::Open(id) => this.open(Some(id.clone()), window, cx),
@@ -217,9 +249,22 @@ impl Root {
                     this.edit(thread.clone(), Change::Rename(title.clone()), cx);
                 }
                 if *has_keys {
-                    this.focus_editor(window, cx);
+                    this.focus_back(window, cx);
                 }
             }
+            // Otherwise Ctrl+C would copy that instead of the search.
+            SidebarEvent::Searching => this.thread.update(cx, |thread, cx| thread.deselect(cx)),
+            SidebarEvent::Search(query) => this.client.send(Command::Search(query.clone())),
+            SidebarEvent::Searched(query) => {
+                if this.preferences.remember_search(query) {
+                    this.store_searches(cx);
+                }
+            }
+            SidebarEvent::ForgetSearches => {
+                this.preferences.searches.clear();
+                this.store_searches(cx);
+            }
+            SidebarEvent::LeaveSearch => this.focus_editor(window, cx),
         })
         .detach();
         cx.subscribe_in(&thread, window, |this, _, gallery: &Gallery, window, cx| this.view(gallery, window, cx))
@@ -242,12 +287,13 @@ impl Root {
             }
             if !window.is_window_active() {
                 this.drop_sidebar(window, cx);
+                this.drop_edge(cx);
             }
             this.sidebar.update(cx, |sidebar, cx| sidebar.visit(window, cx));
             this.follow_shell(cx);
         })
         .detach();
-        cx.observe_window_bounds(window, |this, window, cx| this.fit_column(window, cx)).detach();
+        cx.observe_window_bounds(window, |this, window, cx| this.arrange(window, cx)).detach();
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.look.set_system(window.appearance()) {
                 this.change_look(window, cx);
@@ -287,6 +333,7 @@ impl Root {
             limits: None,
             offline: None,
             open: None,
+            new_thread: new_id(),
             reveals: None,
             history: History::new(open.clone()),
             leaving: FxHashMap::default(),
@@ -301,6 +348,7 @@ impl Root {
             changes: FxHashMap::default(),
             asked: None,
             column: Column::default(),
+            around: Around::new(cx),
             sky: None,
             art_scale: None,
             _drawing: Task::ready(()),
@@ -333,6 +381,10 @@ impl Root {
     }
 
     fn handle(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        // Programs can write a lot, and only their terminal changes then.
+        if let Update::Terminal(key, event) = update {
+            return self.handle_terminal(&key, event, window, cx);
+        }
         match update {
             Update::Connection(Connection::Online(environment)) => {
                 self.set_offline(None, cx);
@@ -390,10 +442,18 @@ impl Root {
             Update::Edited { edit, result } => self.edited(&edit, result, window, cx),
             Update::Checkout { folder, checkout } => self.set_checkout(folder, checkout, window, cx),
             Update::Scratch(project) => self.set_scratch(project, cx),
+            Update::Found { query, matches } => {
+                self.sidebar.update(cx, |sidebar, cx| sidebar.set_found(&query, matches, cx));
+            }
             Update::NotPinned { is_pinned, reason } => {
                 let title = if is_pinned { "Failed to pin project" } else { "Failed to unpin project" };
                 self.complain(&self.open.clone(), Problem::new(title, reason), cx);
             }
+            Update::Terminals(listed) => self.follow_terminals(listed, window, cx),
+            Update::NotClosed(reason) => {
+                self.complain(&self.open.clone(), Problem::new("Couldn't close the terminal", reason), cx);
+            }
+            Update::Terminal(..) => {}
             Update::Item { item, content, .. } => {
                 self.thread.update(cx, |thread, cx| thread.set_content(&item, content, cx))
             }
@@ -432,6 +492,12 @@ impl Root {
         self.list(window, cx);
         self.sidebar.update(cx, |sidebar, _| sidebar.scroll_to_start());
         cx.notify();
+    }
+
+    fn store_searches(&self, cx: &mut Context<Self>) {
+        // If that fails, only the next start has the searches from before.
+        _ = self.preferences.store();
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_recent(&self.preferences.searches, cx));
     }
 
     fn open_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -538,7 +604,7 @@ impl Root {
     fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_sheet_open {
             self.is_sheet_open = false;
-            self.focus_editor(window, cx);
+            self.focus_back(window, cx);
             cx.notify();
         }
     }
@@ -582,12 +648,17 @@ impl Root {
             }
             cx.notify();
         }
-        let column = Column::new(f32::from(viewport.width) - self.docked_width(), viewport.height.into());
+        let width = f32::from(viewport.width) - self.docked_width() - self.panel_width(window);
+        let column = Column::new(width, self.page_height(window, cx));
         if self.column != column {
             self.column = column;
             self.thread.update(cx, |thread, cx| thread.set_column(column.left, column.width, cx));
             self.fit_editor(window, cx);
             cx.notify();
+        }
+        // A hidden field can't keep the keys.
+        if !self.is_sidebar_shown() && self.sidebar.update(cx, |sidebar, cx| sidebar.is_search_focused(window, cx)) {
+            self.focus_editor(window, cx);
         }
     }
 
@@ -684,6 +755,7 @@ impl Root {
         self.asked = None;
         self.list(window, cx);
         self.open_editor(window, cx);
+        self.arrange(window, cx);
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_open(self.open.clone(), window, cx));
         self.follow_history(cx);
         self.follow_shell(cx);
@@ -711,7 +783,7 @@ impl Root {
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = None;
-        self.focus_editor(window, cx);
+        self.focus_back(window, cx);
         cx.notify();
     }
 
@@ -931,9 +1003,11 @@ impl Root {
         self.art_scale = None;
         self.images.update(cx, |images, _| images.forget_monograms(window));
         self.thread.update(cx, |thread, cx| thread.lay_out_again(cx));
+        self.lay_out_terminals_again(cx);
         for draft in self.drafts.values() {
             draft.editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
         }
+        self.sidebar.update(cx, |sidebar, cx| sidebar.lay_out_again(window, cx));
         self.fit_composer(cx);
         cx.refresh_windows();
     }
@@ -995,6 +1069,7 @@ impl Root {
         page: Div,
         id: &Id,
         on_press: &OnPress,
+        on_act: &OnAct,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> (Div, f32) {
@@ -1002,9 +1077,11 @@ impl Root {
         let project = shell.and_then(|thread| self.project_of(thread));
         let title = shell.map(|thread| ui::shared(&thread.title)).unwrap_or_default();
         let composer = self.composer(self.thread.read(cx).action(), on_press, window, cx);
-        let top = f32::from(window.viewport_size().height) - COMPOSER_MARGIN - self.composer_height(cx);
+        let top = self.page_height(window, cx) - COMPOSER_MARGIN - self.composer_height(cx);
+        let buttons =
+            [header::details_button(self.column.has_card)].into_iter().chain(self.header_toggles(window, on_act));
         let page = page
-            .child(header(project, title, self.title_left(), self.column.has_card, &self.images, window, cx))
+            .child(header(project, title, self.title_left(), buttons, &self.images, window, cx))
             .child(div().absolute().top(px(header::HEIGHT)).bottom_0().left_0().right_0().child(kept(&self.thread)))
             .child(
                 composer.block_mouse_except_scroll().absolute().left(px(self.column.left)).bottom(px(COMPOSER_MARGIN)),
@@ -1018,7 +1095,14 @@ impl Root {
         (page, top)
     }
 
-    fn landing_page(&self, page: Div, on_press: &OnPress, window: &Window, cx: &mut Context<Self>) -> (Div, f32) {
+    fn landing_page(
+        &self,
+        page: Div,
+        on_press: &OnPress,
+        on_act: &OnAct,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Div, f32) {
         let Column { left, width, has_card } = self.column;
         let place = match self.project() {
             Some(project) if self.models.is_scratch(project) => Place::Scratch,
@@ -1030,9 +1114,10 @@ impl Root {
         let settings = self.settings();
         let composer = self.composer(Action::Idle, on_press, window, cx);
         let (landing, top) = landing(width, &place, composer, settings.clone(), on_press, window, Fonts::get(cx));
+        let buttons = [header::details_button(has_card)].into_iter().chain(self.toggles().show(on_act));
         let page = page
             .child(landing.left(px(left)))
-            .child(header(project, "New thread".into(), self.title_left(), has_card, &self.images, window, cx))
+            .child(header(project, "New thread".into(), self.title_left(), buttons, &self.images, window, cx))
             .when(has_card, |page| page.child(details::new_thread_card(self.environment.as_ref(), &settings)));
         (page, top)
     }
@@ -1045,14 +1130,16 @@ impl Render for Root {
             self.draw_art(scale, window, cx);
         }
         let on_press: OnPress = Rc::new(cx.listener(|this, press: &Press, window, cx| this.press(press, window, cx)));
+        let on_act = Self::on_act(cx);
+        self.follow_focus(window, cx);
         // Files that leave the window are not reported as a move.
         self.awaits_drop &= cx.has_active_drag();
         let page = div()
             .id("page")
             .relative()
             .flex_1()
-            .h_full()
-            .min_w_0()
+            .min_h_0()
+            .w_full()
             .overflow_hidden()
             .on_drag_move(cx.listener(|this, drag: &DragMoveEvent<ExternalPaths>, _, cx| {
                 let is_over =
@@ -1068,10 +1155,16 @@ impl Render for Root {
             }));
         let content = div().relative().size_full();
         let (content, top) = match &self.open {
-            Some(id) => self.thread_page(content, &id.clone(), &on_press, window, cx),
-            None => self.landing_page(content, &on_press, window, cx),
+            Some(id) => self.thread_page(content, &id.clone(), &on_press, &on_act, window, cx),
+            None => self.landing_page(content, &on_press, &on_act, window, cx),
         };
         let page = page.child(content).when(self.awaits_drop, |page| page.child(drop_note()));
+        let middle = (!self.is_maximized(window)).then(|| {
+            let drawer = self.drawer(&on_act, window, cx);
+            div().flex().flex_col().flex_1().h_full().min_w_0().child(page).children(drawer)
+        });
+        let panel = self.panel(&on_act, window, cx);
+        let (beside, above) = if self.is_panel_docked(window) { (panel, None) } else { (None, panel) };
         div()
             .relative()
             .flex()
@@ -1083,7 +1176,9 @@ impl Render for Root {
             .when(self.docked_width() > 0., |row| {
                 row.child(div().flex_none().w(px(self.docked_width())).h_full().child(kept(&self.sidebar)))
             })
-            .child(page)
+            .children(middle)
+            .children(beside)
+            .children(above)
             .children(self.grip(cx))
             .when(self.is_sheet_open, |root| root.child(self.sheet(cx)))
             .child(
@@ -1091,8 +1186,8 @@ impl Render for Root {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
             )
             .children(self.overlay(top, window, cx))
-            // Nothing else gets the pointer until the sidebar is let go.
-            .when(self.drag.is_some(), |root| root.child(div().absolute().inset_0().occlude()))
+            // Nothing else gets the pointer until the edge is let go.
+            .when(self.drag.is_some() || self.around.is_held(), |root| root.child(div().absolute().inset_0().occlude()))
             // The prompt has the focus even while text in the thread is selected.
             .capture_action(cx.listener(|this, _: &Copy, window, cx| {
                 if this.overlay.is_none() && this.thread.read(cx).has_selection() {
@@ -1121,6 +1216,7 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
             .on_action(cx.listener(|this, _: &TogglePin, _, cx| this.toggle_pin(cx)))
+            .map(|root| Self::on_panel_actions(root, cx))
             .on_action(cx.listener(|this, _: &ToggleUsage, window, cx| this.toggle_usage(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go(Direction::Back, window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go(Direction::Forward, window, cx)))
@@ -1172,7 +1268,7 @@ fn drop_note() -> Div {
 }
 
 /// Shows a view, and leaves it as it is for as long as nothing in it changes.
-fn kept<V: Render>(view: &Entity<V>) -> impl IntoElement + use<V> {
+pub fn kept<V: Render>(view: &Entity<V>) -> impl IntoElement + use<V> {
     AnyView::from(view.clone()).cached(StyleRefinement::default().size_full())
 }
 

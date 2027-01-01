@@ -1,0 +1,299 @@
+//! The panel next to a thread: a bar with a tab for everything that is open, and below it the
+//! open tab, or else a list of what there could be.
+
+use gpui::{
+    Div, Entity, FontWeight, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+};
+use r3code_core::{
+    model::Id,
+    terminal::panels::{Layout, Side},
+};
+
+use crate::{
+    assets::{Icon, icon},
+    header::{self, Toggles},
+    panes::{Act, OnAct, Panes, on_click, tab},
+    terminal::TerminalView,
+    theme::{fade, theme},
+    ui,
+};
+
+const LIST: f32 = 320.;
+const ROW: f32 = 32.;
+const WIDEST_TAB: f32 = 144.;
+
+/// What the panel can show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    Browser,
+    Terminal,
+    Files,
+    Diff,
+    PullRequest,
+    LinkedItems,
+    Device,
+    Subagents,
+    SideChat,
+}
+
+impl Surface {
+    pub const ALL: [Self; 9] = [
+        Self::Browser,
+        Self::Terminal,
+        Self::Files,
+        Self::Diff,
+        Self::PullRequest,
+        Self::LinkedItems,
+        Self::Device,
+        Self::Subagents,
+        Self::SideChat,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Browser => "Browser",
+            Self::Terminal => "Terminal",
+            Self::Files => "Files",
+            Self::Diff => "Diff",
+            Self::PullRequest => "Pull request",
+            Self::LinkedItems => "Linked items",
+            Self::Device => "Device",
+            Self::Subagents => "Subagents",
+            Self::SideChat => "Side chat",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Browser => "B",
+            Self::Terminal => "T",
+            Self::Files => "F",
+            Self::Diff => "D",
+            Self::PullRequest => "P",
+            Self::LinkedItems => "L",
+            Self::Device => "M",
+            Self::Subagents => "A",
+            Self::SideChat => "S",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Browser => Icon::Earth,
+            Self::Terminal => Icon::SquareTerminal,
+            Self::Files => Icon::Files,
+            Self::Diff => Icon::FileDiff,
+            Self::PullRequest => Icon::PullRequest,
+            Self::LinkedItems => Icon::LinkHorizontal,
+            Self::Device => Icon::Smartphone,
+            Self::Subagents => Icon::Bot,
+            Self::SideChat => Icon::MessagesSquare,
+        }
+    }
+
+    /// Whether R3 Code can show it already.
+    pub fn is_ready(self) -> bool {
+        self == Self::Terminal
+    }
+
+    /// The one that a key stands for.
+    pub fn of_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|surface| surface.is_ready() && surface.key().eq_ignore_ascii_case(key))
+    }
+
+    /// The next one that can be shown, or the one before. After the last one comes the first.
+    pub fn next(from: Option<Self>, is_forward: bool) -> Option<Self> {
+        let ready: Vec<_> = Self::ALL.into_iter().filter(|surface| surface.is_ready()).collect();
+        let place = from.and_then(|from| ready.iter().position(|surface| *surface == from));
+        let next = match place {
+            Some(place) if is_forward => (place + 1) % ready.len(),
+            Some(place) => (place + ready.len() - 1) % ready.len(),
+            None if is_forward => 0,
+            None => ready.len().checked_sub(1)?,
+        };
+        ready.get(next).copied()
+    }
+}
+
+/// What the panel shows, and how.
+pub struct Panel<'a> {
+    pub layout: &'a Layout,
+    pub view: &'a dyn Fn(&Id) -> Option<Entity<TerminalView>>,
+    pub name: &'a dyn Fn(&Id) -> SharedString,
+    /// Where the bar's content begins.
+    pub left: f32,
+    /// The buttons that open the drawer and the panel.
+    pub toggles: Toggles,
+    /// Whether it takes the place of the thread. `None` when it can't.
+    pub is_maximized: Option<bool>,
+    /// What Enter opens from the list.
+    pub chosen: Option<Surface>,
+    pub on_act: &'a OnAct,
+}
+
+impl Panel<'_> {
+    pub fn show(&self) -> Div {
+        let content = if self.layout.is_empty() {
+            self.list()
+        } else {
+            let Self { layout, view, name, on_act, .. } = *self;
+            div().flex_1().min_h_0().child(Panes { side: Side::Panel, layout, view, name, on_act }.show())
+        };
+        div().flex().flex_col().size_full().bg(theme().background).child(self.bar()).child(content)
+    }
+
+    fn bar(&self) -> Div {
+        let on_act = self.on_act.clone();
+        let add = ui::icon_button("add-surface", Icon::Plus, 24., 14., theme().muted)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |event, window, cx| on_act(&Act::Offer(event.position()), window, cx));
+        let tabs = div()
+            .id("surfaces")
+            .flex()
+            .items_center()
+            .flex_shrink(1.)
+            .min_w_0()
+            .gap(px(4.))
+            .overflow_x_scroll()
+            .children(self.layout.groups().iter().filter_map(|group| self.tab(group.terminals.as_slice())));
+        let maximize = self.is_maximized.map(|is_maximized| {
+            let symbol = if is_maximized { Icon::Minimize } else { Icon::Maximize };
+            header::button("maximize", symbol).on_click(on_click(self.on_act, Act::Maximize))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(header::HEIGHT))
+            .pl(px(self.left))
+            .pr(px(13.))
+            .gap(px(4.))
+            .bg(theme().header)
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+            .child(tabs)
+            .child(add)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap(px(4.))
+                    .pl(px(8.))
+                    .children(maximize)
+                    .children(self.toggles.show(self.on_act)),
+            )
+    }
+
+    /// Terminals next to each other share a tab, which has the name of the one that is used.
+    fn tab(&self, terminals: &[Id]) -> Option<Stateful<Div>> {
+        let active = self.layout.active();
+        let shown = terminals.iter().find(|terminal| Some(*terminal) == active);
+        let terminal = shown.or(terminals.first())?.clone();
+        let is_active = shown.is_some();
+        let press = |act: fn(Id, &MouseDownEvent) -> Act| {
+            let (on_act, terminal) = (self.on_act.clone(), terminal.clone());
+            move |event: &MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
+                cx.stop_propagation();
+                on_act(&act(terminal.clone(), event), window, cx);
+            }
+        };
+        let name = (self.name)(&terminal);
+        let tab = tab(("surface", &terminal), name, is_active, Act::Close(terminal.clone()), self.on_act)
+            .gap(px(2.))
+            .max_w(px(WIDEST_TAB))
+            .hover(|style| style.bg(theme().accent))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, press(|terminal, _| Act::Close(terminal)))
+            .on_mouse_down(MouseButton::Right, press(|terminal, event| Act::TabMenu(terminal, event.position)))
+            .on_click(on_click(self.on_act, Act::Show(terminal.clone())));
+        Some(tab)
+    }
+
+    /// What the panel could show.
+    fn list(&self) -> Div {
+        let title = div()
+            .mb(px(12.))
+            .text_center()
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .font_weight(FontWeight::MEDIUM)
+            .child("Open a surface");
+        let rows = div().flex().flex_col().gap(px(2.)).children(Surface::ALL.map(|surface| self.choice(surface)));
+        let list = div().w_full().max_w(px(LIST)).py(px(24.)).child(title).child(rows);
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .px(px(24.))
+            .pb(px(header::HEIGHT))
+            .child(list)
+    }
+
+    fn choice(&self, surface: Surface) -> Stateful<Div> {
+        let row = div()
+            .id(surface.label())
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(ROW))
+            .px(px(10.))
+            .rounded(px(theme().round(8.)))
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .child(icon(surface.icon(), 16., theme().foreground).flex_none())
+            .child(ui::cut_off(surface.label()).flex_1())
+            .child(key_hint(surface.key()));
+        if !surface.is_ready() {
+            return row.opacity(0.5);
+        }
+        let on_act = self.on_act.clone();
+        row.cursor_pointer()
+            .when(self.chosen == Some(surface), |row| row.bg(fade(theme().accent, 0.6)))
+            .hover(|style| style.bg(fade(theme().accent, 0.6)))
+            .on_hover(move |is_over, window, cx| on_act(&Act::PointAt(is_over.then_some(surface)), window, cx))
+            .on_click(on_click(self.on_act, Act::Open(surface)))
+    }
+}
+
+/// A key that does the same as what it is next to.
+fn key_hint(key: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(20.))
+        .min_w(px(20.))
+        .px(px(4.))
+        .rounded(px(theme().round(4.)))
+        .bg(fade(theme().foreground, 0.07))
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme().muted)
+        .child(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_only_open_what_works() {
+        assert_eq!(Surface::of_key("t"), Some(Surface::Terminal));
+        assert_eq!(Surface::of_key("b"), None);
+        assert_eq!([Surface::next(None, true), Surface::next(None, false)], [Some(Surface::Terminal); 2]);
+        assert_eq!(Surface::next(Some(Surface::Terminal), true), Some(Surface::Terminal));
+    }
+
+    #[test]
+    fn every_key_is_used_once() {
+        let mut keys = Surface::ALL.map(Surface::key);
+        keys.sort_unstable();
+        assert!(keys.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+}

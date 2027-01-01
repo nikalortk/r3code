@@ -147,7 +147,7 @@ impl Root {
     /// that could want the pointer, too.
     pub(super) fn drag_area(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let view = cx.weak_entity();
-        let cursor = self.drag.map(|drag| cursor(drag.grip));
+        let cursor = self.drag.map(|drag| cursor(drag.grip)).or(self.around.cursor());
         let paint = move |_, (), window: &mut Window, _: &mut _| {
             if let Some(cursor) = cursor {
                 window.set_window_cursor_style(cursor);
@@ -157,13 +157,19 @@ impl Root {
                 let view = view.clone();
                 move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        _ = view.update(cx, |this, cx| this.drag_sidebar(event, window, cx));
+                        _ = view.update(cx, |this, cx| {
+                            this.drag_sidebar(event, window, cx);
+                            this.drag_edge(event, window, cx);
+                        });
                     }
                 }
             });
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                    _ = view.update(cx, |this, cx| this.release_sidebar(event, window, cx));
+                    _ = view.update(cx, |this, cx| {
+                        this.release_sidebar(event, window, cx);
+                        this.release_edge(event, window, cx);
+                    });
                 }
             });
         };
@@ -226,7 +232,7 @@ fn handle(is_held: bool) -> Stateful<Div> {
 }
 
 /// Shows something while it is held, or while the pointer is on what it is for.
-fn marked(mark: Div, group: &'static str, is_held: bool) -> Div {
+pub(super) fn marked(mark: Div, group: &'static str, is_held: bool) -> Div {
     let mark = mark.bg(theme().sidebar_border);
     if is_held { mark } else { mark.invisible().group_hover(group, |style| style.visible()) }
 }

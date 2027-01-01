@@ -5,11 +5,14 @@
 use std::cell::Cell;
 
 use gpui::{App, BoxShadow, Font, FontWeight, Global, Hsla, Rgba, SharedString, Styled, font, point, px};
-use r3code_core::theme::{
-    self as core, Appearance, Color, Palette, T3_CHAT,
-    color::Oklch,
-    css::{Frame, Part, Shadow, Styles},
-    palette::Role,
+use r3code_core::{
+    terminal::screen,
+    theme::{
+        self as core, Appearance, Color, Palette, T3_CHAT,
+        color::Oklch,
+        css::{Frame, Part, Shadow, Styles},
+        palette::Role,
+    },
 };
 
 /// On pictures, and on buttons that have a strong colour in every theme.
@@ -166,6 +169,11 @@ pub struct Theme {
     /// Behind what the user wrote and did not send.
     pub unsent: Hsla,
 
+    pub terminal: screen::Palette,
+    pub terminal_selection: Hsla,
+    /// Above the terminals below a thread.
+    pub drawer_edge: Hsla,
+
     documents: [Hsla; Document::ALL.len()],
     syntax: Vec<Hsla>,
     styles: Styles,
@@ -194,6 +202,16 @@ impl Document {
         (Self::Epub, 0.16, 291.),
     ];
 }
+
+/// The sixteen colours that programs in terminals use by name.
+const DARK_TERMINAL: [u32; 16] = [
+    0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5, 0x666666, 0xf14c4c, 0x23d18b,
+    0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xe5e5e5,
+];
+const LIGHT_TERMINAL: [u32; 16] = [
+    0x000000, 0xcd3131, 0x107c10, 0x949800, 0x0451a5, 0xbc05bc, 0x0598bc, 0x555555, 0x666666, 0xcd3131, 0x14ce14,
+    0xb5ba00, 0x0451a5, 0xbc05bc, 0x0598bc, 0xa5a5a5,
+];
 
 thread_local! {
     static CURRENT: Cell<Option<&'static Theme>> = const { Cell::new(None) };
@@ -355,6 +373,11 @@ impl Tokens {
             row_open: palette[SidebarRowActive],
         }
     }
+}
+
+fn in_terminal(color: Color) -> screen::Rgb {
+    let [red, green, blue] = [color.red, color.green, color.blue].map(|channel| (channel * 255.).round() as u8);
+    screen::Rgb(red, green, blue)
 }
 
 /// The same colour, more transparent.
@@ -555,6 +578,19 @@ impl Theme {
             row_open: tokens.row_open.into_hsla(),
             row_edge: if is_dark { none } else { shown(tokens.sidebar_border, 0.7) }.into_hsla(),
             unsent: tokens.warning.into_hsla(),
+
+            terminal: screen::Palette {
+                foreground: in_terminal(role(Role::TerminalForeground, tokens.foreground)),
+                background: in_terminal(role(Role::TerminalBackground, tokens.background).over(tokens.background)),
+                cursor: in_terminal(role(Role::TerminalCursor, by(0xb4cbff, 0x26384e))),
+                named: if is_dark { DARK_TERMINAL } else { LIGHT_TERMINAL }.map(screen::Rgb::hex),
+            },
+            terminal_selection: role(
+                Role::TerminalSelection,
+                if is_dark { shown(Color::hex(0xb4cbff), 0.25) } else { shown(Color::hex(0x253f63), 0.2) },
+            )
+            .into_hsla(),
+            drawer_edge: shown(tokens.foreground, 0.17).into_hsla(),
 
             documents: documents.map(IntoHsla::into_hsla),
             syntax: syntax.kinds.iter().map(|color| color.into_hsla()).collect(),
