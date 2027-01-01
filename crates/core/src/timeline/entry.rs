@@ -12,6 +12,7 @@ use crate::{
         Attachment, Attempt, Id, InputIntent, ItemBody, ItemStatus, ModelSwitch, RunStatus, TurnItem, UserMessage,
     },
     models::{effort_name, model_name},
+    prompt_link::{is_linkable, plain_text},
     thread::ThreadState,
     time::Ts,
 };
@@ -49,6 +50,10 @@ pub enum Body {
 #[derive(Debug)]
 pub struct Prompt {
     pub document: Document,
+    /// What copying the prompt gives.
+    pub text: Arc<str>,
+    /// Whether [`prompt_link`](crate::prompt_link::prompt_link) gives a link that T3 Code opens.
+    pub has_link: bool,
     pub images: Vec<Attachment>,
     pub files: Vec<Attachment>,
     pub author: Author,
@@ -427,8 +432,11 @@ fn prompt(message: &UserMessage, status: ItemStatus) -> Prompt {
     });
     let first_line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().into();
     let (images, files) = message.attachments.iter().cloned().partition(Attachment::is_image);
+    let plain_text = plain_text(&text);
     Prompt {
         document: Document::parse(&text, Flavor::Prompt, None),
+        has_link: is_linkable(&plain_text),
+        text: plain_text,
         images,
         files,
         author,
