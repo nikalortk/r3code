@@ -4,6 +4,7 @@ use std::{path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{App, AppContext, Context, Entity, Image, PathPromptOptions, SharedString, Window};
 use r3code_core::{
+    add_project::Ask,
     attachment::{self, File, Kind},
     client::{Asset, Bytes, Checkout, Command},
     model::{Id, ModelSelection, Project, ThreadShell, new_id},
@@ -46,13 +47,13 @@ pub struct Draft {
 /// Something that did not work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
-    pub title: &'static str,
+    pub title: SharedString,
     pub reason: SharedString,
 }
 
 impl Problem {
-    pub(super) fn new(title: &'static str, reason: impl Into<SharedString>) -> Self {
-        Self { title, reason: reason.into() }
+    pub(super) fn new(title: impl Into<SharedString>, reason: impl Into<SharedString>) -> Self {
+        Self { title: title.into(), reason: reason.into() }
     }
 }
 
@@ -221,6 +222,8 @@ impl Root {
         self.new_project = Some(project);
         self.follow_project();
         self.tell_sidebar(cx);
+        // It may be one that is still being cloned, which the composer says.
+        self.fit_composer(cx);
         cx.notify();
     }
 
@@ -244,6 +247,10 @@ impl Root {
             Press::Act => self.submit(key, window, cx),
             Press::Project => self.pick_project(window, cx),
             Press::NoProject => self.start_in(None, window, cx),
+            Press::AddProject => self.open_add_project(window, cx),
+            Press::CancelClone => self.ask_about_clone(Ask::CancelClone),
+            Press::RetryClone => self.ask_about_clone(Ask::RetryClone),
+            Press::RemoveProject => self.ask_about_clone(Ask::Remove),
             Press::Dismiss => self.forget_problem(key, cx),
         }
     }
@@ -508,6 +515,11 @@ impl Root {
             self.start_side_chat(key, Some(question), cx);
             return;
         }
+        if self.clone_at(key).is_some() {
+            // The notice says so. There is nothing yet that an agent could work on.
+            return;
+        }
+        let draft = draft_of(&mut self.drafts, key);
         if !draft.awaited.is_empty() {
             // It goes out as soon as these pictures are here.
             draft.is_eager = true;

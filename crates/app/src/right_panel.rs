@@ -6,14 +6,16 @@ use gpui::{
     Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
+    files::name_of,
     model::Id,
-    terminal::panels::{Group, Kind, Layout, Side},
+    terminal::panels::{Layout, Page, Side, Tab},
 };
 
 use crate::{
     assets::{Icon, icon},
+    files::file_icon,
     header::{self, Toggles},
-    panes::{Act, OnAct, Panes, TabLook, on_click, tab},
+    panes::{Act, Label, OnAct, Panes, on_click, tab},
     terminal::TerminalView,
     theme::{fade, theme},
     ui,
@@ -94,7 +96,7 @@ impl Surface {
 
     /// Whether R3 Code can show it already. Not every thread can have side chats.
     pub fn is_ready(self, can_chat: bool) -> bool {
-        self == Self::Terminal || self == Self::SideChat && can_chat
+        matches!(self, Self::Terminal | Self::Files) || self == Self::SideChat && can_chat
     }
 
     /// The one that a key stands for.
@@ -123,7 +125,10 @@ pub struct Panel<'a> {
     /// The side chat, if that is what shows.
     pub side_chat: Option<AnyElement>,
     pub can_chat: bool,
-    pub tab: &'a dyn Fn(Kind, &Id) -> TabLook,
+    /// What a terminal is called.
+    pub name: &'a dyn Fn(&Id) -> SharedString,
+    /// What a side chat's tab says.
+    pub side_chat_label: &'a dyn Fn(&Id) -> Label,
     /// Where the bar's content begins.
     pub left: f32,
     /// The buttons that open the drawer and the panel.
@@ -132,20 +137,22 @@ pub struct Panel<'a> {
     pub is_maximized: Option<bool>,
     /// What Enter opens from the list.
     pub chosen: Option<Surface>,
+    /// The open file with the explorer next to it, if that is what shows.
+    pub files: Option<Div>,
     pub on_act: &'a OnAct,
 }
 
 impl Panel<'_> {
     pub fn show(mut self) -> Div {
         let side_chat = self.side_chat.take();
-        let content = if self.layout.is_empty() {
+        let content = if let Some(files) = self.files.take() {
+            files.flex_1().min_h_0()
+        } else if self.layout.is_empty() {
             self.list()
-        } else if self.layout.active_group().is_some_and(|group| group.kind == Kind::SideChat) {
+        } else if matches!(self.layout.active(), Some(Page::SideChat(_))) {
             div().flex_1().min_h_0().children(side_chat)
         } else {
-            let Self { layout, view, on_act, .. } = self;
-            // Only the drawer has a list with names.
-            let name = &|_: &Id| SharedString::default();
+            let Self { layout, view, name, on_act, .. } = self;
             div().flex_1().min_h_0().child(Panes { side: Side::Panel, layout, view, name, on_act }.show())
         };
         div().flex().flex_col().size_full().bg(theme().background).child(self.bar()).child(content)
@@ -164,7 +171,7 @@ impl Panel<'_> {
             .min_w_0()
             .gap(px(4.))
             .overflow_x_scroll()
-            .children(self.layout.groups().iter().filter_map(|group| self.tab(group)));
+            .children(self.layout.tabs().iter().filter_map(|tab| self.tab(tab)));
         let maximize = self.is_maximized.map(|is_maximized| {
             let symbol = if is_maximized { Icon::Minimize } else { Icon::Maximize };
             header::button("maximize", symbol).on_click(on_click(self.on_act, Act::Maximize))
@@ -194,27 +201,50 @@ impl Panel<'_> {
     }
 
     /// Terminals next to each other share a tab, which has the name of the one that is used.
-    fn tab(&self, group: &Group) -> Option<Stateful<Div>> {
+    fn tab(&self, shown: &Tab) -> Option<Stateful<Div>> {
         let active = self.layout.active();
-        let shown = group.members.iter().find(|member| Some(*member) == active);
-        let member = shown.or(group.members.first())?.clone();
-        let is_active = shown.is_some();
-        let press = |act: fn(Id, &MouseDownEvent) -> Act| {
-            let (on_act, member) = (self.on_act.clone(), member.clone());
-            move |event: &MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
-                cx.stop_propagation();
-                on_act(&act(member.clone(), event), window, cx);
+        let used = shown.pages().into_iter().find(|page| Some(page) == active);
+        let is_active = used.is_some();
+        let page = used.or(shown.first())?;
+        let (id, label) = match &page {
+            Page::Terminal(terminal) => {
+                (format!("surface-{terminal}"), Label::new(Icon::SquareTerminal, (self.name)(terminal)))
+            }
+            Page::SideChat(chat) => (format!("surface-{chat}"), (self.side_chat_label)(chat)),
+            Page::Explorer => {
+                ("surface-files".into(), Label::new(Surface::Files.icon(), Surface::Files.label().into()))
+            }
+            Page::File(path) => {
+                let (symbol, color) = file_icon(path);
+                let name = SharedString::new(name_of(path));
+                (format!("file-{path}"), Label { symbol, color: Some(color), dot: None, name })
             }
         };
-        let look = (self.tab)(group.kind, &member);
-        let tab = tab(("surface", &member), look, is_active, Act::Close(member.clone()), self.on_act)
+        let press = |act: fn(Page, &MouseDownEvent) -> Act| {
+            let (on_act, page) = (self.on_act.clone(), page.clone());
+            move |event: &MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
+                cx.stop_propagation();
+                on_act(&act(page.clone(), event), window, cx);
+            }
+        };
+        // One that the next file takes the place of is written like this.
+        let is_preview = matches!(shown, Tab::File { is_kept: false, .. });
+        let (on_act, clicked) = (self.on_act.clone(), page.clone());
+        let tab = tab(id.into(), label, is_active, Act::Close(page.clone()), self.on_act)
+            .when(is_preview, |tab| tab.italic())
             .gap(px(2.))
             .max_w(px(WIDEST_TAB))
             .hover(|style| style.bg(theme().accent))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, press(|member, _| Act::Close(member)))
-            .on_mouse_down(MouseButton::Right, press(|member, event| Act::TabMenu(member, event.position)))
-            .on_click(on_click(self.on_act, Act::Show(member.clone())));
+            .on_mouse_down(MouseButton::Middle, press(|page, _| Act::Close(page)))
+            .on_mouse_down(MouseButton::Right, press(|page, event| Act::TabMenu(page, event.position)))
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                match &clicked {
+                    Page::File(path) if event.click_count() > 1 => on_act(&Act::Keep(path.clone()), window, cx),
+                    _ => on_act(&Act::Show(clicked.clone()), window, cx),
+                }
+            });
         Some(tab)
     }
 
@@ -292,15 +322,15 @@ mod tests {
 
     #[test]
     fn keys_only_open_what_works() {
-        use Surface::{SideChat, Terminal};
+        use Surface::{Files, SideChat, Terminal};
         assert_eq!(Surface::of_key("t", false), Some(Terminal));
         assert_eq!(Surface::of_key("b", true), None);
+        assert_eq!(Surface::of_key("F", false), Some(Files));
         assert_eq!([Surface::of_key("s", true), Surface::of_key("s", false)], [Some(SideChat), None]);
-        assert_eq!([Surface::next(None, true, false), Surface::next(None, false, false)], [Some(Terminal); 2]);
-        assert_eq!(
-            [Surface::next(None, true, true), Surface::next(None, false, true)],
-            [Some(Terminal), Some(SideChat)]
-        );
+        let ends = |can_chat| [Surface::next(None, true, can_chat), Surface::next(None, false, can_chat)];
+        assert_eq!(ends(false), [Some(Terminal), Some(Files)]);
+        assert_eq!(ends(true), [Some(Terminal), Some(SideChat)]);
+        assert_eq!(Surface::next(Some(Files), true, true), Some(SideChat));
         assert_eq!(Surface::next(Some(SideChat), true, true), Some(Terminal));
     }
 

@@ -1,7 +1,9 @@
 //! The window: the sidebar and either a thread or the page that starts one.
 
 mod drafts;
+mod files;
 mod panels;
+mod projects;
 mod resize;
 mod side_chats;
 mod threads;
@@ -15,8 +17,10 @@ use gpui::{
     StyleRefinement, Styled, Task, Window, actions, div, point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
+    add_project::{Cloning, Setup, Sites},
     client::{Changes, Checkout, Client, Command, Connection, Update, Updates},
     edit::Change,
+    file_link::FileRef,
     groups::{Filter, Listed, Source},
     history::{Direction, History},
     model::{Environment, Id, ModelSelection, Project, ThreadShell, new_id},
@@ -33,10 +37,12 @@ use rustc_hash::FxHashMap;
 use self::{
     drafts::{Draft, Problem},
     panels::Around,
+    projects::Adding,
     resize::Drag,
     side_chats::SideChat,
 };
 use crate::{
+    add_project::AddProject,
     art::Artwork,
     assets::{Icon, icon},
     composer::{self, Action, Content, Model, OnPress, Press, Tone, composer},
@@ -80,6 +86,7 @@ actions!(
         MaximizePanel,
         OfferSurfaces,
         CloseTab,
+        SearchFiles,
         ToggleUsage,
     ]
 );
@@ -113,15 +120,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(usage, ToggleUsage, None),
     ]);
     #[cfg(target_os = "macos")]
-    let [drawer, panel, maximize, offer, close] = ["cmd-j", "cmd-alt-b", "cmd-alt-e", "cmd-t", "cmd-w"];
+    let [drawer, panel, maximize, offer, close, files] = ["cmd-j", "cmd-alt-b", "cmd-alt-e", "cmd-t", "cmd-w", "cmd-p"];
     #[cfg(not(target_os = "macos"))]
-    let [drawer, panel, maximize, offer, close] = ["ctrl-j", "ctrl-alt-b", "ctrl-alt-e", "ctrl-t", "ctrl-w"];
+    let [drawer, panel, maximize, offer, close, files] =
+        ["ctrl-j", "ctrl-alt-b", "ctrl-alt-e", "ctrl-t", "ctrl-w", "ctrl-p"];
     cx.bind_keys([
         KeyBinding::new(drawer, ToggleDrawer, None),
         KeyBinding::new(panel, TogglePanel, None),
         KeyBinding::new(maximize, MaximizePanel, None),
         KeyBinding::new(offer, OfferSurfaces, None),
         KeyBinding::new(close, CloseTab, None),
+        KeyBinding::new(files, SearchFiles, None),
     ]);
 }
 
@@ -138,6 +147,7 @@ enum Overlay {
     /// Pictures of a thread or a prompt.
     Viewer(Entity<Viewer>),
     Projects(Entity<ProjectPicker>),
+    AddProject(Entity<AddProject>),
     /// It belongs to the prompt to this thread.
     Models(Entity<ModelPicker>, Option<Id>),
     Menu(Entity<Menu>),
@@ -168,6 +178,12 @@ pub struct Root {
     listed: Arc<Listed>,
     environment: Option<Arc<Environment>>,
     models: Arc<Models>,
+    /// What projects can be added, and the sites that they can be cloned from.
+    setup: Arc<Setup>,
+    sites: Arc<Sites>,
+    /// Projects that the server is adding.
+    adding: Vec<Adding>,
+    clones: Arc<[Cloning]>,
     /// What the providers last said of their limits, for the usage page to show at once.
     limits: Option<Arc<Limits>>,
     offline: Option<Offline>,
@@ -282,6 +298,11 @@ impl Root {
             }
             this.sidebar.update(cx, |sidebar, cx| sidebar.visit(window, cx));
             this.follow_shell(cx);
+            if window.is_window_active() {
+                this.refresh_files(window, cx);
+            } else {
+                this.save_files(cx);
+            }
         })
         .detach();
         cx.observe_window_bounds(window, |this, window, cx| this.arrange(window, cx)).detach();
@@ -322,6 +343,10 @@ impl Root {
             listed: Arc::default(),
             environment: None,
             models: Arc::default(),
+            setup: Arc::default(),
+            sites: Arc::default(),
+            adding: Vec::new(),
+            clones: Arc::default(),
             limits: None,
             offline: None,
             open: None,
@@ -345,6 +370,8 @@ impl Root {
             _drawing: Task::ready(()),
             look,
         };
+        Self::follow_links(window, cx);
+        Self::save_before_the_end(window, cx);
         root.show(open, window, cx);
         root.fit_column(window, cx);
         // The server is often faster than the window. Its answers show in the first frame then.
@@ -381,14 +408,20 @@ impl Root {
         })
         .detach();
         cx.subscribe_in(view, window, |this, view, MenuRequest { at, url }, window, cx| {
-            let links = url.iter().flat_map(|url| [Choice::OpenLink(url.clone()), Choice::CopyLink(url.clone())]);
+            let links = url.iter().flat_map(|url| {
+                let is_file = FileRef::in_link(url).is_some();
+                let open = if is_file { Choice::OpenFile(url.clone()) } else { Choice::OpenLink(url.clone()) };
+                [open, Choice::CopyLink(url.clone())]
+            });
             let links = links.map(|choice| Item::new(choice, true)).collect();
             let has_selection = view.read(cx).has_selection();
             let groups = vec![links, vec![Item::new(Choice::Copy, has_selection), Item::new(Choice::SelectAll, true)]];
             let view = view.clone();
-            let choose = move |_: &mut Self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>| {
-                choose_in_thread(&view, choice, window, cx);
-            };
+            let choose =
+                move |this: &mut Self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>| match choice {
+                    Choice::OpenFile(url) => this.follow_link(url, None, window, cx),
+                    choice => choose_in_thread(&view, choice, window, cx),
+                };
             this.open_menu(*at, groups, choose, window, cx);
         })
         .detach();
@@ -442,11 +475,22 @@ impl Root {
                 self.follow_shell(cx);
                 self.follow_project();
                 self.follow_side_chats(window, cx);
+                self.open_added(window, cx);
             }
+            Update::Setup(setup) => {
+                if let Some(Overlay::AddProject(dialog)) = &self.overlay {
+                    dialog.update(cx, |dialog, cx| dialog.set_setup(setup.clone(), cx));
+                }
+                self.setup = setup;
+            }
+            Update::Answered(ask, answer) => self.answered(&ask, answer, window, cx),
+            Update::Clones(clones) => self.set_clones(clones, cx),
             Update::Thread(update) => {
-                let view = self.view_of(&Some(update.id.clone())).clone();
-                view.update(cx, |thread, cx| thread.update(update, cx));
+                let key = Some(update.id.clone());
+                self.follow_work(&key, update.last_work.as_ref(), window, cx);
+                self.view_of(&key).clone().update(cx, |thread, cx| thread.update(update, cx));
             }
+            Update::Files(answer) => self.handle_files(&answer, window, cx),
             Update::Image(request, pixels) => {
                 self.images.update(cx, |images, cx| images.insert(request, pixels, window, cx));
             }
@@ -548,6 +592,7 @@ impl Root {
         cx.subscribe_in(&menu, window, Self::dismiss).detach();
         cx.subscribe_in(&menu, window, |this, _, event, window, cx| match event {
             FilterEvent::Set(filter) => this.set_filter(filter.clone(), window, cx),
+            FilterEvent::AddProject => this.open_add_project(window, cx),
             FilterEvent::Pin { project, is_pinned } => this.pin_project(project, *is_pinned),
         })
         .detach();
@@ -729,7 +774,8 @@ impl Root {
     fn fit_composer(&mut self, cx: &mut Context<Self>) {
         let is_offline = self.offline.as_ref().is_some_and(|offline| offline.is_shown);
         for (key, draft) in self.shown_drafts() {
-            let notice = if is_offline || draft.problem.is_some() { composer::NOTICE } else { 0. };
+            let has_notice = is_offline || draft.problem.is_some() || self.clone_at(key).is_some();
+            let notice = if has_notice { composer::NOTICE } else { 0. };
             let height = self.composer_height(key, cx) + notice;
             self.view_of(key).update(cx, |thread, cx| thread.set_composer(height, cx));
         }
@@ -747,10 +793,12 @@ impl Root {
             let on_press = on_press.clone();
             let dismiss = composer::notice_button("dismiss", "Dismiss")
                 .on_click(move |_, window, cx| on_press(&Press::Dismiss, window, cx));
-            let (title, reason) = (problem.title.into(), problem.reason.clone());
-            return Some(composer::notice(width, Tone::Problem, title, reason, dismiss));
+            let (title, reason) = (problem.title.clone(), problem.reason.clone());
+            return Some(composer::notice(width, (Tone::Problem, Icon::CircleAlert), title, reason, [dismiss]));
         }
-        let offline = self.offline.as_ref().filter(|offline| offline.is_shown)?;
+        let Some(offline) = self.offline.as_ref().filter(|offline| offline.is_shown) else {
+            return self.clone_at(key).map(|clone| self.clone_notice(clone, on_press));
+        };
         let title = match &self.environment {
             Some(environment) => format!("{} is reconnecting", environment.label).into(),
             None => "Connecting to T3 Code".into(),
@@ -758,7 +806,7 @@ impl Root {
         let client = self.client.clone();
         let retry =
             composer::notice_button("reconnect", "Retry now").on_click(move |_, _, _| client.send(Command::Reconnect));
-        Some(composer::notice(width, Tone::Offline, title, offline.reason.clone(), retry))
+        Some(composer::notice(width, (Tone::Warning, Icon::WifiOff), title, offline.reason.clone(), [retry]))
     }
 
     fn open(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
@@ -862,9 +910,13 @@ impl Root {
         let (images, shell, models) = (self.images.clone(), self.shell.clone(), self.models.clone());
         let picker = cx.new(|cx| ProjectPicker::new(images, computer, &shell, &models, current, window, cx));
         cx.subscribe_in(&picker, window, Self::dismiss).detach();
-        cx.subscribe_in(&picker, window, |this, _, Picked(project), window, cx| {
+        cx.subscribe_in(&picker, window, |this, _, picked, window, cx| {
             this.close_overlay(window, cx);
-            this.start_in(project.clone(), window, cx);
+            match picked {
+                Picked::Project(project) => this.start_in(Some(project.clone()), window, cx),
+                Picked::Without => this.start_in(None, window, cx),
+                Picked::Add => this.open_add_project(window, cx),
+            }
         })
         .detach();
         self.show_overlay(Overlay::Projects(picker), cx);
@@ -923,6 +975,7 @@ impl Root {
         let (picker, key) = match self.overlay.clone()? {
             Overlay::Viewer(viewer) => return Some(viewer.into_any_element()),
             Overlay::Projects(picker) => return Some(picker.into_any_element()),
+            Overlay::AddProject(dialog) => return Some(dialog.into_any_element()),
             Overlay::Menu(menu) => return Some(menu.into_any_element()),
             Overlay::Filter(menu) => return Some(menu.into_any_element()),
             Overlay::Confirm(confirm) => return Some(confirm.into_any_element()),
@@ -1071,6 +1124,7 @@ impl Root {
             view.update(cx, |thread, cx| thread.lay_out_again(cx));
         }
         self.lay_out_terminals_again(cx);
+        self.lay_out_files_again(window, cx);
         for draft in self.drafts.values() {
             draft.editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
         }
@@ -1122,7 +1176,7 @@ impl Root {
             files: &draft.files,
             references: &draft.references,
             model,
-            action: if draft.is_blank(cx) { action } else { action.with_text() },
+            action: if draft.is_blank(cx) || self.clone_at(key).is_some() { action } else { action.with_text() },
             is_sending: draft.sending.is_some() || draft.is_eager,
             awaits_drop: if self.is_side_chat(key) { self.side_chat.awaits_drop } else { self.awaits_drop },
             sky: self.sky.as_ref(),
@@ -1176,7 +1230,9 @@ impl Root {
         let place = match self.project() {
             Some(project) if self.models.is_scratch(project) => Place::Scratch,
             Some(project) => Place::Project(project),
-            None if self.shell.projects.is_empty() => Place::Unknown,
+            // The models come after the projects.
+            None if self.shell.projects.is_empty() && !self.models.is_known() => Place::Unknown,
+            None if self.listed.groups.is_empty() => Place::Nowhere { has_scratch: self.models.has_scratch() },
             None => Place::Undecided,
         };
         let project = if let Place::Project(project) = &place { Some(*project) } else { None };

@@ -17,7 +17,7 @@ use crate::{
     root::TogglePin,
     sidebar::{self, Place},
     theme::{fade, theme},
-    ui,
+    ui::{self, Check, checkbox},
 };
 
 const WIDTH: f32 = 288.;
@@ -43,6 +43,7 @@ const PIN: &str = "pin";
 
 pub enum FilterEvent {
     Set(Filter),
+    AddProject,
     /// The project is named by its group's key.
     Pin {
         project: Arc<str>,
@@ -53,7 +54,7 @@ pub enum FilterEvent {
 /// One line of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
-    /// It is there as in T3 Code, but R3 Code can't add projects yet.
+    /// Adds a project that is not there yet.
     Add,
     All,
     Project(Arc<str>),
@@ -170,7 +171,8 @@ impl FilterMenu {
                 return;
             }
             Some(Row::Project(key)) => filter.projects = vec![key.clone()],
-            Some(Row::Add) | None => return,
+            Some(Row::Add) => return cx.emit(FilterEvent::AddProject),
+            None => return,
         }
         cx.emit(FilterEvent::Set(filter));
         cx.emit(DismissEvent);
@@ -647,31 +649,6 @@ fn pin_button(index: usize, is_pinned: bool) -> Stateful<Div> {
                 .invisible()
                 .group_hover(PIN, |style| style.visible()),
         )
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Check {
-    Yes,
-    Some,
-    No,
-}
-
-fn checkbox(check: Check) -> Div {
-    let mark = (check == Check::Yes).then(|| icon(Icon::Check, 12., theme().send_icon));
-    let is_checked = check == Check::Yes;
-    let edge = if is_checked { theme().primary } else { fade(theme().foreground, 0.55) };
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(16.))
-        .rounded(px(theme().round(4.)))
-        .border_1()
-        .border_color(edge)
-        .bg(if is_checked { theme().primary } else { theme().background })
-        .children(mark)
-        .when(check == Check::Some, |field| field.child(div().w(px(8.)).h(px(1.5)).bg(theme().foreground)))
 }
 
 #[cfg(test)]

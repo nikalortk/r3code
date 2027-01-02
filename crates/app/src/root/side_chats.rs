@@ -12,6 +12,7 @@ use r3code_core::{
     edit::{Change, Edit},
     model::{Id, ThreadShell, new_id},
     side_chat::{self, TITLE, obstacle, of_thread, parent_of},
+    terminal::panels::{Page, Side},
     theme::css::Part,
 };
 
@@ -73,7 +74,7 @@ impl Root {
 
     /// The thread whose prompt the user is writing.
     pub(super) fn typing_key(&self) -> Option<Id> {
-        let is_typing = self.side_chat.open.is_some() && self.typing_in_member() == self.side_chat.open.as_ref();
+        let is_typing = self.side_chat.open.is_some() && self.typing_in_side_chat() == self.side_chat.open.as_ref();
         if is_typing { self.side_chat.open.clone() } else { self.open.clone() }
     }
 
@@ -166,7 +167,7 @@ impl Root {
     /// Opens a side chat's tab, and lets the user write there.
     pub(super) fn open_side_chat(&mut self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
         self.panels_mut().show_side_chat(id);
-        self.show_member(id, window, cx);
+        self.show_page(&Page::SideChat(id.clone()), window, cx);
     }
 
     /// Follows the panel to another side chat, or to none.
@@ -198,9 +199,9 @@ impl Root {
 
     /// Takes tabs away. The server drops those side chats in which nothing was ever said.
     pub(super) fn close_side_chats(&mut self, ids: &[Id], window: &mut Window, cx: &mut Context<Self>) {
-        let had_keys = ids.iter().any(|id| self.typing_in_member() == Some(id));
+        let had_keys = ids.iter().any(|id| self.typing_in_side_chat() == Some(id));
         for id in ids {
-            self.panels_mut().close_side_chat(id);
+            self.panels_mut().layout_mut(Side::Panel).close(&Page::SideChat(id.clone()));
             let is_sending = self.drafts.get(&Some(id.clone())).is_some_and(|draft| draft.sending.is_some());
             let is_unused = self.shell.thread(id).is_some_and(|thread| thread.latest_user_message_at.is_none());
             if is_unused && !is_sending {
@@ -216,12 +217,13 @@ impl Root {
 
     /// Drops what belongs to side chats that are gone, and to those of a thread that is gone.
     pub(super) fn forget_side_chats(&mut self, gone: &Id) {
-        let of_gone = self.around_of(gone).into_iter().flat_map(|panels| panels.side_chats().cloned());
+        let of_gone =
+            self.around_of(gone).into_iter().flat_map(|panels| panels.layout(Side::Panel).side_chats().cloned());
         let listed = of_thread(&self.shell, gone).map(|chat| chat.id.clone());
         for chat in of_gone.chain(listed).collect::<Vec<_>>() {
             self.forget_draft(&chat);
         }
-        self.close_tab_everywhere(gone);
+        self.close_tab_everywhere(&Page::SideChat(gone.clone()));
     }
 
     fn forget_draft(&mut self, id: &Id) {
@@ -347,6 +349,6 @@ impl Root {
             .child(ui::cut_off(self.side_chat_name(id)).flex_1().font_weight(FontWeight::MEDIUM))
             .child(add)
             .child(delete)
-            .child(close.on_click(on_click(on_act, Act::Close(id.clone()))))
+            .child(close.on_click(on_click(on_act, Act::Close(Page::SideChat(id.clone())))))
     }
 }

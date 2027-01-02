@@ -26,6 +26,7 @@ use r3code_core::{
 use crate::{
     assets::{Icon, Symbol},
     images::Picture,
+    links::{self, OnLink},
     selectable::Selectable,
     text,
     theme::{Fonts, theme},
@@ -786,6 +787,7 @@ impl CodeLines {
 /// Shows a canvas, and makes its links and scrolling parts work.
 pub struct CanvasElement {
     canvas: Rc<Canvas>,
+    on_link: OnLink,
     on_picture: Option<OnPicture>,
     selectable: Option<Selectable>,
 }
@@ -798,12 +800,17 @@ type OnPicture = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 impl CanvasElement {
     pub fn new(canvas: Rc<Canvas>) -> Self {
-        Self { canvas, on_picture: None, selectable: None }
+        Self { canvas, on_link: Rc::new(links::open), on_picture: None, selectable: None }
     }
 
     /// Lets the user select the text.
     pub fn selectable(self, selectable: Selectable) -> Self {
         Self { selectable: Some(selectable), ..self }
+    }
+
+    /// Does something else with links than usual.
+    pub fn on_link(self, on_link: OnLink) -> Self {
+        Self { on_link, ..self }
     }
 
     /// Pictures can be clicked with this.
@@ -920,7 +927,7 @@ impl Element for CanvasElement {
             });
         }
         // Only a click opens something. When the pointer moves away meanwhile, it selects text.
-        let (canvas, on_picture) = (self.canvas.clone(), self.on_picture.clone());
+        let (canvas, on_link, on_picture) = (self.canvas.clone(), self.on_link.clone(), self.on_picture.clone());
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                 return;
@@ -932,7 +939,9 @@ impl Element for CanvasElement {
                 return;
             }
             match (target, &on_picture) {
-                (Some(Target::Link(link)), _) => canvas.links[link].iter().for_each(|url| cx.open_url(url)),
+                (Some(Target::Link(link)), _) => {
+                    canvas.links[link].iter().for_each(|url| on_link(url, window, cx));
+                }
                 (Some(Target::Picture(source)), Some(open)) => open(&source, window, cx),
                 (Some(Target::Copy(button)), _) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(button.text.to_string()));
