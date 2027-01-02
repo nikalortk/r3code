@@ -32,10 +32,11 @@ const HIGHEST: f32 = 200.;
 const LINE: f32 = text::BODY_LINE;
 
 /// How long the caret shows before it goes away for as long.
-const BLINK: Duration = Duration::from_millis(500);
+pub const BLINK: Duration = Duration::from_millis(500);
 /// It stays after this many changes, which must be an even number. Nothing has to be drawn then.
-const BLINKS: usize = 30;
+pub const BLINKS: usize = 30;
 
+/// Everything that text is written in has this, and with it the keys.
 const CONTEXT: Option<&str> = Some("Prompt");
 
 actions!(prompt, [Copy, Cut, Paste, Undo, Redo, SelectAll, NewLine, Submit, SubmitNote]);
@@ -43,19 +44,19 @@ actions!(prompt, [Copy, Cut, Paste, Undo, Redo, SelectAll, NewLine, Submit, Subm
 /// Moves the caret, and with it the end of the selection.
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = prompt, no_json)]
-struct Move {
-    to: Target,
-    selects: bool,
+pub struct Move {
+    pub to: Target,
+    pub selects: bool,
 }
 
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = prompt, no_json)]
-struct Erase {
-    to: Target,
+pub struct Erase {
+    pub to: Target,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Target {
+pub enum Target {
     Back(Step),
     Forth(Step),
     Up,
@@ -425,6 +426,13 @@ impl Editor {
         self.write(0..self.draft.text().len(), text, window, cx);
     }
 
+    /// Adds something behind everything that is written, with a space before it if it needs one.
+    pub fn append(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+        let (before, end) = (self.draft.text(), self.draft.text().len());
+        let gap = if before.is_empty() || before.ends_with(char::is_whitespace) { "" } else { " " };
+        self.write(end..end, &format!("{gap}{text}"), window, cx);
+    }
+
     /// Begins with another text, as a new field would. What was there before can't come back.
     pub fn start_over(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
         self.draft = Draft::new(text.to_owned());
@@ -560,13 +568,13 @@ impl Editor {
     }
 
     fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_locked && self.draft.undo() {
+        if !self.is_locked && self.draft.undo().is_some() {
             self.changed(window, cx);
         }
     }
 
     fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_locked && self.draft.redo() {
+        if !self.is_locked && self.draft.redo().is_some() {
             self.changed(window, cx);
         }
     }

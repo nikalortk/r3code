@@ -69,6 +69,8 @@ pub enum Exit<'a> {
     Failure {
         tag: String,
         message: String,
+        /// What kind of failure it was, if the server has names for them.
+        kind: Option<String>,
     },
     Interrupted,
 }
@@ -93,7 +95,8 @@ pub fn decode_exit(exit: &RawValue) -> Exit<'_> {
         defect: serde_json::Value,
     }
     let Ok(raw) = serde_json::from_str::<Raw>(exit.get()) else {
-        return Exit::Failure { tag: "Unreadable".into(), message: "The server's answer was not understood".into() };
+        let message = "The server's answer was not understood".into();
+        return Exit::Failure { tag: "Unreadable".into(), message, kind: None };
     };
     if raw.tag == "Success" {
         return Exit::Success(raw.value.map(RawValue::get));
@@ -114,6 +117,7 @@ pub fn decode_exit(exit: &RawValue) -> Exit<'_> {
             .or_else(|| detail.as_str())
             .unwrap_or("The request failed")
             .to_owned(),
+        kind: field("failure").map(str::to_owned),
     }
 }
 
@@ -151,13 +155,22 @@ mod tests {
     #[test]
     fn reads_failures() {
         let raw = |text: &str| RawValue::from_string(text.into()).unwrap();
+        let failure = |tag: &str, message: &str, kind: Option<&str>| Exit::Failure {
+            tag: tag.into(),
+            message: message.into(),
+            kind: kind.map(Into::into),
+        };
         let failed = raw(
             r#"{"_tag":"Failure","cause":[{"_tag":"Fail","error":{"_tag":"NotFound","message":"No such thread"}}]}"#,
         );
-        assert_eq!(decode_exit(&failed), Exit::Failure { tag: "NotFound".into(), message: "No such thread".into() });
+        assert_eq!(decode_exit(&failed), failure("NotFound", "No such thread", None));
+        let failed = raw(
+            r#"{"_tag":"Failure","cause":[{"_tag":"Fail","error":{"_tag":"E","failure":"binary_file","message":"No"}}]}"#,
+        );
+        assert_eq!(decode_exit(&failed), failure("E", "No", Some("binary_file")));
         let interrupted = raw(r#"{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":3}]}"#);
         assert_eq!(decode_exit(&interrupted), Exit::Interrupted);
         let defect = raw(r#"{"_tag":"Failure","cause":[{"_tag":"Die","defect":"boom"}]}"#);
-        assert_eq!(decode_exit(&defect), Exit::Failure { tag: "Die".into(), message: "boom".into() });
+        assert_eq!(decode_exit(&defect), failure("Die", "boom", None));
     }
 }

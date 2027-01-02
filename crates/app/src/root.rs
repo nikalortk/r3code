@@ -1,8 +1,10 @@
 //! The window: the sidebar and either a thread or the page that starts one.
 
 mod drafts;
+mod files;
 mod panels;
 mod projects;
+mod pull_requests;
 mod resize;
 mod threads;
 
@@ -18,6 +20,7 @@ use r3code_core::{
     add_project::{Cloning, Setup, Sites},
     client::{Changes, Checkout, Client, Command, Connection, Update, Updates},
     edit::Change,
+    file_link::FileRef,
     groups::{Filter, Listed, Source},
     history::{Direction, History},
     model::{Environment, Id, ModelSelection, Project, ThreadShell, new_id},
@@ -82,6 +85,7 @@ actions!(
         MaximizePanel,
         OfferSurfaces,
         CloseTab,
+        SearchFiles,
         ToggleUsage,
     ]
 );
@@ -115,15 +119,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(usage, ToggleUsage, None),
     ]);
     #[cfg(target_os = "macos")]
-    let [drawer, panel, maximize, offer, close] = ["cmd-j", "cmd-alt-b", "cmd-alt-e", "cmd-t", "cmd-w"];
+    let [drawer, panel, maximize, offer, close, files] = ["cmd-j", "cmd-alt-b", "cmd-alt-e", "cmd-t", "cmd-w", "cmd-p"];
     #[cfg(not(target_os = "macos"))]
-    let [drawer, panel, maximize, offer, close] = ["ctrl-j", "ctrl-alt-b", "ctrl-alt-e", "ctrl-t", "ctrl-w"];
+    let [drawer, panel, maximize, offer, close, files] =
+        ["ctrl-j", "ctrl-alt-b", "ctrl-alt-e", "ctrl-t", "ctrl-w", "ctrl-p"];
     cx.bind_keys([
         KeyBinding::new(drawer, ToggleDrawer, None),
         KeyBinding::new(panel, TogglePanel, None),
         KeyBinding::new(maximize, MaximizePanel, None),
         KeyBinding::new(offer, OfferSurfaces, None),
         KeyBinding::new(close, CloseTab, None),
+        KeyBinding::new(files, SearchFiles, None),
     ]);
 }
 
@@ -286,7 +292,11 @@ impl Root {
         })
         .detach();
         cx.subscribe_in(&thread, window, |this, _, MenuRequest { at, url }, window, cx| {
-            let links = url.iter().flat_map(|url| [Choice::OpenLink(url.clone()), Choice::CopyLink(url.clone())]);
+            let links = url.iter().flat_map(|url| {
+                let is_file = FileRef::in_link(url).is_some();
+                let open = if is_file { Choice::OpenFile(url.clone()) } else { Choice::OpenLink(url.clone()) };
+                [open, Choice::CopyLink(url.clone())]
+            });
             let links = links.map(|choice| Item::new(choice, true)).collect();
             let has_selection = this.thread.read(cx).has_selection();
             let groups = vec![links, vec![Item::new(Choice::Copy, has_selection), Item::new(Choice::SelectAll, true)]];
@@ -303,6 +313,11 @@ impl Root {
             }
             this.sidebar.update(cx, |sidebar, cx| sidebar.visit(window, cx));
             this.follow_shell(cx);
+            if window.is_window_active() {
+                this.refresh_files(window, cx);
+            } else {
+                this.save_files(cx);
+            }
         })
         .detach();
         cx.observe_window_bounds(window, |this, window, cx| this.arrange(window, cx)).detach();
@@ -370,6 +385,8 @@ impl Root {
             _drawing: Task::ready(()),
             look,
         };
+        Self::follow_links(window, cx);
+        Self::save_before_the_end(window, cx);
         root.show(open, window, cx);
         root.fit_column(window, cx);
         // The server is often faster than the window. Its answers show in the first frame then.
@@ -451,7 +468,11 @@ impl Root {
             }
             Update::Answered(ask, answer) => self.answered(&ask, answer, window, cx),
             Update::Clones(clones) => self.set_clones(clones, cx),
-            Update::Thread(update) => self.thread.update(cx, |thread, cx| thread.update(update, cx)),
+            Update::Thread(update) => {
+                self.follow_work(update.last_work.as_ref(), window, cx);
+                self.thread.update(cx, |thread, cx| thread.update(update, cx));
+            }
+            Update::Files(answer) => self.handle_files(&answer, window, cx),
             Update::Image(request, pixels) => {
                 self.images.update(cx, |images, cx| images.insert(request, pixels, window, cx));
             }
@@ -919,6 +940,7 @@ impl Root {
     fn choose_in_thread(&mut self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>) {
         match choice {
             Choice::OpenLink(url) => cx.open_url(url),
+            Choice::OpenFile(url) => self.follow_link(url, None, window, cx),
             Choice::CopyLink(url) => cx.write_to_clipboard(ClipboardItem::new_string(url.to_string())),
             Choice::Copy => self.thread.update(cx, |thread, cx| thread.copy(window, cx)),
             Choice::SelectAll => self.thread.update(cx, |thread, cx| thread.select_all(cx)),
@@ -1075,6 +1097,7 @@ impl Root {
         for view in self.pull_request_views() {
             view.update(cx, |view, cx| view.lay_out_again(window, cx));
         }
+        self.lay_out_files_again(window, cx);
         for draft in self.drafts.values() {
             draft.editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
         }

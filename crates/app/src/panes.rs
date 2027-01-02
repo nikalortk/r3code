@@ -8,12 +8,11 @@ use gpui::{
 };
 use r3code_core::{
     model::Id,
-    pull_request::Reference,
-    terminal::panels::{Group, Layout, Side, Split},
+    terminal::panels::{Group, Layout, Page, Side, Split},
 };
 
 use crate::{
-    assets::{Icon, icon},
+    assets::{Icon, Symbol, icon, symbol},
     right_panel::Surface,
     root::kept,
     terminal::TerminalView,
@@ -27,13 +26,6 @@ const BUTTON_ROW: f32 = 22.;
 const TAB: f32 = 24.;
 const TAB_ICON: f32 = 12.;
 
-/// Something that has a tab in the panel.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Tab {
-    Terminal(Id),
-    PullRequest(Arc<Reference>),
-}
-
 /// What the user does with the drawer and the panel.
 #[derive(Clone, Debug)]
 pub enum Act {
@@ -43,17 +35,32 @@ pub enum Act {
     Maximize,
     Split(Side, Split),
     Add(Side),
-    Close(Id),
-    Show(Id),
-    ShowPullRequest(Arc<Reference>),
-    ClosePullRequest(Arc<Reference>),
+    Close(Page),
+    Show(Page),
+    /// Keeps the tab of a file when the next one opens.
+    Keep(Arc<str>),
     /// Offers what the panel could show, at this place in the window.
     Offer(Point<Pixels>),
     /// Asks for the menu of a tab.
-    TabMenu(Tab, Point<Pixels>),
+    TabMenu(Page, Point<Pixels>),
     /// The pointer is on one of the things that the panel could show, or on none.
     PointAt(Option<Surface>),
     Open(Surface),
+    File(FileAct),
+}
+
+/// What the bar above a file does.
+#[derive(Clone, Debug)]
+pub enum FileAct {
+    /// Shows a folder among the others.
+    Folder(Arc<str>),
+    /// Breaks long lines, or no longer does.
+    Wrap,
+    /// Changes between the text and what it is meant to look like.
+    Render,
+    Copy,
+    /// Opens the list of files next to it, or closes it.
+    Explorer,
 }
 
 pub type OnAct = Rc<dyn Fn(&Act, &mut Window, &mut App)>;
@@ -105,7 +112,7 @@ impl Panes<'_> {
     fn group(&self, group: &Group) -> Div {
         let is_stacked = group.split == Split::Stacked;
         let panes = group.terminals.iter().enumerate().map(|(index, terminal)| {
-            let is_active = self.layout.active() == Some(terminal);
+            let is_active = self.layout.active_terminal() == Some(terminal);
             div()
                 .flex_1()
                 .min_w_0()
@@ -127,8 +134,8 @@ impl Panes<'_> {
             ("split-down", Icon::SquareSplitVertical, split(Split::Stacked), can_split),
             ("new-terminal", Icon::Plus, Act::Add(self.side), true),
         ];
-        if let Some(active) = self.layout.active() {
-            buttons.push(("close-terminal", Icon::Trash, Act::Close(active.clone()), true));
+        if let Some(active) = self.layout.active_terminal() {
+            buttons.push(("close-terminal", Icon::Trash, Act::Close(Page::Terminal(active.clone())), true));
         }
         if self.side == Side::Drawer {
             buttons.push(("hide-terminals", Icon::X, Act::Toggle(Side::Drawer), true));
@@ -195,9 +202,8 @@ impl Panes<'_> {
     }
 
     fn list(&self) -> impl IntoElement {
-        let groups = self.layout.groups();
-        let is_grouped = groups.iter().any(|group| group.terminals.len() > 1);
-        let groups = groups.iter().map(|group| {
+        let is_grouped = self.layout.groups().any(|group| group.terminals.len() > 1);
+        let groups = self.layout.groups().map(|group| {
             let header = is_grouped.then(|| group_header(group));
             let tabs = group.terminals.iter().map(|terminal| self.tab(terminal));
             div().flex().flex_col().flex_none().children(header).children(tabs)
@@ -215,12 +221,13 @@ impl Panes<'_> {
     }
 
     fn tab(&self, terminal: &Id) -> Stateful<Div> {
-        let is_active = self.layout.active() == Some(terminal);
-        let face = (Icon::SquareTerminal, None, (self.name)(terminal));
-        tab(("terminal", terminal), face, is_active, Act::Close(terminal.clone()), self.on_act)
+        let is_active = self.layout.active_terminal() == Some(terminal);
+        let page = Page::Terminal(terminal.clone());
+        let label = Label { symbol: Symbol::Icon(Icon::SquareTerminal), color: None, name: (self.name)(terminal) };
+        tab(format!("terminal-{terminal}").into(), label, is_active, Act::Close(page.clone()), self.on_act)
             .gap(px(4.))
             .hover(|style| style.bg(fade(theme().accent, if is_active { 1. } else { 0.7 })))
-            .on_click(on_click(self.on_act, Act::Show(terminal.clone())))
+            .on_click(on_click(self.on_act, Act::Show(page)))
     }
 }
 
@@ -244,18 +251,19 @@ fn group_header(group: &Group) -> Div {
         .child(SharedString::from(group.terminals.len().to_string()))
 }
 
-/// The name of what is open. Under the pointer, its icon becomes a button that closes it. An icon
-/// without a colour of its own has that of the name.
-pub fn tab(
-    (place, id): (&'static str, &str),
-    (face, face_color, name): (Icon, Option<Hsla>, SharedString),
-    is_active: bool,
-    close: Act,
-    on_act: &OnAct,
-) -> Stateful<Div> {
-    let group = SharedString::from(format!("{place}-{id}"));
+/// What a tab says.
+pub struct Label {
+    pub symbol: Symbol,
+    /// Of the symbol, unless it is that of the text.
+    pub color: Option<Hsla>,
+    pub name: SharedString,
+}
+
+/// A tab's name. Under the pointer, its icon becomes a button that closes it. `group` is a name
+/// that no other tab has.
+pub fn tab(group: SharedString, label: Label, is_active: bool, close: Act, on_act: &OnAct) -> Stateful<Div> {
     let color = if is_active { theme().foreground } else { theme().muted };
-    let symbol = |symbol, color: Hsla| icon(symbol, TAB_ICON, color);
+    let picture = symbol(label.symbol, TAB_ICON, label.color.unwrap_or(color));
     let button = div()
         .id("close")
         .relative()
@@ -266,11 +274,7 @@ pub fn tab(
         .size(px(16.))
         .rounded(px(theme().round(4.)))
         .hover(|style| style.bg(theme().accent))
-        .child(
-            div()
-                .group_hover(group.clone(), |style| style.invisible())
-                .child(symbol(face, face_color.unwrap_or(color))),
-        )
+        .child(div().group_hover(group.clone(), |style| style.invisible()).child(picture))
         .child(
             div()
                 .absolute()
@@ -280,7 +284,7 @@ pub fn tab(
                 .justify_center()
                 .invisible()
                 .group_hover(group.clone(), |style| style.visible())
-                .child(symbol(Icon::X, color)),
+                .child(icon(Icon::X, TAB_ICON, color)),
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click(on_act, close));
@@ -299,5 +303,5 @@ pub fn tab(
         .text_color(color)
         .when(is_active, |tab| tab.bg(theme().accent))
         .child(button)
-        .child(ui::cut_off(name))
+        .child(ui::cut_off(label.name))
 }

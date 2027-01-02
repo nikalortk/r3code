@@ -23,6 +23,7 @@ use crate::{
     add_project::{Answer, Ask, Cloning, Setup},
     attachment::{File, Kind},
     edit::Edit,
+    files::{self, Listing},
     model::{Environment, Id, TurnItem, new_id},
     models::Models,
     prompt::{Prompt, Uploaded},
@@ -102,6 +103,10 @@ pub enum Command {
     /// Finds threads by their messages. Only the last search is answered.
     Search(Option<Arc<MessageQuery>>),
     Terminal(terminal::Key, TerminalCommand),
+    /// Asks for files. Of searches, only the last one is answered.
+    Files(files::Request),
+    /// No longer wants the answer to the last search for files.
+    EndFileSearch,
     /// Reads what the agents cost and how many tokens they used. `fresh` reads all their records
     /// again, instead of what the server read a little earlier.
     LoadUsage {
@@ -192,6 +197,7 @@ pub enum Update {
     Terminals(Arc<[Summary]>),
     /// Something happened in a terminal that is open.
     Terminal(terminal::Key, TerminalEvent),
+    Files(files::Answer),
     /// Why a terminal could not be closed.
     NotClosed(String),
     PullRequest {
@@ -251,6 +257,8 @@ pub struct ThreadUpdate {
     pub timeline: Arc<Timeline>,
     /// Whether older turns can be loaded.
     pub has_history: bool,
+    /// Another one means that files may have changed.
+    pub last_work: Option<(Id, usize)>,
 }
 
 pub fn run(options: &Options, commands: UnboundedReceiver<Command>, updates: UnboundedSender<Update>) {
@@ -424,6 +432,7 @@ enum Call {
     Terminals,
     Terminal(terminal::Key, Next),
     CloseTerminal(terminal::Key),
+    Files(files::Request),
     Usage {
         window: Arc<usage::Window>,
         stage: Stage,
@@ -627,6 +636,8 @@ impl State {
                 }
             }
             Command::Terminal(key, command) => self.terminal(key, command),
+            Command::Files(request) => self.files(request),
+            Command::EndFileSearch => self.end_file_search(),
             Command::LoadUsage { window, fresh } => {
                 self.wanted.retain(|call| !matches!(call, Call::Usage { .. }));
                 let stage = if fresh { Stage::Read } else { Stage::Provisional };
@@ -642,6 +653,26 @@ impl State {
             }
             Command::ChangePullRequest(change) => self.call(Call::ChangePullRequest(change)),
             Command::Reconnect => {}
+        }
+    }
+
+    fn files(&mut self, request: files::Request) {
+        if let files::Request::Find { .. } = request {
+            self.end_file_search();
+        }
+        let call = Call::Files(request);
+        if !matches!(call, Call::Files(files::Request::Write(_))) && self.wanted.remove(&call) {
+            // Something may have changed since the server began with it.
+            self.cancel(&call);
+        }
+        self.want(call);
+    }
+
+    fn end_file_search(&mut self) {
+        let is_search = |call: &Call| matches!(call, Call::Files(files::Request::Find { .. }));
+        let before = self.wanted.extract_if(is_search).collect::<Vec<_>>();
+        for call in before {
+            self.cancel(&call);
         }
     }
 
@@ -947,6 +978,10 @@ impl State {
                 };
                 let Some(message) = message else { return };
                 message
+            }
+            Call::Files(files) => {
+                let (tag, payload) = files.encode();
+                request(&id, tag, payload)
             }
             Call::CloseTerminal(terminal) => request(&id, "terminal.close", close_request(terminal)),
             Call::Search(query) => {
@@ -1301,6 +1336,10 @@ impl State {
                 let matches = found.map(|found| found.matches).ok_or(reason);
                 _ = self.updates.send(Update::Found { query, matches });
             }
+            Call::Files(files) => {
+                self.wanted.remove(&Call::Files(files.clone()));
+                _ = self.updates.send(Update::Files(files_answer(files, exit, value, reason)));
+            }
             Call::Usage { window, stage, fresh } => {
                 if !self.wanted.remove(&Call::Usage { window: window.clone(), stage, fresh }) {
                     // The user wanted another window since.
@@ -1517,6 +1556,7 @@ impl State {
                 id: open.clone(),
                 timeline: Arc::new(timeline),
                 has_history: loaded.thread.history_cursor().is_some(),
+                last_work: loaded.thread.last_work(),
             }));
         }
     }
@@ -1524,6 +1564,28 @@ impl State {
 
 fn request(id: &str, tag: &str, payload: impl Serialize) -> String {
     ClientMessage::Request { id, tag, payload, headers: [] }.encode()
+}
+
+/// `value` and `reason` are what [`State::ended`] made of `exit`.
+fn files_answer(request: files::Request, exit: &Exit, value: Option<&str>, reason: String) -> files::Answer {
+    let list = || value.and_then(|value| serde_json::from_str::<Listing>(value).ok());
+    let kind = match exit {
+        Exit::Failure { kind, .. } => kind.as_deref(),
+        _ => None,
+    };
+    let problem = |reason| files::Problem::new(kind, reason);
+    match request {
+        files::Request::List { root, folder } => files::Answer::Listed { root, folder, listing: list().ok_or(reason) },
+        files::Request::Find { root, query } => files::Answer::Found { root, query, listing: list().ok_or(reason) },
+        files::Request::Read { root, path } => {
+            let file = value.and_then(|value| serde_json::from_str(value).ok());
+            files::Answer::Read { root, path, file: file.ok_or_else(|| problem(reason)) }
+        }
+        files::Request::Write(write) => {
+            let result = if matches!(exit, Exit::Success(_)) { Ok(()) } else { Err(problem(reason)) };
+            files::Answer::Written { write, result }
+        }
+    }
 }
 
 fn retry_after(attempts: u32) -> Duration {
@@ -1871,6 +1933,53 @@ mod tests {
                 _ => None,
             })
             .last()
+    }
+
+    /// The answers about files since the last call.
+    fn answers(updates: &mut UnboundedReceiver<Update>) -> Vec<files::Answer> {
+        let answer = |update| match update {
+            Update::Files(answer) => Some(answer),
+            _ => None,
+        };
+        std::iter::from_fn(|| updates.try_recv().ok()).filter_map(answer).collect()
+    }
+
+    #[test]
+    fn files_are_read_anew_and_found_once() {
+        use files::{Answer, Problem, Request};
+        let (mut state, mut updates) = state();
+        connect(&mut state);
+        sent(&mut state);
+        let read = Request::Read { root: "/p".into(), path: "a.rs".into() };
+        state.command(Command::Files(read.clone()));
+        let first = sent(&mut state).pop().unwrap();
+        state.command(Command::Files(read));
+        let messages = sent(&mut state);
+        assert_eq!(messages[0], json!({ "_tag": "Interrupt", "requestId": first["id"] }));
+        let file = json!({ "relativePath": "a.rs", "contents": "x", "byteLength": 1, "truncated": false });
+        state.receive(&success(&messages[1], &file)).unwrap();
+        let read = answers(&mut updates);
+        assert!(matches!(&read[..], [Answer::Read { file: Ok(file), .. }] if &*file.text == "x"), "{read:?}");
+
+        for query in ["a", "ab"] {
+            state.command(Command::Files(Request::Find { root: "/p".into(), query: query.into() }));
+        }
+        let messages = sent(&mut state);
+        assert_eq!((messages.len(), &messages[1]["_tag"]), (3, &"Interrupt".into()));
+        let entries = json!({ "entries": [{ "path": "ab", "kind": "file" }], "truncated": false });
+        state.receive(&success(&messages[2], &entries)).unwrap();
+        let found = answers(&mut updates);
+        assert!(matches!(&found[..], [Answer::Found { query, listing: Ok(_), .. }] if &**query == "ab"), "{found:?}");
+
+        let write = files::Write { root: "/p".into(), path: "a.rs".into(), text: "y".into(), replaces: None };
+        state.command(Command::Files(Request::Write(write.into())));
+        let request = sent(&mut state).pop().unwrap();
+        let error = json!({ "_tag": "ProjectWriteFileError", "failure": "changed_on_disk", "message": "No" });
+        let exit = json!({ "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": error }] });
+        state.receive(&json!({ "_tag": "Exit", "requestId": request["id"], "exit": exit }).to_string()).unwrap();
+        let written = answers(&mut updates);
+        assert!(matches!(&written[..], [Answer::Written { result: Err(Problem::Changed), .. }]), "{written:?}");
+        assert!(state.wanted.is_empty());
     }
 
     #[test]

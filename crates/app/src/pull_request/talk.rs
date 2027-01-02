@@ -96,7 +96,7 @@ impl PullRequestView {
         let fonts = Fonts::get(cx).clone();
         let space = space((MAX_IMAGE, MAX_IMAGE), Fit::Contain, window);
         let folder = self.folder.clone();
-        let mut images = |source: &str| match &folder {
+        let mut images = |source: &str, _: (f32, f32)| match &folder {
             Some(cwd) if is_github_media(source) => {
                 let asset = Asset::GithubMedia { cwd: cwd.clone(), url: source.into() };
                 self.images.update(cx, |images, _| images.get(ImageRequest { asset, space }))

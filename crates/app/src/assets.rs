@@ -80,6 +80,7 @@ icons! {
     FolderCode = "folder-code",
     FolderGit = "folder-git-2",
     FolderPlus = "folder-plus",
+    FolderTree = "folder-tree",
     Gauge = "gauge",
     Gift = "gift",
     GitBranch = "git-branch",

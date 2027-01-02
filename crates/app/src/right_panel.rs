@@ -1,22 +1,22 @@
 //! The panel next to a thread: a bar with a tab for everything that is open, and below it the
 //! open tab, or else a list of what there could be.
 
-use std::sync::Arc;
-
 use gpui::{
     AnyElement, Div, Entity, FontWeight, Hsla, InteractiveElement, MouseButton, MouseDownEvent, ParentElement,
     SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
+    files::name_of,
     model::Id,
-    pull_request::{Reference, Target},
-    terminal::panels::{Layout, Side},
+    pull_request::Reference,
+    terminal::panels::{Layout, Page, Side, Tab},
 };
 
 use crate::{
-    assets::{Icon, icon},
+    assets::{Icon, Symbol, icon},
+    files::file_icon,
     header::{self, Toggles},
-    panes::{Act, OnAct, Panes, Tab, on_click, tab},
+    panes::{Act, Label, OnAct, Panes, on_click, tab},
     terminal::TerminalView,
     theme::{fade, theme},
     ui,
@@ -98,7 +98,7 @@ impl Surface {
     /// Whether R3 Code can show it already. A pull request also has to be there.
     pub fn is_ready(self, has_pull_request: bool) -> bool {
         match self {
-            Self::Terminal => true,
+            Self::Terminal | Self::Files => true,
             Self::PullRequest => has_pull_request,
             _ => false,
         }
@@ -128,13 +128,6 @@ pub struct Panel<'a> {
     pub layout: &'a Layout,
     pub view: &'a dyn Fn(&Id) -> Option<Entity<TerminalView>>,
     pub name: &'a dyn Fn(&Id) -> SharedString,
-    pub pull_requests: &'a [Target],
-    /// The pull request that shows instead of the terminals, with its page.
-    pub pull_request: Option<(&'a Arc<Reference>, AnyElement)>,
-    /// The icon and the colour that a pull request has in its state.
-    pub look: &'a dyn Fn(&Reference) -> (Icon, Hsla),
-    /// Whether the thread has a pull request that could be opened.
-    pub has_pull_request: bool,
     /// Where the bar's content begins.
     pub left: f32,
     /// The buttons that open the drawer and the panel.
@@ -143,22 +136,30 @@ pub struct Panel<'a> {
     pub is_maximized: Option<bool>,
     /// What Enter opens from the list.
     pub chosen: Option<Surface>,
+    /// The open file with the explorer next to it, if that is what shows.
+    pub files: Option<Div>,
+    /// The page of the pull request that shows.
+    pub pull_request: Option<AnyElement>,
+    /// The icon and the colour that a pull request has in its state.
+    pub look: &'a dyn Fn(&Reference) -> (Icon, Hsla),
+    /// Whether the thread has a pull request that could be opened.
+    pub has_pull_request: bool,
     pub on_act: &'a OnAct,
 }
 
 impl Panel<'_> {
     pub fn show(mut self) -> Div {
-        let bar = self.bar();
-        let frame = div().flex_1().min_h_0();
-        let content = if let Some((_, page)) = self.pull_request.take() {
-            frame.child(page)
+        let content = if let Some(files) = self.files.take() {
+            files.flex_1().min_h_0()
+        } else if let Some(page) = self.pull_request.take() {
+            div().flex_1().min_h_0().child(page)
         } else if self.layout.is_empty() {
             self.list()
         } else {
             let Self { layout, view, name, on_act, .. } = self;
-            frame.child(Panes { side: Side::Panel, layout, view, name, on_act }.show())
+            div().flex_1().min_h_0().child(Panes { side: Side::Panel, layout, view, name, on_act }.show())
         };
-        div().flex().flex_col().size_full().bg(theme().background).child(bar).child(content)
+        div().flex().flex_col().size_full().bg(theme().background).child(self.bar()).child(content)
     }
 
     fn bar(&self) -> Div {
@@ -174,8 +175,7 @@ impl Panel<'_> {
             .min_w_0()
             .gap(px(4.))
             .overflow_x_scroll()
-            .children(self.layout.groups().iter().filter_map(|group| self.tab(group.terminals.as_slice())))
-            .children(self.pull_requests.iter().map(|target| self.pull_request_tab(&target.reference)));
+            .children(self.layout.tabs().iter().filter_map(|tab| self.tab(tab)));
         let maximize = self.is_maximized.map(|is_maximized| {
             let symbol = if is_maximized { Icon::Minimize } else { Icon::Maximize };
             header::button("maximize", symbol).on_click(on_click(self.on_act, Act::Maximize))
@@ -205,42 +205,58 @@ impl Panel<'_> {
     }
 
     /// Terminals next to each other share a tab, which has the name of the one that is used.
-    fn tab(&self, terminals: &[Id]) -> Option<Stateful<Div>> {
-        let active = self.layout.active().filter(|_| self.pull_request.is_none());
-        let shown = terminals.iter().find(|terminal| Some(*terminal) == active);
-        let terminal = shown.or(terminals.first())?.clone();
-        let face = (Icon::SquareTerminal, None, (self.name)(&terminal));
-        let [show, close] = [Act::Show, Act::Close].map(|act| act(terminal.clone()));
-        let tab = tab(("surface", &terminal), face, shown.is_some(), close.clone(), self.on_act);
-        Some(self.live(tab, show, close, Tab::Terminal(terminal)))
-    }
-
-    fn pull_request_tab(&self, reference: &Arc<Reference>) -> Stateful<Div> {
-        let is_active = self.pull_request.as_ref().is_some_and(|(shown, _)| *shown == reference);
-        let (symbol, color) = (self.look)(reference);
-        let face = (symbol, Some(color), format!("#{}", reference.number).into());
-        let id = format!("{}-{}", reference.repository, reference.number);
-        let [show, close] = [Act::ShowPullRequest, Act::ClosePullRequest].map(|act| act(reference.clone()));
-        let tab = tab(("pull-request", &id), face, is_active, close.clone(), self.on_act);
-        self.live(tab, show, close, Tab::PullRequest(reference.clone()))
-    }
-
-    /// Lets the pointer do with a tab what it does with tabs elsewhere.
-    fn live(&self, tab: Stateful<Div>, show: Act, close: Act, of: Tab) -> Stateful<Div> {
-        let press = |act: Box<dyn Fn(&MouseDownEvent) -> Act>| {
-            let on_act = self.on_act.clone();
-            move |event: &MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
-                cx.stop_propagation();
-                on_act(&act(event), window, cx);
+    fn tab(&self, shown: &Tab) -> Option<Stateful<Div>> {
+        let active = self.layout.active();
+        let used = shown.pages().into_iter().find(|page| Some(page) == active);
+        let is_active = used.is_some();
+        let page = used.or(shown.first())?;
+        let (id, label) = match &page {
+            Page::Terminal(terminal) => {
+                let symbol = Symbol::Icon(Icon::SquareTerminal);
+                (format!("surface-{terminal}"), Label { symbol, color: None, name: (self.name)(terminal) })
+            }
+            Page::Explorer => {
+                let symbol = Symbol::Icon(Surface::Files.icon());
+                ("surface-files".into(), Label { symbol, color: None, name: Surface::Files.label().into() })
+            }
+            Page::File(path) => {
+                let (symbol, color) = file_icon(path);
+                let name = SharedString::new(name_of(path));
+                (format!("file-{path}"), Label { symbol, color: Some(color), name })
+            }
+            Page::PullRequest(reference) => {
+                let (symbol, color) = (self.look)(reference);
+                let name = format!("#{}", reference.number).into();
+                let id = format!("pull-request-{}-{}", reference.repository, reference.number);
+                (id, Label { symbol: Symbol::Icon(symbol), color: Some(color), name })
             }
         };
-        tab.gap(px(2.))
+        let press = |act: fn(Page, &MouseDownEvent) -> Act| {
+            let (on_act, page) = (self.on_act.clone(), page.clone());
+            move |event: &MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
+                cx.stop_propagation();
+                on_act(&act(page.clone(), event), window, cx);
+            }
+        };
+        // One that the next file takes the place of is written like this.
+        let is_preview = matches!(shown, Tab::File { is_kept: false, .. });
+        let (on_act, clicked) = (self.on_act.clone(), page.clone());
+        let tab = tab(id.into(), label, is_active, Act::Close(page.clone()), self.on_act)
+            .when(is_preview, |tab| tab.italic())
+            .gap(px(2.))
             .max_w(px(WIDEST_TAB))
             .hover(|style| style.bg(theme().accent))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, press(Box::new(move |_| close.clone())))
-            .on_mouse_down(MouseButton::Right, press(Box::new(move |event| Act::TabMenu(of.clone(), event.position))))
-            .on_click(on_click(self.on_act, show))
+            .on_mouse_down(MouseButton::Middle, press(|page, _| Act::Close(page)))
+            .on_mouse_down(MouseButton::Right, press(|page, event| Act::TabMenu(page, event.position)))
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                match &clicked {
+                    Page::File(path) if event.click_count() > 1 => on_act(&Act::Keep(path.clone()), window, cx),
+                    _ => on_act(&Act::Show(clicked.clone()), window, cx),
+                }
+            });
+        Some(tab)
     }
 
     /// What the panel could show.
@@ -318,14 +334,14 @@ mod tests {
     #[test]
     fn keys_only_open_what_works() {
         assert_eq!(Surface::of_key("t"), Some(Surface::Terminal));
-        assert_eq!(Surface::of_key("P"), Some(Surface::PullRequest));
+        assert_eq!(Surface::of_key("F"), Some(Surface::Files));
         assert!(!Surface::Browser.is_ready(true));
         assert!(!Surface::PullRequest.is_ready(false), "the thread has none");
-        let next = |from, is_forward| Surface::next(from, is_forward, false);
-        assert_eq!([next(None, true), next(None, false)], [Some(Surface::Terminal); 2]);
-        assert_eq!(next(Some(Surface::Terminal), true), Some(Surface::Terminal));
-        assert_eq!(Surface::next(Some(Surface::Terminal), true, true), Some(Surface::PullRequest));
-        assert_eq!(Surface::next(None, false, true), Some(Surface::PullRequest));
+        let ends = |has| [Surface::next(None, true, has), Surface::next(None, false, has)];
+        assert_eq!(ends(false), [Some(Surface::Terminal), Some(Surface::Files)]);
+        assert_eq!(ends(true), [Some(Surface::Terminal), Some(Surface::PullRequest)]);
+        assert_eq!(Surface::next(Some(Surface::Terminal), true, false), Some(Surface::Files));
+        assert_eq!(Surface::next(Some(Surface::Files), true, false), Some(Surface::Terminal));
     }
 
     #[test]
