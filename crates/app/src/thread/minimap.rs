@@ -10,10 +10,7 @@ use gpui::{
 use r3code_core::timeline::Kind;
 
 use super::{FADE, ThreadView};
-use crate::{
-    header,
-    theme::{fade, theme},
-};
+use crate::theme::{fade, theme};
 
 /// Threads with fewer prompts need no map.
 const FEWEST: usize = 2;
@@ -71,8 +68,8 @@ impl ThreadView {
         }
         let window_height = f32::from(window.viewport_size().height);
         let rail = Rail::new(self.prompts.len(), window_height);
-        // In the middle of the window, though this view starts below the header.
-        let top = (window_height - rail.height) / 2. - header::HEIGHT;
+        // In the middle of the window, though this view starts further down.
+        let top = (window_height - rail.height) / 2. - self.top;
         let pointed = self.pointed.filter(|prompt| *prompt < rail.prompts);
         let area = div()
             .id("minimap")
@@ -83,7 +80,7 @@ impl ThreadView {
             .h(px(rail.height + 2. * REACH))
             .cursor_pointer()
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                let offset = f32::from(event.position.y) - header::HEIGHT - top;
+                let offset = f32::from(event.position.y) - this.top - top;
                 this.point_at(Some(rail.prompt_at(offset)), cx);
             }))
             .on_hover(cx.listener(|this, is_inside, _, cx| {

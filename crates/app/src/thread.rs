@@ -85,6 +85,8 @@ pub struct ThreadView {
     prompts: Rc<[usize]>,
     /// The prompt whose mark the pointer is on.
     pointed: Option<usize>,
+    /// The title of the thread that this one is a side chat of.
+    origin: Option<SharedString>,
     /// What the line below the last row says.
     rest: Option<Rest>,
     open: Open,
@@ -108,6 +110,8 @@ pub struct ThreadView {
     pointed_step: Option<usize>,
     /// Whether there is much more below what shows.
     is_away: bool,
+    /// How far below the window's upper edge the view begins.
+    top: f32,
     /// The column's distance from the left edge.
     left: f32,
     /// The column's width.
@@ -123,7 +127,7 @@ pub struct ThreadView {
 }
 
 impl ThreadView {
-    pub fn new(client: Client, images: Entity<Images>, cx: &mut Context<Self>) -> Self {
+    pub fn new(client: Client, images: Entity<Images>, top: f32, cx: &mut Context<Self>) -> Self {
         cx.observe(&images, |this, _, cx| this.images_changed(cx)).detach();
         // Rows a little outside of the view are measured before they scroll into it.
         let list = ListState::new(0, ListAlignment::Top, px(1000.));
@@ -137,6 +141,7 @@ impl ThreadView {
             rows: Rc::default(),
             prompts: Rc::default(),
             pointed: None,
+            origin: None,
             rest: None,
             open: Open::default(),
             list,
@@ -152,6 +157,7 @@ impl ThreadView {
             copied: None,
             pointed_step: None,
             is_away: false,
+            top,
             left: 0.,
             width: composer::WIDTH,
             composer: composer::HEIGHT,
@@ -170,6 +176,7 @@ impl ThreadView {
         self.rows = Rc::default();
         self.prompts = Rc::default();
         self.pointed = None;
+        self.origin = None;
         self.rest = None;
         self.open.clear();
         self.waiting.clear();
@@ -219,6 +226,14 @@ impl ThreadView {
     pub fn set_composer(&mut self, height: f32, cx: &mut Context<Self>) {
         if self.composer != height {
             self.composer = height;
+            cx.notify();
+        }
+    }
+
+    pub fn set_origin(&mut self, origin: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.origin != origin {
+            self.origin = origin;
+            self.list.remeasure_items(0..self.rows.len().min(1));
             cx.notify();
         }
     }
@@ -351,7 +366,9 @@ impl ThreadView {
         let Some(row) = rows.get(index) else { return div().into_any_element() };
         div()
             .pl(px(self.left))
-            .when(index == 0, |line| line.pt(px(FADE)))
+            .when(index == 0, |line| {
+                line.pt(px(FADE)).children(self.origin.clone().map(|origin| origin_line(origin, self.width)))
+            })
             .child(
                 div().flex().flex_col().w(px(self.width)).pb(px(row.below)).child(self.content(index, row, window, cx)),
             )
@@ -527,6 +544,9 @@ impl Render for ThreadView {
             .child(list(self.list.clone(), cx.processor(Self::row)).size_full().pb(px(BELOW + self.composer)))
             .child(self.after_layout(cx))
             .children(self.after_rows(cx))
+            .children(self.origin.clone().filter(|_| self.rows.is_empty() && self.timeline.is_some()).map(|origin| {
+                div().absolute().top(px(FADE)).left(px(self.left)).child(origin_line(origin, self.width))
+            }))
             .children(self.minimap(window, cx))
             .when(self.is_away, |view| view.child(self.scroll_to_end(cx)))
     }
@@ -549,6 +569,15 @@ fn paint_fade(bounds: Bounds<Pixels>, window: &mut Window) {
             linear_gradient(180., linear_color_stop(cover(above), 0.), linear_color_stop(cover(below), 1.)),
         ));
     }
+}
+
+/// Says what a side chat knows from the start.
+fn origin_line(origin: SharedString, width: f32) -> Div {
+    let line = steps::line("origin").child(steps::cell(icon(Icon::MessagesSquare, 16., theme().muted)));
+    div().w(px(width)).py(px(4.)).child(
+        line.child(div().flex_none().text_color(theme().muted).child("Context from"))
+            .child(ui::cut_off(origin).text_color(fade(theme().muted, 0.7))),
+    )
 }
 
 /// Says that the thread is settled or snoozed. The button does nothing yet.

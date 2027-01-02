@@ -7,6 +7,7 @@ use r3code_core::{
     client::Command,
     edit::{Change, Edit},
     model::{Id, ThreadShell},
+    side_chat::parent_of,
     sidebar::{Rest, Visits, fallback},
     time::Ts,
 };
@@ -36,7 +37,7 @@ impl Root {
             Choice::Pin | Choice::Unpin => return self.pin(&thread, *choice == Choice::Pin, cx),
             Choice::Rename => {
                 // Otherwise Ctrl+C would copy that instead of the title.
-                self.thread.update(cx, |thread, cx| thread.deselect(cx));
+                self.deselect(cx);
                 return self.sidebar.update(cx, |sidebar, cx| sidebar.rename(&thread, window, cx));
             }
             Choice::Delete => return self.ask_to_delete(&thread, window, cx),
@@ -102,13 +103,24 @@ impl Root {
     ) {
         let next = self.leaving.remove(&edit.thread).filter(|_| edit.change == Change::Delete);
         if let Err(reason) = result {
-            let title = match edit.change {
+            let is_side_chat = self.shell.thread(&edit.thread).is_some_and(|thread| parent_of(thread).is_some());
+            let title = match &edit.change {
+                // Nobody asked for that, and the next one who closes it tries again.
+                Change::DeleteUnused => return,
+                Change::StartSideChat(id) => {
+                    self.side_chat_failed(id);
+                    "Could not start a side chat"
+                }
+                Change::Delete if is_side_chat => "Could not delete the side chat",
                 Change::Pin { .. } => "Couldn't pin the thread",
                 Change::Unpin => "Couldn't unpin the thread",
                 Change::Rename(_) => "Couldn't rename the thread",
                 Change::Delete => "Couldn't delete the thread",
             };
-            self.complain(&self.open.clone(), Problem::new(title, reason), cx);
+            // The notice shows at the prompt that it is about, if there is one.
+            let about = Some(edit.thread.clone());
+            let key = if self.is_side_chat(&about) { about } else { self.open.clone() };
+            self.complain(&key, Problem::new(title, reason), cx);
         } else if edit.change == Change::Delete {
             self.leave(&edit.thread, next.flatten(), window, cx);
         }
@@ -116,6 +128,7 @@ impl Root {
 
     /// Forgets a thread that was deleted, and shows another one if it was open.
     fn leave(&mut self, gone: &Id, next: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_side_chats(gone);
         self.forget_panels(gone);
         let gone = Some(gone.clone());
         if self.open == gone {
@@ -127,6 +140,10 @@ impl Root {
             self.client.send(Command::Discard(file.id));
         }
         self.tell_sidebar(cx);
+        if self.is_side_chat(&gone) {
+            self.arrange(window, cx);
+            self.focus_next(window, cx);
+        }
     }
 }
 

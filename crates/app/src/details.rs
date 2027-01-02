@@ -2,11 +2,15 @@
 
 use std::sync::Arc;
 
-use gpui::{Div, FontWeight, Hsla, ParentElement, SharedString, Styled, div, prelude::FluentBuilder, px};
+use gpui::{
+    Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, div, prelude::FluentBuilder, px,
+};
 use r3code_core::{
     client::Changes,
     model::{Environment, Project, PullRequest, RunStatus, ThreadShell},
     shell::Shell,
+    side_chat::of_thread,
     sidebar::shown_pull_request,
     theme::css::Part,
 };
@@ -15,6 +19,7 @@ use crate::{
     assets::{Icon, icon},
     header,
     landing::Settings,
+    panes::{Act, OnAct, on_click},
     theme::{Fonts, fade, styled, theme},
     ui::{self, grouped},
 };
@@ -110,6 +115,7 @@ pub fn thread_card(
     shell: &Shell,
     environment: Option<&Arc<Environment>>,
     changes: Option<&Changes>,
+    on_act: &OnAct,
     fonts: &Fonts,
 ) -> Div {
     let worktree = thread.worktree_path.as_deref().and_then(|path| path.rsplit('/').find(|part| !part.is_empty()));
@@ -129,19 +135,15 @@ pub fn thread_card(
             .when_some(pull_request, |work, pull_request| work.child(pull_request_row(pull_request)))
             .when_some(changes, |work, changes| work.child(changes_row(changes, fonts)))
     });
-    let mut side_chats = shell
-        .threads
-        .iter()
-        .filter(|other| {
-            other.lineage.side_chat == Some(true) && other.lineage.parent_thread_id.as_ref() == Some(&thread.id)
-        })
-        .filter(|other| other.archived_at.is_none() && other.deleted_at.is_none())
-        .map(|chat| side_chat_row(chat))
-        .peekable();
-    let chats = side_chats.peek().is_some().then(|| {
+    let side_chats: Vec<_> = of_thread(shell, &thread.id).collect();
+    let chats = (!side_chats.is_empty()).then(|| {
+        let title = match side_chats.iter().filter(|chat| status_of(chat).is_unfinished()).count() {
+            0 => "Side chats".into(),
+            running => SharedString::from(format!("Side chats · {running} running")),
+        };
         div()
-            .child(div().flex().flex_none().items_center().h(px(32.)).mb(px(4.)).pl(px(18.)).child(note("Side chats")))
-            .children(side_chats)
+            .child(div().flex().flex_none().items_center().h(px(32.)).mb(px(4.)).pl(px(18.)).child(note(title)))
+            .children(side_chats.into_iter().map(|chat| side_chat_row(chat, on_act)))
     });
     card([Some(place(environment, folder)), work, chats].into_iter().flatten())
 }
@@ -209,9 +211,14 @@ fn changes_row(changes: &Changes, fonts: &Fonts) -> Div {
         )
 }
 
-fn side_chat_row(chat: &ThreadShell) -> Div {
+fn status_of(chat: &ThreadShell) -> RunStatus {
+    chat.activity_run_status.unwrap_or(chat.status)
+}
+
+/// Opens the side chat's tab.
+fn side_chat_row(chat: &ThreadShell, on_act: &OnAct) -> Stateful<Div> {
     let idle = fade(theme().muted, 0.45);
-    let (label, color) = match chat.activity_run_status.unwrap_or(chat.status) {
+    let (label, color) = match status_of(chat) {
         RunStatus::Preparing | RunStatus::Starting => ("Starting", idle),
         RunStatus::Running => ("Running", theme().dot_working),
         RunStatus::Queued => ("Queued", idle),
@@ -225,11 +232,15 @@ fn side_chat_row(chat: &ThreadShell) -> Div {
         RunStatus::Unknown => ("Unknown", idle),
     };
     div()
+        .id(SharedString::from(format!("side-chat-{}", chat.id)))
         .flex()
         .flex_none()
         .items_center()
         .h(px(32.))
         .px(px(INSET))
+        .cursor_pointer()
+        .hover(|style| style.bg(fade(theme().accent, 0.6)))
+        .on_click(on_click(on_act, Act::OpenSideChat(chat.id.clone())))
         .child(
             div().relative().flex_none().child(icon(Icon::MessagesSquare, 16., theme().muted)).child(
                 div()

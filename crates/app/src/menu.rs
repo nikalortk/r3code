@@ -328,8 +328,10 @@ impl Menu {
                 }
             }
             key => {
-                let Some(surface) = Surface::of_key(key) else { return };
-                let Some(index) = self.rows.iter().position(|row| row.item.choice == Choice::Open(surface)) else {
+                let Some(surface) = Surface::of_key(key, true) else { return };
+                let Some(index) =
+                    self.rows.iter().position(|row| row.item.is_enabled && row.item.choice == Choice::Open(surface))
+                else {
                     return;
                 };
                 self.choose(Spot::Main(index), cx);

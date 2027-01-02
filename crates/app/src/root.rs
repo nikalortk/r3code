@@ -3,6 +3,7 @@
 mod drafts;
 mod panels;
 mod resize;
+mod side_chats;
 mod threads;
 
 use std::{rc::Rc, sync::Arc, time::Duration};
@@ -33,6 +34,7 @@ use self::{
     drafts::{Draft, Problem},
     panels::Around,
     resize::Drag,
+    side_chats::SideChat,
 };
 use crate::{
     art::Artwork,
@@ -136,7 +138,8 @@ enum Overlay {
     /// Pictures of a thread or a prompt.
     Viewer(Entity<Viewer>),
     Projects(Entity<ProjectPicker>),
-    Models(Entity<ModelPicker>),
+    /// It belongs to the prompt to this thread.
+    Models(Entity<ModelPicker>, Option<Id>),
     Menu(Entity<Menu>),
     Filter(Entity<FilterMenu>),
     Confirm(Entity<Confirm>),
@@ -156,6 +159,7 @@ pub struct Root {
     sheet_focus: FocusHandle,
     preferences: Preferences,
     thread: Entity<ThreadView>,
+    side_chat: SideChat,
     overlay: Option<Overlay>,
     /// Whether files are being dragged over the page.
     awaits_drop: bool,
@@ -191,8 +195,6 @@ pub struct Root {
     checkouts: FxHashMap<Arc<str>, Checkout>,
     /// The folder that was asked about last.
     asked_checkout: Option<Arc<str>>,
-    /// Whether to send the prompt as soon as everything it needs is here.
-    is_eager: bool,
     /// What changed in the folders of the threads that were open so far.
     changes: FxHashMap<Arc<str>, Changes>,
     /// The folder whose changes were asked for last, and when the latest run in it had ended.
@@ -222,7 +224,8 @@ impl Root {
         let window_width = window.viewport_size().width.into();
         let place = sidebar::Place::new(window_width, look.text_scale, preferences.sidebar_width);
         let sidebar = cx.new(|cx| SidebarView::new(images.clone(), place, &preferences.searches, window, cx));
-        let thread = cx.new(|cx| ThreadView::new(client.clone(), images.clone(), cx));
+        let thread = cx.new(|cx| ThreadView::new(client.clone(), images.clone(), header::HEIGHT, cx));
+        let side_chat = SideChat::new(client.clone(), images.clone(), cx);
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
             SidebarEvent::Open(id) => this.open(Some(id.clone()), window, cx),
             SidebarEvent::OpenDraft => this.open(None, window, cx),
@@ -253,7 +256,7 @@ impl Root {
                 }
             }
             // Otherwise Ctrl+C would copy that instead of the search.
-            SidebarEvent::Searching => this.thread.update(cx, |thread, cx| thread.deselect(cx)),
+            SidebarEvent::Searching => this.deselect(cx),
             SidebarEvent::Search(query) => this.client.send(Command::Search(query.clone())),
             SidebarEvent::Searched(query) => {
                 if this.preferences.remember_search(query) {
@@ -267,20 +270,8 @@ impl Root {
             SidebarEvent::LeaveSearch => this.focus_editor(window, cx),
         })
         .detach();
-        cx.subscribe_in(&thread, window, |this, _, gallery: &Gallery, window, cx| this.view(gallery, window, cx))
-            .detach();
-        cx.subscribe_in(&thread, window, |this, _, _: &Selecting, window, cx| {
-            this.draft().editor.clone().update(cx, |editor, cx| editor.deselect(window, cx));
-        })
-        .detach();
-        cx.subscribe_in(&thread, window, |this, _, MenuRequest { at, url }, window, cx| {
-            let links = url.iter().flat_map(|url| [Choice::OpenLink(url.clone()), Choice::CopyLink(url.clone())]);
-            let links = links.map(|choice| Item::new(choice, true)).collect();
-            let has_selection = this.thread.read(cx).has_selection();
-            let groups = vec![links, vec![Item::new(Choice::Copy, has_selection), Item::new(Choice::SelectAll, true)]];
-            this.open_menu(*at, groups, Self::choose_in_thread, window, cx);
-        })
-        .detach();
+        Self::follow_view(&thread, window, cx);
+        Self::follow_view(&side_chat.thread, window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() && matches!(this.overlay, Some(Overlay::Menu(_))) {
                 this.close_overlay(window, cx);
@@ -324,6 +315,7 @@ impl Root {
             sheet_focus: cx.focus_handle(),
             preferences,
             thread,
+            side_chat,
             overlay: None,
             awaits_drop: false,
             shell: Arc::default(),
@@ -344,7 +336,6 @@ impl Root {
             last_model: None,
             checkouts: FxHashMap::default(),
             asked_checkout: None,
-            is_eager: false,
             changes: FxHashMap::default(),
             asked: None,
             column: Column::default(),
@@ -371,6 +362,52 @@ impl Root {
         })
         .detach();
         root
+    }
+
+    /// Does what the user wants in a thread, on the page or in the panel.
+    fn follow_view(view: &Entity<ThreadView>, window: &Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(view, window, |this, view, gallery: &Gallery, window, cx| {
+            this.view(this.key_of_view(view), gallery, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, view, _: &Selecting, window, cx| {
+            // Only one thing is selected at a time.
+            for other in [&this.thread, &this.side_chat.thread].into_iter().filter(|other| *other != view) {
+                other.update(cx, |thread, cx| thread.deselect(cx));
+            }
+            if let Some(draft) = this.drafts.get(&this.key_of_view(view)) {
+                draft.editor.clone().update(cx, |editor, cx| editor.deselect(window, cx));
+            }
+        })
+        .detach();
+        cx.subscribe_in(view, window, |this, view, MenuRequest { at, url }, window, cx| {
+            let links = url.iter().flat_map(|url| [Choice::OpenLink(url.clone()), Choice::CopyLink(url.clone())]);
+            let links = links.map(|choice| Item::new(choice, true)).collect();
+            let has_selection = view.read(cx).has_selection();
+            let groups = vec![links, vec![Item::new(Choice::Copy, has_selection), Item::new(Choice::SelectAll, true)]];
+            let view = view.clone();
+            let choose = move |_: &mut Self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>| {
+                choose_in_thread(&view, choice, window, cx);
+            };
+            this.open_menu(*at, groups, choose, window, cx);
+        })
+        .detach();
+    }
+
+    /// The thread that a view shows.
+    fn key_of_view(&self, view: &Entity<ThreadView>) -> Option<Id> {
+        if *view == self.side_chat.thread { self.side_chat.open.clone() } else { self.open.clone() }
+    }
+
+    fn deselect(&self, cx: &mut Context<Self>) {
+        for view in [&self.thread, &self.side_chat.thread] {
+            view.update(cx, |thread, cx| thread.deselect(cx));
+        }
+    }
+
+    /// The view in which something is selected, or in which the user has clicked last.
+    fn selecting_view(&self, cx: &App) -> Option<&Entity<ThreadView>> {
+        [&self.thread, &self.side_chat.thread].into_iter().find(|view| view.read(cx).is_selecting())
     }
 
     /// Everything that is ready shows in the same frame.
@@ -404,8 +441,12 @@ impl Root {
                 }
                 self.follow_shell(cx);
                 self.follow_project();
+                self.follow_side_chats(window, cx);
             }
-            Update::Thread(update) => self.thread.update(cx, |thread, cx| thread.update(update, cx)),
+            Update::Thread(update) => {
+                let view = self.view_of(&Some(update.id.clone())).clone();
+                view.update(cx, |thread, cx| thread.update(update, cx));
+            }
             Update::Image(request, pixels) => {
                 self.images.update(cx, |images, cx| images.insert(request, pixels, window, cx));
             }
@@ -417,7 +458,7 @@ impl Root {
                 };
             }
             Update::Models(models) => {
-                if let Some(Overlay::Models(picker)) = &self.overlay {
+                if let Some(Overlay::Models(picker, _)) = &self.overlay {
                     picker.update(cx, |picker, cx| picker.set_models(models.clone(), cx));
                 }
                 self.models = models;
@@ -454,8 +495,9 @@ impl Root {
                 self.complain(&self.open.clone(), Problem::new("Couldn't close the terminal", reason), cx);
             }
             Update::Terminal(..) => {}
-            Update::Item { item, content, .. } => {
-                self.thread.update(cx, |thread, cx| thread.set_content(&item, content, cx))
+            Update::Item { thread, item, content } => {
+                let view = self.view_of(&Some(thread)).clone();
+                view.update(cx, |thread, cx| thread.set_content(&item, content, cx));
             }
         }
         cx.notify();
@@ -656,39 +698,57 @@ impl Root {
             self.fit_editor(window, cx);
             cx.notify();
         }
+        let column = self.panel_extent(window).map_or(self.side_chat.column, |(_, width)| Column::without_card(width));
+        if self.side_chat.column != column {
+            self.side_chat.column = column;
+            self.side_chat.thread.update(cx, |thread, cx| thread.set_column(column.left, column.width, cx));
+            self.fit_editor(window, cx);
+            cx.notify();
+        }
         // A hidden field can't keep the keys.
         if !self.is_sidebar_shown() && self.sidebar.update(cx, |sidebar, cx| sidebar.is_search_focused(window, cx)) {
             self.focus_editor(window, cx);
         }
     }
 
+    /// The open thread and the side chat next to it, each with what is being written there.
+    fn shown_drafts(&self) -> impl Iterator<Item = (&Option<Id>, &Draft)> {
+        let side_chat = Some(&self.side_chat.open).filter(|key| key.is_some());
+        [Some(&self.open), side_chat].into_iter().flatten().filter_map(|key| self.drafts.get_key_value(key))
+    }
+
     fn fit_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let width = composer::text_width(self.column.width);
-        self.draft().editor.clone().update(cx, |editor, cx| editor.set_width(width, window, cx));
+        for (key, draft) in self.shown_drafts() {
+            let width = composer::text_width(self.column_of(key).width);
+            draft.editor.update(cx, |editor, cx| editor.set_width(width, window, cx));
+        }
         self.fit_composer(cx);
     }
 
-    /// Tells the open thread how much room the composer needs.
+    /// Tells the threads that show how much room their composers need.
     fn fit_composer(&mut self, cx: &mut Context<Self>) {
         let is_offline = self.offline.as_ref().is_some_and(|offline| offline.is_shown);
-        let notice = if is_offline || self.draft().problem.is_some() { composer::NOTICE } else { 0. };
-        let height = self.composer_height(cx) + notice;
-        self.thread.update(cx, |thread, cx| thread.set_composer(height, cx));
+        for (key, draft) in self.shown_drafts() {
+            let notice = if is_offline || draft.problem.is_some() { composer::NOTICE } else { 0. };
+            let height = self.composer_height(key, cx) + notice;
+            self.view_of(key).update(cx, |thread, cx| thread.set_composer(height, cx));
+        }
     }
 
-    fn composer_height(&self, cx: &App) -> f32 {
-        let Draft { editor, files, .. } = self.draft();
-        composer::height(self.column.width, editor.read(cx), files)
+    fn composer_height(&self, key: &Option<Id>, cx: &App) -> f32 {
+        let Draft { editor, files, references, .. } = &self.drafts[key];
+        composer::height(self.column_of(key).width, editor.read(cx), files, references)
     }
 
     /// Says what went wrong, or that the connection is gone.
-    fn notice(&self, on_press: &OnPress) -> Option<Div> {
-        if let Some(problem) = &self.draft().problem {
+    fn notice(&self, key: &Option<Id>, on_press: &OnPress) -> Option<Div> {
+        let width = self.column_of(key).width;
+        if let Some(problem) = &self.drafts[key].problem {
             let on_press = on_press.clone();
             let dismiss = composer::notice_button("dismiss", "Dismiss")
                 .on_click(move |_, window, cx| on_press(&Press::Dismiss, window, cx));
             let (title, reason) = (problem.title.into(), problem.reason.clone());
-            return Some(composer::notice(self.column.width, Tone::Problem, title, reason, dismiss));
+            return Some(composer::notice(width, Tone::Problem, title, reason, dismiss));
         }
         let offline = self.offline.as_ref().filter(|offline| offline.is_shown)?;
         let title = match &self.environment {
@@ -698,11 +758,11 @@ impl Root {
         let client = self.client.clone();
         let retry =
             composer::notice_button("reconnect", "Retry now").on_click(move |_, _, _| client.send(Command::Reconnect));
-        Some(composer::notice(self.column.width, Tone::Offline, title, offline.reason.clone(), retry))
+        Some(composer::notice(width, Tone::Offline, title, offline.reason.clone(), retry))
     }
 
     fn open(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
-        self.is_eager = false;
+        self.hold_prompts();
         self.close_sheet(window, cx);
         // What is already open stays as it is. The client would not send it again.
         if self.open == id
@@ -745,9 +805,16 @@ impl Root {
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_steps(back, forward, cx));
     }
 
+    /// Nothing is sent by itself any more once the user goes somewhere else.
+    fn hold_prompts(&mut self) {
+        for draft in self.drafts.values_mut() {
+            draft.is_eager = false;
+        }
+    }
+
     /// Shows what is the current place in the history.
     fn show(&mut self, id: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
-        self.is_eager = false;
+        self.hold_prompts();
         self.client.send(Command::Open(id.clone()));
         self.thread.update(cx, |thread, cx| thread.show(id.clone(), cx));
         self.reveals = id.clone();
@@ -763,10 +830,11 @@ impl Root {
         cx.notify();
     }
 
-    fn view(&mut self, gallery: &Gallery, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows pictures of a thread. They can be added to the prompt there.
+    fn view(&mut self, key: Option<Id>, gallery: &Gallery, window: &mut Window, cx: &mut Context<Self>) {
         let viewer = cx.new(|cx| Viewer::new(self.images.clone(), gallery.clone(), window, cx));
         cx.subscribe_in(&viewer, window, Self::dismiss).detach();
-        cx.subscribe(&viewer, |this, _, picture: &AddToChat, cx| this.add_picture(picture, cx)).detach();
+        cx.subscribe(&viewer, move |this, _, picture: &AddToChat, cx| this.add_picture(&key, picture, cx)).detach();
         self.show_overlay(Overlay::Viewer(viewer), cx);
     }
 
@@ -823,12 +891,13 @@ impl Root {
         }
     }
 
-    fn open_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (models, model, access) = (self.models.clone(), self.model(), self.access());
+    fn open_models(&mut self, key: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        let (models, model, access) = (self.models.clone(), self.model(&key), self.access(&key));
         let picker = cx.new(|cx| ModelPicker::new(models, model, access, window, cx));
         cx.subscribe_in(&picker, window, Self::dismiss).detach();
-        cx.subscribe(&picker, |this, _, Chosen(model), cx| this.set_model(model.clone(), cx)).detach();
-        self.show_overlay(Overlay::Models(picker), cx);
+        let chosen = key.clone();
+        cx.subscribe(&picker, move |this, _, Chosen(model), cx| this.set_model(&chosen, model.clone(), cx)).detach();
+        self.show_overlay(Overlay::Models(picker, key), cx);
     }
 
     fn open_menu(
@@ -849,40 +918,25 @@ impl Root {
         self.show_overlay(Overlay::Menu(menu), cx);
     }
 
-    fn choose_in_thread(&mut self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>) {
-        match choice {
-            Choice::OpenLink(url) => cx.open_url(url),
-            Choice::CopyLink(url) => cx.write_to_clipboard(ClipboardItem::new_string(url.to_string())),
-            Choice::Copy => self.thread.update(cx, |thread, cx| thread.copy(window, cx)),
-            Choice::SelectAll => self.thread.update(cx, |thread, cx| thread.select_all(cx)),
-            _ => {}
-        }
-    }
-
-    fn choose_in_prompt(&mut self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>) {
-        self.draft().editor.clone().update(cx, |editor, cx| match choice {
-            Choice::Cut => editor.on_cut(&Cut, window, cx),
-            Choice::Copy => editor.on_copy(&Copy, window, cx),
-            Choice::Paste => editor.on_paste(&Paste, window, cx),
-            Choice::SelectAll => editor.on_select_all(&SelectAll, window, cx),
-            _ => {}
-        });
-    }
-
     /// What is on top of everything else, in its place. `top` is where the composer begins.
     fn overlay(&self, top: f32, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
-        let picker = match self.overlay.clone()? {
+        let (picker, key) = match self.overlay.clone()? {
             Overlay::Viewer(viewer) => return Some(viewer.into_any_element()),
             Overlay::Projects(picker) => return Some(picker.into_any_element()),
             Overlay::Menu(menu) => return Some(menu.into_any_element()),
             Overlay::Filter(menu) => return Some(menu.into_any_element()),
             Overlay::Confirm(confirm) => return Some(confirm.into_any_element()),
             Overlay::Usage(usage) => return Some(usage.into_any_element()),
-            Overlay::Models(picker) => picker,
+            Overlay::Models(picker, key) => (picker, key),
         };
         let sidebar = self.docked_width();
         let viewport = window.viewport_size();
-        let right = sidebar + self.column.left + self.column.width - composer::MODEL_RIGHT;
+        let column = self.column_of(&key);
+        let (page, top) = match self.panel_extent(window).filter(|_| self.is_side_chat(&key)) {
+            Some((left, _)) => (left, f32::from(viewport.height) - COMPOSER_MARGIN - self.composer_height(&key, cx)),
+            None => (sidebar, top),
+        };
+        let right = page + column.left + column.width - composer::MODEL_RIGHT;
         // In a narrow window it covers some of the sidebar instead of being cut off.
         let furthest = f32::from(viewport.width) - model_picker::WIDTH - POPUP_GAP;
         let left = (right - model_picker::WIDTH).max(sidebar + POPUP_GAP).min(furthest);
@@ -934,20 +988,29 @@ impl Root {
 
     /// Goes on with what was already written to the open thread.
     fn open_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.drafts.retain(|_, draft| draft.is_needed(cx));
+        let side_chat = self.side_chat.open.clone();
+        self.drafts.retain(|key, draft| draft.is_needed(cx) || key.is_some() && *key == side_chat);
         if !self.drafts.contains_key(&None) {
             self.example = written_last(&self.shell).cloned();
         }
         self.tell_sidebar(cx);
-        if !self.drafts.contains_key(&self.open) {
+        self.ensure_draft(&self.open.clone(), window, cx);
+        self.focus_editor(window, cx);
+        self.fit_editor(window, cx);
+    }
+
+    /// Makes room for what the user will write to a thread, unless there is something already.
+    fn ensure_draft(&mut self, key: &Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.drafts.contains_key(key) {
             let editor = cx.new(|cx| Editor::new(window, cx));
             cx.observe(&editor, |this, _, cx| this.fit_composer(cx)).detach();
-            cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
-                EditorEvent::Submit => this.submit(window, cx),
-                EditorEvent::Files(files) => this.attach_pasted(files.clone(), cx),
-                EditorEvent::Used => this.thread.update(cx, |thread, cx| thread.deselect(cx)),
+            let thread = key.clone();
+            cx.subscribe_in(&editor, window, move |this, editor, event, window, cx| match event {
+                EditorEvent::Submit => this.submit(&thread, window, cx),
+                EditorEvent::Files(files) => this.attach_pasted(thread.clone(), files.clone(), cx),
+                EditorEvent::Used => this.deselect(cx),
                 EditorEvent::Menu(at) => {
-                    let draft = this.draft().editor.read(cx).draft();
+                    let draft = editor.read(cx).draft();
                     let (has_text, has_selection) = (!draft.text().is_empty(), !draft.selection().is_empty());
                     let choices = vec![
                         Item::new(Choice::Cut, has_selection),
@@ -955,14 +1018,16 @@ impl Root {
                         Item::new(Choice::Paste, cx.read_from_clipboard().is_some()),
                         Item::new(Choice::SelectAll, has_text),
                     ];
-                    this.open_menu(*at, vec![choices], Self::choose_in_prompt, window, cx);
+                    let editor = editor.clone();
+                    let choose = move |_: &mut Self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>| {
+                        choose_in_prompt(&editor, choice, window, cx);
+                    };
+                    this.open_menu(*at, vec![choices], choose, window, cx);
                 }
             })
             .detach();
-            self.drafts.insert(self.open.clone(), Draft::new(editor));
+            self.drafts.insert(key.clone(), Draft::new(editor));
         }
-        self.focus_editor(window, cx);
-        self.fit_editor(window, cx);
     }
 
     /// Lists what is not sent yet in the sidebar.
@@ -1002,7 +1067,9 @@ impl Root {
         // Pictures and laid out text have their colors in them.
         self.art_scale = None;
         self.images.update(cx, |images, _| images.forget_monograms(window));
-        self.thread.update(cx, |thread, cx| thread.lay_out_again(cx));
+        for view in [&self.thread, &self.side_chat.thread] {
+            view.update(cx, |thread, cx| thread.lay_out_again(cx));
+        }
         self.lay_out_terminals_again(cx);
         for draft in self.drafts.values() {
             draft.editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
@@ -1047,20 +1114,21 @@ impl Root {
         self.shell.project(thread.project_id.as_deref()?)
     }
 
-    fn composer(&self, action: Action, on_press: &OnPress, window: &Window, cx: &mut App) -> Div {
-        let draft = self.draft();
-        let model = self.model().map(|model| Model::of(&model, &self.models)).unwrap_or_default();
+    fn composer(&self, key: &Option<Id>, action: Action, on_press: &OnPress, window: &Window, cx: &mut App) -> Div {
+        let draft = &self.drafts[key];
+        let model = self.model(key).map(|model| Model::of(&model, &self.models)).unwrap_or_default();
         let content = Content {
             editor: &draft.editor,
             files: &draft.files,
+            references: &draft.references,
             model,
             action: if draft.is_blank(cx) { action } else { action.with_text() },
-            is_sending: draft.sending.is_some() || self.is_eager,
-            awaits_drop: self.awaits_drop,
+            is_sending: draft.sending.is_some() || draft.is_eager,
+            awaits_drop: if self.is_side_chat(key) { self.side_chat.awaits_drop } else { self.awaits_drop },
             sky: self.sky.as_ref(),
-            notice: self.notice(on_press),
+            notice: self.notice(key, on_press),
         };
-        composer(self.column.width, content, &self.images, on_press, window, cx)
+        composer(self.column_of(key).width, content, &self.images, on_press, window, cx)
     }
 
     /// Returns the page, and where the composer begins in the window.
@@ -1076,8 +1144,8 @@ impl Root {
         let shell = self.shell.thread(id);
         let project = shell.and_then(|thread| self.project_of(thread));
         let title = shell.map(|thread| ui::shared(&thread.title)).unwrap_or_default();
-        let composer = self.composer(self.thread.read(cx).action(), on_press, window, cx);
-        let top = self.page_height(window, cx) - COMPOSER_MARGIN - self.composer_height(cx);
+        let composer = self.composer(&self.open, self.thread.read(cx).action(), on_press, window, cx);
+        let top = self.page_height(window, cx) - COMPOSER_MARGIN - self.composer_height(&self.open, cx);
         let buttons =
             [header::details_button(self.column.has_card)].into_iter().chain(self.header_toggles(window, on_act));
         let page = page
@@ -1089,7 +1157,8 @@ impl Root {
             .when_some(shell.filter(|_| self.column.has_card), |page, thread| {
                 let changes = self.shell.folder(id).and_then(|folder| self.changes.get(folder));
                 let environment = self.environment.as_ref();
-                let card = details::thread_card(thread, project, &self.shell, environment, changes, Fonts::get(cx));
+                let card =
+                    details::thread_card(thread, project, &self.shell, environment, changes, on_act, Fonts::get(cx));
                 page.child(card.block_mouse_except_scroll())
             });
         (page, top)
@@ -1112,9 +1181,9 @@ impl Root {
         };
         let project = if let Place::Project(project) = &place { Some(*project) } else { None };
         let settings = self.settings();
-        let composer = self.composer(Action::Idle, on_press, window, cx);
+        let composer = self.composer(&None, Action::Idle, on_press, window, cx);
         let (landing, top) = landing(width, &place, composer, settings.clone(), on_press, window, Fonts::get(cx));
-        let buttons = [header::details_button(has_card)].into_iter().chain(self.toggles().show(on_act));
+        let buttons = [header::details_button(has_card)].into_iter().chain(self.header_toggles(window, on_act));
         let page = page
             .child(landing.left(px(left)))
             .child(header(project, "New thread".into(), self.title_left(), buttons, &self.images, window, cx))
@@ -1129,11 +1198,14 @@ impl Render for Root {
         if self.art_scale != Some(scale) {
             self.draw_art(scale, window, cx);
         }
-        let on_press: OnPress = Rc::new(cx.listener(|this, press: &Press, window, cx| this.press(press, window, cx)));
+        let on_press: OnPress = Rc::new(cx.listener(|this, press: &Press, window, cx| {
+            this.press(&this.open.clone(), press, window, cx);
+        }));
         let on_act = Self::on_act(cx);
         self.follow_focus(window, cx);
         // Files that leave the window are not reported as a move.
         self.awaits_drop &= cx.has_active_drag();
+        self.side_chat.awaits_drop &= cx.has_active_drag();
         let page = div()
             .id("page")
             .relative()
@@ -1190,14 +1262,15 @@ impl Render for Root {
             .when(self.drag.is_some() || self.around.is_held(), |root| root.child(div().absolute().inset_0().occlude()))
             // The prompt has the focus even while text in the thread is selected.
             .capture_action(cx.listener(|this, _: &Copy, window, cx| {
-                if this.overlay.is_none() && this.thread.read(cx).has_selection() {
-                    this.thread.update(cx, |thread, cx| thread.copy(window, cx));
+                let view = this.selecting_view(cx).filter(|view| view.read(cx).has_selection()).cloned();
+                if let Some(view) = view.filter(|_| this.overlay.is_none()) {
+                    view.update(cx, |thread, cx| thread.copy(window, cx));
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &SelectAll, _, cx| {
-                if this.overlay.is_none() && this.thread.read(cx).is_selecting() {
-                    this.thread.update(cx, |thread, cx| thread.select_all(cx));
+                if let Some(view) = this.selecting_view(cx).filter(|_| this.overlay.is_none()).cloned() {
+                    view.update(cx, |thread, cx| thread.select_all(cx));
                     cx.stop_propagation();
                 }
             }))
@@ -1231,8 +1304,30 @@ impl Render for Root {
                         .on_mouse_up_out(button, cx.listener(move |this, _, window, cx| this.go(direction, window, cx)))
                 })
             })
-            .on_action(cx.listener(|this, _: &ChooseModel, window, cx| this.press(&Press::Model, window, cx)))
+            .on_action(cx.listener(|this, _: &ChooseModel, window, cx| {
+                this.press(&this.typing_key(), &Press::Model, window, cx);
+            }))
     }
+}
+
+fn choose_in_thread(view: &Entity<ThreadView>, choice: &Choice, window: &mut Window, cx: &mut App) {
+    match choice {
+        Choice::OpenLink(url) => cx.open_url(url),
+        Choice::CopyLink(url) => cx.write_to_clipboard(ClipboardItem::new_string(url.to_string())),
+        Choice::Copy => view.update(cx, |thread, cx| thread.copy(window, cx)),
+        Choice::SelectAll => view.update(cx, |thread, cx| thread.select_all(cx)),
+        _ => {}
+    }
+}
+
+fn choose_in_prompt(editor: &Entity<Editor>, choice: &Choice, window: &mut Window, cx: &mut App) {
+    editor.update(cx, |editor, cx| match choice {
+        Choice::Cut => editor.on_cut(&Cut, window, cx),
+        Choice::Copy => editor.on_copy(&Copy, window, cx),
+        Choice::Paste => editor.on_paste(&Paste, window, cx),
+        Choice::SelectAll => editor.on_select_all(&SelectAll, window, cx),
+        _ => {}
+    });
 }
 
 /// Covers the page while files are dragged over it.
@@ -1287,10 +1382,24 @@ impl Column {
     fn new(available: f32, window_height: f32) -> Self {
         const CARD: f32 = details::WIDTH + details::GAP + 32.;
         const WIDE_ENOUGH: f32 = 640.;
-        const NARROWEST: f32 = 240.;
-        let edge = if available < 512. { 12. } else { 48. };
+        let edge = Self::edge(available);
         let has_card = available - CARD - edge >= WIDE_ENOUGH && window_height >= details::LOWEST_WINDOW;
-        let right = available - if has_card { CARD } else { edge };
+        Self::within(available, if has_card { CARD } else { edge }, has_card)
+    }
+
+    /// The column where there never is a card, as in the panel.
+    fn without_card(available: f32) -> Self {
+        Self::within(available, Self::edge(available), false)
+    }
+
+    /// What stays free on both sides.
+    fn edge(available: f32) -> f32 {
+        if available < 512. { 12. } else { 48. }
+    }
+
+    fn within(available: f32, free_on_the_right: f32, has_card: bool) -> Self {
+        const NARROWEST: f32 = 240.;
+        let (edge, right) = (Self::edge(available), available - free_on_the_right);
         let width = (right - edge).floor().clamp(NARROWEST, composer::WIDTH);
         let left = ((available - width) / 2.).min(right - width).max(edge);
         Self { left, width, has_card }
@@ -1316,5 +1425,6 @@ mod tests {
         column(464., 12., 440., false);
         column(100., 12., 240., false);
         assert!(!Column::new(1256., 200.).has_card);
+        assert_eq!(Column::without_card(1256.), Column { left: 260., width: 736., has_card: false });
     }
 }

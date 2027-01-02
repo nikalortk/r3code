@@ -8,7 +8,9 @@ use r3code_core::{
     client::{Asset, Bytes, Checkout, Command},
     model::{Id, ModelSelection, Project, ThreadShell, new_id},
     prompt::{LONGEST_TEXT, Prompt, Target, Workspace, title},
+    side_chat::{self, Reference},
 };
+use rustc_hash::FxHashMap;
 
 use super::{Overlay, Root};
 use crate::{
@@ -30,10 +32,14 @@ pub struct Draft {
     pub files: Vec<Attached>,
     /// Pictures of the thread that will be among the files once they are here, with their names.
     pub awaited: Vec<(Asset, SharedString)>,
+    /// The side chats that the agent will get to read.
+    pub references: Vec<Reference>,
     /// What the user chose. Without it, a thread keeps its model.
     pub model: Option<ModelSelection>,
     /// The prompt that is on its way to the server.
     pub sending: Option<Id>,
+    /// Whether to send the prompt as soon as everything it needs is here.
+    pub is_eager: bool,
     pub problem: Option<Problem>,
 }
 
@@ -52,12 +58,21 @@ impl Problem {
 
 impl Draft {
     pub fn new(editor: Entity<Editor>) -> Self {
-        Self { editor, files: Vec::new(), awaited: Vec::new(), model: None, sending: None, problem: None }
+        Self {
+            editor,
+            files: Vec::new(),
+            awaited: Vec::new(),
+            references: Vec::new(),
+            model: None,
+            sending: None,
+            is_eager: false,
+            problem: None,
+        }
     }
 
     /// Whether there is nothing to send.
     pub fn is_blank(&self, cx: &App) -> bool {
-        self.files.is_empty() && self.editor.read(cx).draft().is_blank()
+        self.files.is_empty() && self.references.is_empty() && self.editor.read(cx).draft().is_blank()
     }
 
     /// Whether anything would be lost without it.
@@ -71,13 +86,9 @@ impl Root {
         &self.drafts[&self.open]
     }
 
-    fn draft_mut(&mut self) -> &mut Draft {
-        self.drafts.get_mut(&self.open).expect("whatever is open has a draft")
-    }
-
-    /// The thread that is open, if the server has listed it already.
-    fn open_thread(&self) -> Option<&Arc<ThreadShell>> {
-        self.shell.thread(self.open.as_ref()?)
+    /// A thread, if the server has listed it already.
+    fn listed(&self, key: &Option<Id>) -> Option<&Arc<ThreadShell>> {
+        self.shell.thread(key.as_ref()?)
     }
 
     /// The project of a new thread: what the user picked, or else where they wrote last.
@@ -89,21 +100,21 @@ impl Root {
     }
 
     /// The model that the next prompt goes to.
-    pub(super) fn model(&self) -> Option<ModelSelection> {
-        if let Some(chosen) = &self.draft().model {
+    pub(super) fn model(&self, key: &Option<Id>) -> Option<ModelSelection> {
+        if let Some(chosen) = &self.drafts.get(key)?.model {
             return Some(chosen.clone());
         }
-        if self.open.is_some() {
-            return self.open_thread()?.model_selection.clone();
+        if key.is_some() {
+            return self.listed(key)?.model_selection.clone();
         }
         let example = self.example.as_ref().and_then(|thread| thread.model_selection.as_ref());
         self.models.first_choice(self.project().map(|project| &**project), self.last_model.as_ref().or(example))
     }
 
     /// What the agent may do without asking.
-    pub(super) fn access(&self) -> Option<(Icon, SharedString)> {
-        let mode = match &self.open {
-            Some(_) => self.open_thread()?.runtime_mode.clone(),
+    pub(super) fn access(&self, key: &Option<Id>) -> Option<(Icon, SharedString)> {
+        let mode = match key {
+            Some(_) => self.listed(key)?.runtime_mode.clone(),
             None => Some(self.models.runtime_mode(self.project().filter(|_| self.models.is_known())?)),
         };
         Some(match &*mode? {
@@ -133,7 +144,7 @@ impl Root {
 
     /// Describes how a new thread starts.
     pub(super) fn settings(&self) -> Settings {
-        let access = self.access();
+        let access = self.access(&None);
         let checkout = self.project().and_then(|project| self.checkouts.get(&project.workspace_root));
         let (Some(checkout), Some(workspace)) = (checkout, self.workspace()) else {
             return Settings { access, ..Settings::default() };
@@ -221,33 +232,39 @@ impl Root {
         cx.notify();
     }
 
-    pub(super) fn press(&mut self, press: &Press, window: &mut Window, cx: &mut Context<Self>) {
+    /// What the user presses around the prompt to this thread.
+    pub(super) fn press(&mut self, key: &Option<Id>, press: &Press, window: &mut Window, cx: &mut Context<Self>) {
         match press {
-            Press::Attach => self.pick_files(window, cx),
-            Press::Open(id) => self.open_file(id, window, cx),
-            Press::Remove(id) => self.remove(id, cx),
-            Press::Retry(id) => self.retry(id, cx),
-            Press::Model => self.toggle_models(window, cx),
-            Press::Act => self.submit(window, cx),
+            Press::Attach => self.pick_files(key.clone(), window, cx),
+            Press::Open(id) => self.open_file(key, id, window, cx),
+            Press::Remove(id) => self.remove(key, id, cx),
+            Press::RemoveReference(id) => self.remove_reference(key, id, cx),
+            Press::Retry(id) => self.retry(key, id, cx),
+            Press::Model => self.toggle_models(key, window, cx),
+            Press::Act => self.submit(key, window, cx),
             Press::Project => self.pick_project(window, cx),
             Press::NoProject => self.start_in(None, window, cx),
-            Press::Dismiss => {
-                self.draft_mut().problem = None;
-                self.fit_composer(cx);
-                cx.notify();
-            }
+            Press::Dismiss => self.forget_problem(key, cx),
         }
     }
 
+    fn forget_problem(&mut self, key: &Option<Id>, cx: &mut Context<Self>) {
+        if let Some(draft) = self.drafts.get_mut(key) {
+            draft.problem = None;
+        }
+        self.fit_composer(cx);
+        cx.notify();
+    }
+
     /// Lets the user choose files with the system's own dialog.
-    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.open.clone();
+    fn pick_files(&mut self, draft: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
         let options =
             PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) };
         let picked = cx.prompt_for_paths(options);
         cx.spawn_in(window, async move |this, cx| {
             let picked = picked.await;
             _ = this.update_in(cx, |this, window, cx| {
+                this.focus_prompt(&draft, window, cx);
                 match picked {
                     Ok(Ok(Some(paths))) => this.attach_paths(draft, paths, cx),
                     Ok(Err(error)) => {
@@ -257,7 +274,6 @@ impl Root {
                     // Nothing was picked.
                     Ok(Ok(None)) | Err(_) => {}
                 }
-                this.focus_editor(window, cx);
             });
         })
         .detach();
@@ -268,7 +284,7 @@ impl Root {
         self.attach_when_read(draft, read, cx);
     }
 
-    pub(super) fn attach_pasted(&mut self, pasted: Vec<Pasted>, cx: &mut Context<Self>) {
+    pub(super) fn attach_pasted(&mut self, draft: Option<Id>, pasted: Vec<Pasted>, cx: &mut Context<Self>) {
         let read = move || {
             let read = |pasted: &Pasted| match pasted {
                 Pasted::Path(path) => File::read(path),
@@ -280,7 +296,7 @@ impl Root {
             };
             pasted.iter().map(read).collect()
         };
-        self.attach_when_read(self.open.clone(), read, cx);
+        self.attach_when_read(draft, read, cx);
     }
 
     /// Reads files in the background, because they can be large or far away.
@@ -320,10 +336,10 @@ impl Root {
         cx.notify();
     }
 
-    /// Attaches a picture of the open thread, which the server has to hand over first.
-    pub(super) fn add_picture(&mut self, picture: &AddToChat, cx: &mut Context<Self>) {
+    /// Attaches a picture of a thread, which the server has to hand over first.
+    pub(super) fn add_picture(&mut self, key: &Option<Id>, picture: &AddToChat, cx: &mut Context<Self>) {
         let AddToChat { asset, name } = picture;
-        let draft = self.draft_mut();
+        let Some(draft) = self.drafts.get_mut(key) else { return };
         if draft.sending.is_some() || draft.awaited.iter().any(|(awaited, _)| awaited == asset) {
             return;
         }
@@ -353,12 +369,13 @@ impl Root {
                 Ok(bytes) => self.attach(&key, vec![File::new(&name, bytes.clone())], cx),
                 Err(reason) => self.complain(&key, Problem::new("Couldn't add the picture", reason.clone()), cx),
             }
-            if key != self.open {
+            let Some(draft) = self.drafts.get_mut(&key) else { continue };
+            let has_failed = draft.problem.is_some();
+            // A prompt should not go out without a picture that belongs to it.
+            draft.is_eager &= !has_failed;
+            if key != self.open && !self.is_side_chat(&key) {
                 continue;
             }
-            let has_failed = self.draft().problem.is_some();
-            // A prompt should not go out without a picture that belongs to it.
-            self.is_eager &= !has_failed;
             if let Some(Overlay::Viewer(viewer)) = self.overlay.clone() {
                 if !has_failed {
                     viewer.update(cx, |viewer, cx| viewer.confirm(asset, cx));
@@ -397,9 +414,8 @@ impl Root {
         }
     }
 
-    fn remove(&mut self, id: &Id, cx: &mut Context<Self>) {
-        let draft = self.draft_mut();
-        if draft.sending.is_none() {
+    fn remove(&mut self, key: &Option<Id>, id: &Id, cx: &mut Context<Self>) {
+        if let Some(draft) = self.drafts.get_mut(key).filter(|draft| draft.sending.is_none()) {
             draft.files.retain(|attached| attached.id != *id);
             draft.problem = None;
             self.client.send(Command::Discard(id.clone()));
@@ -408,15 +424,31 @@ impl Root {
         }
     }
 
-    fn retry(&mut self, id: &Id, cx: &mut Context<Self>) {
+    /// Lets the agent read a side chat along with the next prompt.
+    pub(super) fn refer_to(&mut self, key: &Option<Id>, thread: &ThreadShell, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts.get_mut(key).filter(|draft| draft.sending.is_none()) else { return };
+        if !draft.references.iter().any(|known| known.thread == thread.id) {
+            draft.references.push(Reference::new(thread));
+        }
+        self.fit_composer(cx);
+        cx.notify();
+    }
+
+    fn remove_reference(&mut self, key: &Option<Id>, thread: &Id, cx: &mut Context<Self>) {
+        if let Some(draft) = self.drafts.get_mut(key).filter(|draft| draft.sending.is_none()) {
+            draft.references.retain(|reference| reference.thread != *thread);
+            self.fit_composer(cx);
+            cx.notify();
+        }
+    }
+
+    fn retry(&mut self, key: &Option<Id>, id: &Id, cx: &mut Context<Self>) {
         if let Some(attached) = self.attached(id) {
             attached.progress = Progress::Uploading { is_slow: false };
             let file = attached.file.clone();
             self.client.send(Command::Upload { id: id.clone(), file });
             Self::watch(id.clone(), cx);
-            self.draft_mut().problem = None;
-            self.fit_composer(cx);
-            cx.notify();
+            self.forget_problem(key, cx);
         }
     }
 
@@ -441,8 +473,9 @@ impl Root {
     }
 
     /// Shows an attached image together with the others.
-    fn open_file(&mut self, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
-        let images: Vec<_> = self.draft().files.iter().filter(|attached| attached.file.is_image()).collect();
+    fn open_file(&mut self, key: &Option<Id>, id: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts.get(key) else { return };
+        let images: Vec<_> = draft.files.iter().filter(|attached| attached.file.is_image()).collect();
         let Some(index) = images.iter().position(|attached| attached.id == *id) else { return };
         let shown = images.into_iter().map(|attached| Shown {
             asset: Asset::Upload(attached.id.clone()),
@@ -455,13 +488,13 @@ impl Root {
         let save: Save =
             Rc::new(move |id, file, cx| root.update(cx, |root, cx| root.replace(id, file, cx)).ok().flatten());
         let gallery = Gallery { shown: shown.collect(), index, save: Some(save) };
-        self.view(&gallery, window, cx);
+        self.view(key.clone(), &gallery, window, cx);
     }
 
     /// Sends what is written, if there is anything.
-    pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.is_eager = false;
-        let draft = self.draft();
+    pub(super) fn submit(&mut self, key: &Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts.get_mut(key) else { return };
+        draft.is_eager = false;
         if draft.sending.is_some() || draft.awaited.is_empty() && draft.is_blank(cx) {
             return;
         }
@@ -470,27 +503,30 @@ impl Root {
             self.show_notice(true, cx);
             return;
         }
-        if !draft.awaited.is_empty() {
-            // It goes out as soon as these pictures are here.
-            self.is_eager = true;
+        let text: Arc<str> = draft.editor.read(cx).draft().text().trim().into();
+        if let Some(question) = side_chat::question(&text) {
+            self.start_side_chat(key, Some(question), cx);
             return;
         }
-        let text: Arc<str> = draft.editor.read(cx).draft().text().trim().into();
+        if !draft.awaited.is_empty() {
+            // It goes out as soon as these pictures are here.
+            draft.is_eager = true;
+            return;
+        }
         let has_failed = draft.files.iter().any(|attached| matches!(attached.progress, Progress::Failed(_)));
-        let key = self.open.clone();
         if text.encode_utf16().count() > LONGEST_TEXT {
-            self.complain(&key, Problem::new("The prompt is too long", "It can have at most 120,000 characters."), cx);
+            self.complain(key, Problem::new("The prompt is too long", "It can have at most 120,000 characters."), cx);
             return;
         }
         if has_failed {
             let reason = "Try again with the failed ones, or remove them.";
-            self.complain(&key, Problem::new("Some attachments are missing", reason), cx);
+            self.complain(key, Problem::new("Some attachments are missing", reason), cx);
             return;
         }
-        let model = self.model();
-        let (thread, target) = match &self.open {
+        let model = self.model(key);
+        let (thread, target) = match key {
             Some(thread) => {
-                let is_steer = self.thread.read(cx).action() == Action::Stop;
+                let is_steer = self.view_of(key).read(cx).action() == Action::Stop;
                 (thread.clone(), Target::Thread { is_steer })
             }
             None => {
@@ -500,10 +536,13 @@ impl Root {
                 };
                 let Some(workspace) = self.workspace() else {
                     // It goes out as soon as the server has said how threads start here.
-                    self.is_eager = true;
+                    draft_of(&mut self.drafts, key).is_eager = true;
                     return;
                 };
-                let files = self.draft().files.iter().map(|attached| (attached.file.kind, &*attached.file.name));
+                let files = draft_of(&mut self.drafts, key)
+                    .files
+                    .iter()
+                    .map(|attached| (attached.file.kind, &*attached.file.name));
                 let target = Target::New {
                     project: project.id.clone(),
                     title: title(&text, files.collect::<Vec<(Kind, &str)>>()),
@@ -516,12 +555,13 @@ impl Root {
         };
         let Some(model) = model else {
             let reason = "T3 Code has no model that is ready.";
-            self.complain(&key, Problem::new("Couldn't send the prompt", reason), cx);
+            self.complain(key, Problem::new("Couldn't send the prompt", reason), cx);
             return;
         };
-        let draft = self.draft_mut();
+        let draft = draft_of(&mut self.drafts, key);
         let attachments = draft.files.iter().map(|attached| attached.id.clone()).collect();
-        let prompt = Prompt { id: new_id(), thread, text, attachments, model, target };
+        let references = draft.references.clone();
+        let prompt = Prompt { id: new_id(), thread, text, attachments, references, model, target };
         draft.sending = Some(prompt.id.clone());
         draft.problem = None;
         draft.editor.clone().update(cx, |editor, _| editor.set_locked(true));
@@ -530,10 +570,12 @@ impl Root {
         cx.notify();
     }
 
-    /// Sends a prompt that only waited for something from the server.
+    /// Sends the prompts that only waited for something from the server.
     pub(super) fn send_if_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_eager {
-            self.submit(window, cx);
+        let eager: Vec<_> =
+            self.drafts.iter().filter(|(_, draft)| draft.is_eager).map(|(key, _)| key.clone()).collect();
+        for key in eager {
+            self.submit(&key, window, cx);
         }
     }
 
@@ -551,6 +593,9 @@ impl Root {
             return;
         };
         draft.sending = None;
+        // By now, the user may be typing somewhere else.
+        let has_keys = draft.editor.read(cx).is_focused(window);
+        let focused = window.focused(cx).filter(|_| !has_keys);
         draft.editor.clone().update(cx, |editor, _| editor.set_locked(false));
         if let Err(reason) = result {
             self.complain(&key, Problem::new("Couldn't send the prompt", reason), cx);
@@ -571,8 +616,18 @@ impl Root {
                 self.show(Some(prompt.thread.clone()), window, cx);
             } else {
                 self.open_editor(window, cx);
+                if let Some(focused) = focused {
+                    window.focus(&focused, cx);
+                }
                 self.thread.update(cx, |thread, cx| thread.show_end(cx));
             }
+        } else if self.is_side_chat(&key) {
+            self.ensure_draft(&key, window, cx);
+            self.fit_editor(window, cx);
+            if has_keys {
+                self.focus_prompt(&key, window, cx);
+            }
+            self.side_chat.thread.update(cx, |thread, cx| thread.show_end(cx));
         } else {
             // The user went on to something else.
             self.tell_sidebar(cx);
@@ -580,16 +635,23 @@ impl Root {
         cx.notify();
     }
 
-    fn toggle_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.overlay, Some(Overlay::Models(_))) {
+    fn toggle_models(&mut self, key: &Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Some(Overlay::Models(..))) {
             self.close_overlay(window, cx);
-        } else if self.draft().sending.is_none() {
-            self.open_models(window, cx);
+        } else if self.drafts.get(key).is_some_and(|draft| draft.sending.is_none()) {
+            self.open_models(key.clone(), window, cx);
         }
     }
 
-    pub(super) fn set_model(&mut self, model: ModelSelection, cx: &mut Context<Self>) {
-        self.draft_mut().model = Some(model);
-        cx.notify();
+    pub(super) fn set_model(&mut self, key: &Option<Id>, model: ModelSelection, cx: &mut Context<Self>) {
+        if let Some(draft) = self.drafts.get_mut(key) {
+            draft.model = Some(model);
+            cx.notify();
+        }
     }
+}
+
+/// The draft of a prompt that is being looked at, which nothing else can take away meanwhile.
+fn draft_of<'a>(drafts: &'a mut FxHashMap<Option<Id>, Draft>, key: &Option<Id>) -> &'a mut Draft {
+    drafts.get_mut(key).expect("only a prompt with a draft is sent")
 }

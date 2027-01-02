@@ -1,4 +1,5 @@
-//! How a thread arranges its terminals: in the drawer below it, and in the panel next to it.
+//! How a thread arranges its terminals, in the drawer below it and in the panel next to it, and its
+//! side chats, which are only in the panel.
 
 use std::mem;
 
@@ -17,18 +18,27 @@ pub enum Split {
     Stacked,
 }
 
-/// Terminals that show at the same time.
+/// What is in a group. A terminal's id can't be mistaken for a side chat's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Terminals,
+    /// It is always alone.
+    SideChat,
+}
+
+/// Terminals that show at the same time, or a side chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
-    pub terminals: Vec<Id>,
+    pub kind: Kind,
+    pub members: Vec<Id>,
     pub split: Split,
 }
 
-/// Groups of terminals, of which one shows.
+/// Groups, of which one shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
     groups: Vec<Group>,
-    /// The terminal that was used last. Without one, there are no groups.
+    /// What was used last. Without it, there are no groups.
     active: Option<Id>,
 }
 
@@ -49,21 +59,29 @@ impl Layout {
         self.groups.is_empty()
     }
 
+    fn of_kind(&self, kind: Kind) -> impl Iterator<Item = &Id> {
+        self.groups.iter().filter(move |group| group.kind == kind).flat_map(|group| &group.members)
+    }
+
     pub fn terminals(&self) -> impl Iterator<Item = &Id> {
-        self.groups.iter().flat_map(|group| &group.terminals)
+        self.of_kind(Kind::Terminals)
     }
 
-    pub fn has(&self, terminal: &str) -> bool {
-        self.terminals().any(|known| &**known == terminal)
+    pub fn has(&self, member: &str) -> bool {
+        self.group_of(member).is_some()
     }
 
-    fn group_of(&self, terminal: &str) -> Option<usize> {
-        self.groups.iter().position(|group| group.terminals.iter().any(|known| &**known == terminal))
+    fn group_of(&self, member: &str) -> Option<usize> {
+        self.groups.iter().position(|group| group.members.iter().any(|known| &**known == member))
     }
 
-    pub fn activate(&mut self, terminal: &Id) {
-        if self.has(terminal) {
-            self.active = Some(terminal.clone());
+    pub fn kind_of(&self, member: &str) -> Option<Kind> {
+        Some(self.groups[self.group_of(member)?].kind)
+    }
+
+    pub fn activate(&mut self, member: &Id) {
+        if self.has(member) {
+            self.active = Some(member.clone());
         }
     }
 
@@ -75,14 +93,14 @@ impl Layout {
         self.active = Some(all[(index + step) % all.len()].clone());
     }
 
-    /// Adds a terminal with a group of its own, and shows it.
-    fn add(&mut self, terminal: Id) {
-        self.groups.push(Group { terminals: vec![terminal.clone()], split: Split::default() });
-        self.active = Some(terminal);
+    /// Adds something with a group of its own, and shows it.
+    fn add(&mut self, kind: Kind, member: Id) {
+        self.groups.push(Group { kind, members: vec![member.clone()], split: Split::default() });
+        self.active = Some(member);
     }
 
     pub fn can_split(&self) -> bool {
-        self.active_group().is_some_and(|group| group.terminals.len() < MOST_IN_GROUP)
+        self.active_group().is_some_and(|group| group.kind == Kind::Terminals && group.members.len() < MOST_IN_GROUP)
     }
 
     /// Adds a terminal behind the active one. Without room there, nothing happens.
@@ -93,31 +111,31 @@ impl Layout {
         let Some(active) = self.active.replace(terminal.clone()) else { return false };
         let Some(index) = self.group_of(&active) else { return false };
         let group = &mut self.groups[index];
-        let behind = group.terminals.iter().position(|known| *known == active).map_or(0, |place| place + 1);
-        group.terminals.insert(behind, terminal);
+        let behind = group.members.iter().position(|known| *known == active).map_or(0, |place| place + 1);
+        group.members.insert(behind, terminal);
         group.split = split;
         true
     }
 
-    /// Whatever is next to a terminal that goes is active then.
-    fn remove(&mut self, terminal: &str) {
-        let Some(index) = self.group_of(terminal) else { return };
+    /// Whatever is next to something that goes is active then.
+    fn remove(&mut self, member: &str) {
+        let Some(index) = self.group_of(member) else { return };
         let group = &mut self.groups[index];
-        let place = group.terminals.iter().position(|known| &**known == terminal).unwrap_or(0);
-        group.terminals.remove(place);
-        let mut next = group.terminals.get(place).or(group.terminals.last()).cloned();
-        if group.terminals.is_empty() {
+        let place = group.members.iter().position(|known| &**known == member).unwrap_or(0);
+        group.members.remove(place);
+        let mut next = group.members.get(place).or(group.members.last()).cloned();
+        if group.members.is_empty() {
             self.groups.remove(index);
             let neighbor = self.groups.get(index).or(self.groups.last());
-            next = neighbor.and_then(|group| group.terminals.first()).cloned();
+            next = neighbor.and_then(|group| group.members.first()).cloned();
         }
-        if self.active.as_deref() == Some(terminal) {
+        if self.active.as_deref() == Some(member) {
             self.active = next;
         }
     }
 }
 
-/// Where a terminal is.
+/// Where something is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     /// Below the thread.
@@ -163,14 +181,42 @@ impl Panels {
         }
     }
 
-    pub fn side_of(&self, terminal: &str) -> Option<Side> {
-        [Side::Drawer, Side::Panel].into_iter().find(|side| self.layout(*side).has(terminal))
+    pub fn side_of(&self, member: &str) -> Option<Side> {
+        [Side::Drawer, Side::Panel].into_iter().find(|side| self.layout(*side).has(member))
+    }
+
+    fn shown_of(&self, kind: Kind) -> impl Iterator<Item = &Id> {
+        let sides = [Side::Drawer, Side::Panel].into_iter().filter(|side| self.is_open(*side));
+        let groups = sides.filter_map(|side| self.layout(side).active_group());
+        groups.filter(move |group| group.kind == kind).flat_map(|group| &group.members)
     }
 
     /// The terminals that the user can see.
     pub fn shown(&self) -> impl Iterator<Item = &Id> {
-        let sides = [Side::Drawer, Side::Panel].into_iter().filter(|side| self.is_open(*side));
-        sides.filter_map(|side| self.layout(side).active_group()).flat_map(|group| &group.terminals)
+        self.shown_of(Kind::Terminals)
+    }
+
+    /// The side chat that the user can see.
+    pub fn shown_side_chat(&self) -> Option<&Id> {
+        self.shown_of(Kind::SideChat).next()
+    }
+
+    pub fn side_chats(&self) -> impl Iterator<Item = &Id> {
+        self.panel.of_kind(Kind::SideChat)
+    }
+
+    /// Opens the panel with a side chat in it.
+    pub fn show_side_chat(&mut self, side_chat: &Id) {
+        if !self.panel.has(side_chat) {
+            self.panel.add(Kind::SideChat, side_chat.clone());
+        }
+        self.panel.activate(side_chat);
+        self.is_panel_open = true;
+    }
+
+    /// Takes a side chat's tab away. The chat itself stays.
+    pub fn close_side_chat(&mut self, side_chat: &str) {
+        self.panel.remove(side_chat);
     }
 
     fn free_id(&self) -> Id {
@@ -194,7 +240,7 @@ impl Panels {
     /// Adds a terminal, and opens what it is in.
     pub fn add(&mut self, side: Side) -> Id {
         let terminal = self.free_id();
-        self.layout_mut(side).add(terminal.clone());
+        self.layout_mut(side).add(Kind::Terminals, terminal.clone());
         match side {
             Side::Drawer => self.is_drawer_open = true,
             Side::Panel => self.is_panel_open = true,
@@ -232,7 +278,7 @@ impl Panels {
         new.sort_by(|one, other| (one.len(), one).cmp(&(other.len(), other)));
         for terminal in new {
             let active = self.drawer.active.clone();
-            self.drawer.add(terminal);
+            self.drawer.add(Kind::Terminals, terminal);
             // It does not take the place of what the user looks at.
             self.drawer.active = active.or(self.drawer.active.take());
         }
@@ -250,7 +296,7 @@ mod tests {
     use super::*;
 
     fn names(layout: &Layout) -> Vec<Vec<&str>> {
-        layout.groups().iter().map(|group| group.terminals.iter().map(|id| &**id).collect()).collect()
+        layout.groups().iter().map(|group| group.members.iter().map(|id| &**id).collect()).collect()
     }
 
     fn ids(names: &[&str]) -> Vec<Id> {
@@ -320,6 +366,28 @@ mod tests {
         assert_eq!(names(&panels.panel), [["term-1"]]);
         assert_eq!(panels.follow(ids(&["term-2", "term-10"])), [mine]);
         assert!(panels.panel.is_empty());
+    }
+
+    #[test]
+    fn side_chats_are_tabs_among_the_terminals() {
+        let mut panels = Panels::default();
+        let terminal = panels.add(Side::Panel);
+        panels.show_side_chat(&"chat".into());
+        panels.show_side_chat(&"other".into());
+        panels.show_side_chat(&"chat".into());
+        assert_eq!(names(&panels.panel), [["term-1"], ["chat"], ["other"]]);
+        assert_eq!((panels.shown().count(), panels.shown_side_chat().map(|id| &**id)), (0, Some("chat")));
+        assert_eq!(panels.panel.kind_of("chat"), Some(Kind::SideChat));
+        assert_eq!(panels.split(Side::Panel, Split::Stacked), None, "there is no terminal to split");
+        // The server's terminals have nothing to do with them.
+        panels.follow(ids(&["term-1"]));
+        assert_eq!(panels.follow(Vec::new()), [terminal]);
+        assert_eq!(names(&panels.panel), [["chat"], ["other"]]);
+        panels.close_side_chat("chat");
+        assert_eq!(panels.shown_side_chat().map(|id| &**id), Some("other"));
+        panels.toggle_panel();
+        assert_eq!(panels.shown_side_chat(), None);
+        assert_eq!(panels.side_chats().count(), 1);
     }
 
     #[test]

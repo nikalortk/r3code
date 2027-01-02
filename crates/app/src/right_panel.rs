@@ -2,18 +2,18 @@
 //! open tab, or else a list of what there could be.
 
 use gpui::{
-    Div, Entity, FontWeight, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Div, Entity, FontWeight, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     model::Id,
-    terminal::panels::{Layout, Side},
+    terminal::panels::{Group, Kind, Layout, Side},
 };
 
 use crate::{
     assets::{Icon, icon},
     header::{self, Toggles},
-    panes::{Act, OnAct, Panes, on_click, tab},
+    panes::{Act, OnAct, Panes, TabLook, on_click, tab},
     terminal::TerminalView,
     theme::{fade, theme},
     ui,
@@ -92,19 +92,19 @@ impl Surface {
         }
     }
 
-    /// Whether R3 Code can show it already.
-    pub fn is_ready(self) -> bool {
-        self == Self::Terminal
+    /// Whether R3 Code can show it already. Not every thread can have side chats.
+    pub fn is_ready(self, can_chat: bool) -> bool {
+        self == Self::Terminal || self == Self::SideChat && can_chat
     }
 
     /// The one that a key stands for.
-    pub fn of_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|surface| surface.is_ready() && surface.key().eq_ignore_ascii_case(key))
+    pub fn of_key(key: &str, can_chat: bool) -> Option<Self> {
+        Self::ALL.into_iter().find(|surface| surface.is_ready(can_chat) && surface.key().eq_ignore_ascii_case(key))
     }
 
     /// The next one that can be shown, or the one before. After the last one comes the first.
-    pub fn next(from: Option<Self>, is_forward: bool) -> Option<Self> {
-        let ready: Vec<_> = Self::ALL.into_iter().filter(|surface| surface.is_ready()).collect();
+    pub fn next(from: Option<Self>, is_forward: bool, can_chat: bool) -> Option<Self> {
+        let ready: Vec<_> = Self::ALL.into_iter().filter(|surface| surface.is_ready(can_chat)).collect();
         let place = from.and_then(|from| ready.iter().position(|surface| *surface == from));
         let next = match place {
             Some(place) if is_forward => (place + 1) % ready.len(),
@@ -120,7 +120,10 @@ impl Surface {
 pub struct Panel<'a> {
     pub layout: &'a Layout,
     pub view: &'a dyn Fn(&Id) -> Option<Entity<TerminalView>>,
-    pub name: &'a dyn Fn(&Id) -> SharedString,
+    /// The side chat, if that is what shows.
+    pub side_chat: Option<AnyElement>,
+    pub can_chat: bool,
+    pub tab: &'a dyn Fn(Kind, &Id) -> TabLook,
     /// Where the bar's content begins.
     pub left: f32,
     /// The buttons that open the drawer and the panel.
@@ -133,11 +136,16 @@ pub struct Panel<'a> {
 }
 
 impl Panel<'_> {
-    pub fn show(&self) -> Div {
+    pub fn show(mut self) -> Div {
+        let side_chat = self.side_chat.take();
         let content = if self.layout.is_empty() {
             self.list()
+        } else if self.layout.active_group().is_some_and(|group| group.kind == Kind::SideChat) {
+            div().flex_1().min_h_0().children(side_chat)
         } else {
-            let Self { layout, view, name, on_act, .. } = *self;
+            let Self { layout, view, on_act, .. } = self;
+            // Only the drawer has a list with names.
+            let name = &|_: &Id| SharedString::default();
             div().flex_1().min_h_0().child(Panes { side: Side::Panel, layout, view, name, on_act }.show())
         };
         div().flex().flex_col().size_full().bg(theme().background).child(self.bar()).child(content)
@@ -156,7 +164,7 @@ impl Panel<'_> {
             .min_w_0()
             .gap(px(4.))
             .overflow_x_scroll()
-            .children(self.layout.groups().iter().filter_map(|group| self.tab(group.terminals.as_slice())));
+            .children(self.layout.groups().iter().filter_map(|group| self.tab(group)));
         let maximize = self.is_maximized.map(|is_maximized| {
             let symbol = if is_maximized { Icon::Minimize } else { Icon::Maximize };
             header::button("maximize", symbol).on_click(on_click(self.on_act, Act::Maximize))
@@ -186,27 +194,27 @@ impl Panel<'_> {
     }
 
     /// Terminals next to each other share a tab, which has the name of the one that is used.
-    fn tab(&self, terminals: &[Id]) -> Option<Stateful<Div>> {
+    fn tab(&self, group: &Group) -> Option<Stateful<Div>> {
         let active = self.layout.active();
-        let shown = terminals.iter().find(|terminal| Some(*terminal) == active);
-        let terminal = shown.or(terminals.first())?.clone();
+        let shown = group.members.iter().find(|member| Some(*member) == active);
+        let member = shown.or(group.members.first())?.clone();
         let is_active = shown.is_some();
         let press = |act: fn(Id, &MouseDownEvent) -> Act| {
-            let (on_act, terminal) = (self.on_act.clone(), terminal.clone());
+            let (on_act, member) = (self.on_act.clone(), member.clone());
             move |event: &MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
                 cx.stop_propagation();
-                on_act(&act(terminal.clone(), event), window, cx);
+                on_act(&act(member.clone(), event), window, cx);
             }
         };
-        let name = (self.name)(&terminal);
-        let tab = tab(("surface", &terminal), name, is_active, Act::Close(terminal.clone()), self.on_act)
+        let look = (self.tab)(group.kind, &member);
+        let tab = tab(("surface", &member), look, is_active, Act::Close(member.clone()), self.on_act)
             .gap(px(2.))
             .max_w(px(WIDEST_TAB))
             .hover(|style| style.bg(theme().accent))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, press(|terminal, _| Act::Close(terminal)))
-            .on_mouse_down(MouseButton::Right, press(|terminal, event| Act::TabMenu(terminal, event.position)))
-            .on_click(on_click(self.on_act, Act::Show(terminal.clone())));
+            .on_mouse_down(MouseButton::Middle, press(|member, _| Act::Close(member)))
+            .on_mouse_down(MouseButton::Right, press(|member, event| Act::TabMenu(member, event.position)))
+            .on_click(on_click(self.on_act, Act::Show(member.clone())));
         Some(tab)
     }
 
@@ -247,7 +255,7 @@ impl Panel<'_> {
             .child(icon(surface.icon(), 16., theme().foreground).flex_none())
             .child(ui::cut_off(surface.label()).flex_1())
             .child(key_hint(surface.key()));
-        if !surface.is_ready() {
+        if !surface.is_ready(self.can_chat) {
             return row.opacity(0.5);
         }
         let on_act = self.on_act.clone();
@@ -284,10 +292,16 @@ mod tests {
 
     #[test]
     fn keys_only_open_what_works() {
-        assert_eq!(Surface::of_key("t"), Some(Surface::Terminal));
-        assert_eq!(Surface::of_key("b"), None);
-        assert_eq!([Surface::next(None, true), Surface::next(None, false)], [Some(Surface::Terminal); 2]);
-        assert_eq!(Surface::next(Some(Surface::Terminal), true), Some(Surface::Terminal));
+        use Surface::{SideChat, Terminal};
+        assert_eq!(Surface::of_key("t", false), Some(Terminal));
+        assert_eq!(Surface::of_key("b", true), None);
+        assert_eq!([Surface::of_key("s", true), Surface::of_key("s", false)], [Some(SideChat), None]);
+        assert_eq!([Surface::next(None, true, false), Surface::next(None, false, false)], [Some(Terminal); 2]);
+        assert_eq!(
+            [Surface::next(None, true, true), Surface::next(None, false, true)],
+            [Some(Terminal), Some(SideChat)]
+        );
+        assert_eq!(Surface::next(Some(SideChat), true, true), Some(Terminal));
     }
 
     #[test]

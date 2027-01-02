@@ -1,4 +1,4 @@
-//! A change to a thread itself, such as another title.
+//! A change to a thread itself, such as another title, or a side chat that leaves it.
 
 use std::sync::Arc;
 
@@ -6,7 +6,9 @@ use serde::Serialize;
 
 use crate::{
     model::{Id, new_id},
+    prompt::SOURCE,
     shell::Shell,
+    side_chat,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -26,20 +28,48 @@ pub enum Change {
     Unpin,
     Rename(Arc<str>),
     Delete,
+    /// Deletes a side chat, but only if nothing was ever said in it.
+    DeleteUnused,
+    /// Starts a side chat with this id, which knows what was said in the thread so far.
+    StartSideChat(Id),
 }
 
 /// What the server gets to read.
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Payload<'a> {
-    #[serde(rename = "type")]
-    kind: &'a str,
-    command_id: &'a str,
-    thread_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    order_key: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<&'a str>,
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum Payload<'a> {
+    Change {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        command_id: &'a str,
+        thread_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        order_key: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        only_if_unused: Option<bool>,
+    },
+    Fork {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        command_id: &'a str,
+        created_by: &'a str,
+        creation_source: &'a str,
+        source_thread_id: &'a str,
+        target_thread_id: &'a str,
+        source_point: Point,
+        side_chat: bool,
+        title: &'a str,
+    },
+}
+
+/// Up to where a fork knows its source.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Point {
+    /// The end of the last turn that is over.
+    LatestStable,
 }
 
 impl Edit {
@@ -49,13 +79,33 @@ impl Edit {
 
     /// The name of the request that carries this edit, and what is in it.
     pub fn request(&self) -> (&'static str, Payload<'_>) {
-        let (kind, order_key, title) = match &self.change {
-            Change::Pin { order_key } => ("thread.pin", order_key.as_deref(), None),
-            Change::Unpin => ("thread.unpin", None, None),
-            Change::Rename(title) => ("thread.metadata.update", None, Some(&**title)),
-            Change::Delete => ("thread.delete", None, None),
+        let (command_id, thread_id) = (&*self.id, &*self.thread);
+        let change = |kind, order_key, title, only_if_unused| Payload::Change {
+            kind,
+            command_id,
+            thread_id,
+            order_key,
+            title,
+            only_if_unused,
         };
-        let payload = Payload { kind, command_id: &self.id, thread_id: &self.thread, order_key, title };
+        let payload = match &self.change {
+            Change::Pin { order_key } => change("thread.pin", order_key.as_deref(), None, None),
+            Change::Unpin => change("thread.unpin", None, None, None),
+            Change::Rename(title) => change("thread.metadata.update", None, Some(title), None),
+            Change::Delete => change("thread.delete", None, None, None),
+            Change::DeleteUnused => change("thread.delete", None, None, Some(true)),
+            Change::StartSideChat(side_chat) => Payload::Fork {
+                kind: "thread.fork",
+                command_id,
+                created_by: "user",
+                creation_source: SOURCE,
+                source_thread_id: thread_id,
+                target_thread_id: side_chat,
+                source_point: Point::LatestStable,
+                side_chat: true,
+                title: side_chat::TITLE,
+            },
+        };
         ("orchestration.dispatchCommand", payload)
     }
 }
@@ -110,6 +160,13 @@ mod tests {
         assert_eq!(payload(Change::Pin { order_key: None }), command("thread.pin"));
         assert_eq!(payload(Change::Unpin), command("thread.unpin"));
         assert_eq!(payload(Change::Delete), command("thread.delete"));
+        assert_eq!(payload(Change::DeleteUnused)["onlyIfUnused"], true);
+        assert_eq!(
+            payload(Change::StartSideChat("s".into())),
+            json!({ "type": "thread.fork", "commandId": "c", "createdBy": "user", "creationSource": "web",
+                "sourceThreadId": "t", "targetThreadId": "s", "sourcePoint": { "type": "latest_stable" },
+                "sideChat": true, "title": "Side chat" })
+        );
         assert_eq!(
             payload(Change::Rename("New".into())),
             json!({ "type": "thread.metadata.update", "commandId": "c", "threadId": "t", "title": "New" })

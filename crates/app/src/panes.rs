@@ -1,4 +1,4 @@
-//! Terminals next to each other, with the buttons that they have in common.
+//! Terminals next to each other, with the buttons that they have in common, and tabs.
 
 use std::rc::Rc;
 
@@ -8,6 +8,7 @@ use gpui::{
 };
 use r3code_core::{
     model::Id,
+    side_chat::Mark,
     terminal::panels::{Group, Layout, Side, Split},
 };
 
@@ -25,6 +26,7 @@ const LIST: f32 = 144.;
 const BUTTON_ROW: f32 = 22.;
 const TAB: f32 = 24.;
 const TAB_ICON: f32 = 12.;
+const DOT: f32 = 6.;
 
 /// What the user does with the drawer and the panel.
 #[derive(Clone, Debug)]
@@ -44,6 +46,8 @@ pub enum Act {
     /// The pointer is on one of the things that the panel could show, or on none.
     PointAt(Option<Surface>),
     Open(Surface),
+    /// Shows a side chat that is already there.
+    OpenSideChat(Id),
 }
 
 pub type OnAct = Rc<dyn Fn(&Act, &mut Window, &mut App)>;
@@ -94,7 +98,7 @@ impl Panes<'_> {
     /// The terminals that show at the same time. All of them are equally large.
     fn group(&self, group: &Group) -> Div {
         let is_stacked = group.split == Split::Stacked;
-        let panes = group.terminals.iter().enumerate().map(|(index, terminal)| {
+        let panes = group.members.iter().enumerate().map(|(index, terminal)| {
             let is_active = self.layout.active() == Some(terminal);
             div()
                 .flex_1()
@@ -186,10 +190,10 @@ impl Panes<'_> {
 
     fn list(&self) -> impl IntoElement {
         let groups = self.layout.groups();
-        let is_grouped = groups.iter().any(|group| group.terminals.len() > 1);
+        let is_grouped = groups.iter().any(|group| group.members.len() > 1);
         let groups = groups.iter().map(|group| {
             let header = is_grouped.then(|| group_header(group));
-            let tabs = group.terminals.iter().map(|terminal| self.tab(terminal));
+            let tabs = group.members.iter().map(|terminal| self.tab(terminal));
             div().flex().flex_col().flex_none().children(header).children(tabs)
         });
         div()
@@ -206,16 +210,22 @@ impl Panes<'_> {
 
     fn tab(&self, terminal: &Id) -> Stateful<Div> {
         let is_active = self.layout.active() == Some(terminal);
-        tab(("terminal", terminal), (self.name)(terminal), is_active, Act::Close(terminal.clone()), self.on_act)
-            .gap(px(4.))
-            .hover(|style| style.bg(fade(theme().accent, if is_active { 1. } else { 0.7 })))
-            .on_click(on_click(self.on_act, Act::Show(terminal.clone())))
+        tab(
+            ("terminal", terminal),
+            TabLook::terminal((self.name)(terminal)),
+            is_active,
+            Act::Close(terminal.clone()),
+            self.on_act,
+        )
+        .gap(px(4.))
+        .hover(|style| style.bg(fade(theme().accent, if is_active { 1. } else { 0.7 })))
+        .on_click(on_click(self.on_act, Act::Show(terminal.clone())))
     }
 }
 
 fn group_header(group: &Group) -> Div {
     let (symbol, name) = match group.split {
-        _ if group.terminals.len() == 1 => (Icon::Square, "Single"),
+        _ if group.members.len() == 1 => (Icon::Square, "Single"),
         Split::Stacked => (Icon::SquareSplitVertical, "Stacked"),
         Split::SideBySide => (Icon::SquareSplitHorizontal, "Side by side"),
     };
@@ -230,18 +240,41 @@ fn group_header(group: &Group) -> Div {
         .text_color(theme().muted)
         .child(icon(symbol, 12., theme().muted))
         .child(ui::cut_off(name).flex_1())
-        .child(SharedString::from(group.terminals.len().to_string()))
+        .child(SharedString::from(group.members.len().to_string()))
 }
 
-/// A terminal's name. Under the pointer, its icon becomes a button that closes it.
-pub fn tab(
-    (place, terminal): (&'static str, &Id),
+/// What a tab shows.
+pub struct TabLook {
     name: SharedString,
+    icon: Icon,
+    /// The color of the dot at its icon.
+    dot: Option<Hsla>,
+}
+
+impl TabLook {
+    pub fn terminal(name: SharedString) -> Self {
+        Self { name, icon: Icon::SquareTerminal, dot: None }
+    }
+
+    pub fn side_chat(name: SharedString, mark: Option<Mark>) -> Self {
+        let dot = mark.map(|mark| match mark {
+            Mark::Working => theme().muted,
+            Mark::Asks => theme().dot_working,
+        });
+        Self { name, icon: Icon::MessagesSquare, dot }
+    }
+}
+
+/// A terminal or a side chat by its name. Under the pointer, its icon becomes a button that closes
+/// it.
+pub fn tab(
+    (place, member): (&'static str, &Id),
+    look: TabLook,
     is_active: bool,
     close: Act,
     on_act: &OnAct,
 ) -> Stateful<Div> {
-    let group = SharedString::from(format!("{place}-{terminal}"));
+    let group = SharedString::from(format!("{place}-{member}"));
     let color = if is_active { theme().foreground } else { theme().muted };
     let symbol = |symbol, color: Hsla| icon(symbol, TAB_ICON, color);
     let button = div()
@@ -254,7 +287,16 @@ pub fn tab(
         .size(px(16.))
         .rounded(px(theme().round(4.)))
         .hover(|style| style.bg(theme().accent))
-        .child(div().group_hover(group.clone(), |style| style.invisible()).child(symbol(Icon::SquareTerminal, color)))
+        .child(
+            div()
+                .relative()
+                .group_hover(group.clone(), |style| style.invisible())
+                .child(symbol(look.icon, color))
+                .children(look.dot.map(|dot| {
+                    let dot = div().size(px(DOT)).rounded(px(theme().circle(DOT))).bg(dot);
+                    dot.absolute().top(px(-2.)).right(px(-2.))
+                })),
+        )
         .child(
             div()
                 .absolute()
@@ -283,5 +325,5 @@ pub fn tab(
         .text_color(color)
         .when(is_active, |tab| tab.bg(theme().accent))
         .child(button)
-        .child(ui::cut_off(name))
+        .child(ui::cut_off(look.name))
 }

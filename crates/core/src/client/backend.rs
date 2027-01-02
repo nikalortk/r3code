@@ -1,4 +1,4 @@
-//! Keeps the list of threads and the open thread current.
+//! Keeps the list of threads and the open threads current.
 
 use std::{future::pending, sync::Arc, time::Duration};
 
@@ -61,6 +61,8 @@ const USAGE_MAX_STALE_MS: u64 = 60_000;
 pub enum Command {
     /// Shows this thread and keeps it current, instead of the one before.
     Open(Option<Id>),
+    /// The same for a side chat, which shows next to the open thread.
+    OpenSideChat(Option<Id>),
     /// Loads what came before the oldest loaded turns.
     LoadHistory(Id),
     LoadImage(ImageRequest),
@@ -456,7 +458,8 @@ struct State {
     wanted: FxHashSet<Call>,
     shell: ShellState,
     shell_changed: bool,
-    open: Option<Id>,
+    /// The open thread, and the side chat next to it.
+    open: [Option<Id>; 2],
     /// The thread opened last comes first.
     threads: Vec<Loaded>,
     published_at: Instant,
@@ -483,7 +486,7 @@ impl State {
             wanted: FxHashSet::default(),
             shell: ShellState::default(),
             shell_changed: false,
-            open: None,
+            open: [None, None],
             threads: Vec::new(),
             published_at: Instant::now() - PUBLISH_INTERVAL,
             needs_configuration: false,
@@ -501,8 +504,8 @@ impl State {
         self.shell.set_environment(&environment.environment_id);
         _ = self.updates.send(Update::Connection(Connection::Online(environment.into())));
         self.call(Call::Shell);
-        if let Some(open) = self.open.clone() {
-            self.subscribe(&open);
+        for open in self.open.clone().iter().flatten() {
+            self.subscribe(open);
         }
         self.needs_configuration = true;
         for terminal in self.terminals.opened() {
@@ -527,7 +530,8 @@ impl State {
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Open(thread) => self.open(thread),
+            Command::Open(thread) => self.open(0, thread),
+            Command::OpenSideChat(thread) => self.open(1, thread),
             Command::LoadHistory(thread) => self.load_history(&thread),
             Command::LoadImage(request) => match &request.asset {
                 Asset::Upload(id) => self.draw_upload(id.clone(), request),
@@ -648,14 +652,21 @@ impl State {
         _ = self.updates.send(Update::Sent { prompt, result: failure.map_or(Ok(()), Err) });
     }
 
-    fn open(&mut self, id: Option<Id>) {
-        if self.open == id {
+    fn is_open(&self, id: &Id) -> bool {
+        self.open.iter().flatten().any(|open| open == id)
+    }
+
+    /// `place` says whether it is the open thread or the side chat.
+    fn open(&mut self, place: usize, id: Option<Id>) {
+        if self.open[place] == id {
             return;
         }
-        if let Some(before) = std::mem::replace(&mut self.open, id) {
+        if let Some(before) = std::mem::replace(&mut self.open[place], id)
+            && !self.is_open(&before)
+        {
             self.unsubscribe(&before);
         }
-        let Some(id) = self.open.clone() else { return };
+        let Some(id) = self.open[place].clone() else { return };
         match self.threads.iter().position(|loaded| loaded.thread.id == id) {
             Some(index) => {
                 self.threads[..=index].rotate_right(1);
@@ -672,7 +683,10 @@ impl State {
                     failures: 0,
                 };
                 self.threads.insert(0, loaded);
-                self.threads.truncate(KEPT_THREADS);
+                let oldest = self.threads.iter().rposition(|loaded| !self.is_open(&loaded.thread.id));
+                if let Some(oldest) = oldest.filter(|_| self.threads.len() > KEPT_THREADS) {
+                    self.threads.remove(oldest);
+                }
             }
         }
         self.subscribe(&id);
@@ -1332,29 +1346,28 @@ impl State {
 
     /// When [`Self::on_time`] has something to do next.
     fn due(&self) -> Option<Instant> {
-        let open = self.open.as_ref().and_then(|open| self.threads.first().filter(|loaded| loaded.thread.id == *open));
-        let has_changes = self.shell_changed || open.is_some_and(|open| open.is_changed);
+        let open = || self.threads.iter().filter(|loaded| self.is_open(&loaded.thread.id));
+        let has_changes = self.shell_changed || open().any(|open| open.is_changed);
         let publish = has_changes.then_some(self.published_at + PUBLISH_INTERVAL);
-        let subscribe = open.and_then(|open| open.subscribe_at);
-        publish.into_iter().chain(subscribe).min()
+        publish.into_iter().chain(open().filter_map(|open| open.subscribe_at)).min()
     }
 
     fn on_time(&mut self) {
         let now = Instant::now();
         if self.published_at + PUBLISH_INTERVAL <= now {
             self.publish();
-            let open = self.open.clone();
-            let is_answered = open
+            let is_answered = self.open[0]
+                .clone()
                 .is_none_or(|open| self.loaded(&open).is_some_and(|open| open.thread.is_loaded() || open.failures > 0));
             if is_answered && std::mem::take(&mut self.needs_configuration) {
                 self.call(Call::Configuration);
                 self.call(Call::Terminals);
             }
         }
-        if let Some(open) = self.open.clone()
-            && self.loaded(&open).is_some_and(|open| open.subscribe_at.is_some_and(|at| at <= now))
-        {
-            self.subscribe(&open);
+        for open in self.open.clone().iter().flatten() {
+            if self.loaded(open).is_some_and(|open| open.subscribe_at.is_some_and(|at| at <= now)) {
+                self.subscribe(open);
+            }
         }
     }
 
@@ -1364,18 +1377,19 @@ impl State {
             self.published_at = Instant::now();
             _ = self.updates.send(Update::Shell(Arc::new(self.shell.shell().clone())));
         }
-        let Some(open) = &self.open else { return };
-        let Some(loaded) = self.threads.first_mut().filter(|loaded| loaded.thread.id == *open) else { return };
-        let folder = self.shell.shell().folder(open);
-        let has_moved = loaded.thread.is_loaded() && loaded.cache.folder() != folder;
-        if (std::mem::take(&mut loaded.is_changed) || has_moved) && loaded.thread.is_loaded() {
-            self.published_at = Instant::now();
-            let timeline = Timeline::new(&loaded.thread, &mut loaded.cache, folder);
-            _ = self.updates.send(Update::Thread(ThreadUpdate {
-                id: open.clone(),
-                timeline: Arc::new(timeline),
-                has_history: loaded.thread.history_cursor().is_some(),
-            }));
+        for open in self.open.iter().flatten() {
+            let Some(loaded) = self.threads.iter_mut().find(|loaded| loaded.thread.id == *open) else { continue };
+            let folder = self.shell.shell().folder(open);
+            let has_moved = loaded.thread.is_loaded() && loaded.cache.folder() != folder;
+            if (std::mem::take(&mut loaded.is_changed) || has_moved) && loaded.thread.is_loaded() {
+                self.published_at = Instant::now();
+                let timeline = Timeline::new(&loaded.thread, &mut loaded.cache, folder);
+                _ = self.updates.send(Update::Thread(ThreadUpdate {
+                    id: open.clone(),
+                    timeline: Arc::new(timeline),
+                    has_history: loaded.thread.history_cursor().is_some(),
+                }));
+            }
         }
     }
 }
@@ -1497,6 +1511,42 @@ mod tests {
     }
 
     #[test]
+    fn a_side_chat_is_kept_current_next_to_its_thread() {
+        let (mut state, mut updates) = state();
+        connect(&mut state);
+        state.command(Command::Open(Some("a".into())));
+        state.command(Command::OpenSideChat(Some("s".into())));
+        let requests = sent(&mut state);
+        let threads = &requests[requests.len() - 2..];
+        for (request, id) in threads.iter().zip(["a", "s"]) {
+            assert_eq!(request["payload"]["threadId"], id, "neither takes the other's place");
+            state.receive(&chunk(request, &snapshot(1))).unwrap();
+        }
+        state.publish();
+        let shown = std::iter::from_fn(|| updates.try_recv().ok()).filter_map(|update| match update {
+            Update::Thread(thread) => Some(thread.id),
+            _ => None,
+        });
+        assert_eq!(shown.collect::<Vec<_>>(), ["a".into(), Id::from("s")]);
+
+        // It stays while the user goes through other threads, and comes back with the connection.
+        for index in 0..KEPT_THREADS {
+            state.command(Command::Open(Some(format!("t{index}").into())));
+        }
+        assert!(state.loaded("s").is_some() && state.threads.len() == KEPT_THREADS);
+        state.disconnected(&socket::Error::Lost.into());
+        connect(&mut state);
+        let threads: Vec<_> = sent(&mut state)
+            .into_iter()
+            .filter(|request| request["tag"] == "orchestration.subscribeThread")
+            .map(|request| request["payload"]["threadId"].clone())
+            .collect();
+        assert_eq!(threads, [format!("t{}", KEPT_THREADS - 1), "s".to_owned()]);
+        state.command(Command::OpenSideChat(None));
+        assert_eq!(sent(&mut state).len(), 1, "only the side chat ends");
+    }
+
+    #[test]
     fn updates_that_do_not_fit_start_over() {
         let (mut state, _updates) = state();
         connect(&mut state);
@@ -1572,7 +1622,7 @@ mod tests {
         sender.send(Command::Open(Some("a".into()))).unwrap();
         sender.send(Command::Reconnect).unwrap();
         assert!(!runtime.block_on(wait(&mut state, &mut commands, &mut results)));
-        assert_eq!(state.open.as_deref(), Some("a"), "what was asked for meanwhile counts");
+        assert_eq!(state.open[0].as_deref(), Some("a"), "what was asked for meanwhile counts");
         drop(sender);
         assert!(runtime.block_on(wait(&mut state, &mut commands, &mut results)), "the interface is gone");
     }
@@ -1708,6 +1758,7 @@ mod tests {
             thread: "a".into(),
             text: "Hello".into(),
             attachments: attachments.iter().map(|&id| id.into()).collect(),
+            references: Vec::new(),
             model: serde_json::from_str(r#"{"instanceId":"i","model":"m"}"#).unwrap(),
             target: crate::prompt::Target::Thread { is_steer: false },
         })

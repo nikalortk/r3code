@@ -1,12 +1,14 @@
 //! A prompt on its way to an agent, in a thread that exists or in a new one.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use serde::Serialize;
+use serde_json::{Value, json};
 
 use crate::{
     attachment::Kind,
     model::{Id, ModelSelection},
+    side_chat::Reference,
 };
 
 /// The server takes no longer texts, counted like JavaScript does.
@@ -15,7 +17,7 @@ const LONGEST_TITLE: usize = 50;
 /// Agents expect some text, so prompts with nothing but files say this.
 const NO_TEXT: &str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]";
 /// Says where threads come from. The server only knows its own clients.
-const SOURCE: &str = "web";
+pub(crate) const SOURCE: &str = "web";
 
 #[derive(Clone, Debug)]
 pub struct Prompt {
@@ -25,6 +27,8 @@ pub struct Prompt {
     pub text: Arc<str>,
     /// Files that were handed over before, by the ids they got then.
     pub attachments: Vec<Id>,
+    /// Other threads that the agent can read. They go behind the text.
+    pub references: Vec<Reference>,
     pub model: ModelSelection,
     pub target: Target,
 }
@@ -101,8 +105,10 @@ pub enum Payload<'a> {
 #[serde(rename_all = "camelCase")]
 pub struct Message<'a> {
     message_id: &'a str,
-    text: &'a str,
+    text: Cow<'a, str>,
     attachments: Vec<&'a Uploaded>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -114,9 +120,13 @@ pub enum Mode {
 impl Prompt {
     /// The name of the request that carries this prompt, and what is in it.
     pub fn request<'a>(&'a self, attachments: Vec<&'a Uploaded>) -> (&'static str, Payload<'a>) {
-        let text = if self.text.trim().is_empty() && !attachments.is_empty() { NO_TEXT } else { &*self.text };
+        let text = self.full_text(!attachments.is_empty());
+        let context = (!self.references.is_empty()).then(|| {
+            let records: Vec<_> = self.references.iter().map(Reference::record).collect();
+            json!({ "version": 1, "records": records })
+        });
         // Nothing else has this id, and an id may stand for a request and a message at once.
-        let message = Message { message_id: &self.id, text, attachments };
+        let message = Message { message_id: &self.id, text, attachments, context };
         match &self.target {
             Target::New { project, title, workspace, runtime_mode } => {
                 let payload = Payload::Launch {
@@ -152,6 +162,18 @@ impl Prompt {
     }
 }
 
+impl Prompt {
+    fn full_text(&self, has_files: bool) -> Cow<'_, str> {
+        let text = self.text.trim_end();
+        if !self.references.is_empty() {
+            let links = self.references.iter().map(Reference::markdown);
+            let parts = Some(text.to_owned()).filter(|text| !text.is_empty()).into_iter().chain(links);
+            return parts.collect::<Vec<_>>().join(" ").into();
+        }
+        if text.is_empty() && has_files { NO_TEXT.into() } else { (&*self.text).into() }
+    }
+}
+
 /// What a new thread is called until a model has thought of a title.
 pub fn title<'a>(text: &str, files: impl IntoIterator<Item = (Kind, &'a str)>) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -183,7 +205,15 @@ mod tests {
 
     fn prompt(text: &str, target: Target) -> Prompt {
         let model = ModelSelection { instance_id: "claude".into(), model: "opus".into(), options: Vec::new() };
-        Prompt { id: "c".into(), thread: "t".into(), text: text.into(), attachments: Vec::new(), model, target }
+        Prompt {
+            id: "c".into(),
+            thread: "t".into(),
+            text: text.into(),
+            attachments: Vec::new(),
+            references: Vec::new(),
+            model,
+            target,
+        }
     }
 
     #[test]
@@ -225,6 +255,20 @@ mod tests {
                 "modelSelection": { "instanceId": "claude", "model": "opus" }, "deliveryIntent": "steer",
                 "dispatchMode": { "type": "start_immediately" } })
         );
+    }
+
+    #[test]
+    fn references_go_behind_the_text() {
+        let reference = Reference { environment: "e".into(), thread: "s".into(), label: "Why".into() };
+        let sent = |text| {
+            let prompt =
+                Prompt { references: vec![reference.clone()], ..prompt(text, Target::Thread { is_steer: false }) };
+            serde_json::to_value(prompt.request(Vec::new()).1).unwrap()
+        };
+        let link = "[Why](t3-context://v1/thread/thread_s)";
+        assert_eq!(sent("Do it")["text"], format!("Do it {link}"));
+        assert_eq!(sent("")["text"], link);
+        assert_eq!(sent("")["context"], json!({ "version": 1, "records": [reference.record()] }));
     }
 
     #[test]

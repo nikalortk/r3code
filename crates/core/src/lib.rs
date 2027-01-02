@@ -21,6 +21,7 @@ pub mod prompt_link;
 pub mod raster;
 pub mod search;
 pub mod shell;
+pub mod side_chat;
 pub mod sidebar;
 pub mod terminal;
 pub mod theme;
