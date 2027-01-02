@@ -1,5 +1,5 @@
 //! What is around a thread: the drawer below it and the panel next to it, with their terminals,
-//! files and pull requests.
+//! files, side chats and pull requests.
 
 use std::{rc::Rc, sync::Arc};
 
@@ -28,9 +28,9 @@ use crate::{
     details,
     header::{self, Toggles},
     menu::{Choice, Item},
-    panes::{Act, OnAct, Panes},
+    panes::{Act, Label, OnAct, Panes},
     pull_request::PullRequestView,
-    right_panel::{Panel, Surface},
+    right_panel::{Panel, Ready, Surface},
     sidebar,
     terminal::{
         CloseTerminal, NewTerminal, NextTerminal, Notice, PreviousTerminal, SplitDown, SplitRight, TerminalView,
@@ -184,9 +184,12 @@ impl Root {
     }
 
     pub(super) fn panels_mut(&mut self) -> &mut Panels {
-        let thread = self.panel_thread();
-        let listed = self.around.listed_of(&thread);
-        self.around.panels.entry(thread).or_insert_with(|| {
+        self.panels_of(&self.panel_thread())
+    }
+
+    pub(super) fn panels_of(&mut self, thread: &Id) -> &mut Panels {
+        let listed = self.around.listed_of(thread);
+        self.around.panels.entry(thread.clone()).or_insert_with(|| {
             let mut panels = Panels::default();
             panels.follow(listed);
             panels
@@ -245,6 +248,41 @@ impl Root {
         }
     }
 
+    /// Where the panel's content begins in the window, and how wide it is.
+    pub(super) fn panel_extent(&self, window: &Window) -> Option<(f32, f32)> {
+        let window_width = f32::from(window.viewport_size().width);
+        let left = match self.panel_place(window)? {
+            // It has a line on that side.
+            PanelPlace::Beside(width) | PanelPlace::Sheet(width) => window_width - width + 1.,
+            PanelPlace::Maximized => self.docked_width(),
+        };
+        Some((left, window_width - left))
+    }
+
+    /// The side chat that the panel shows.
+    pub(super) fn shown_side_chat(&self, window: &Window) -> Option<Id> {
+        self.panel_place(window)?;
+        self.panels()?.shown_side_chat().cloned()
+    }
+
+    /// The side chat that the user typed into, if that was the last thing they used.
+    pub(super) fn typing_in_side_chat(&self) -> Option<&Id> {
+        match &self.around.typing_in {
+            Some(Page::SideChat(chat)) => Some(chat),
+            _ => None,
+        }
+    }
+
+    pub(super) fn around_of(&self, thread: &Id) -> Option<&Panels> {
+        self.around.panels.get(thread)
+    }
+
+    pub(super) fn close_tab_everywhere(&mut self, page: &Page) {
+        for panels in self.around.panels.values_mut() {
+            panels.layout_mut(Side::Panel).close(page);
+        }
+    }
+
     /// How much room there is in the panel.
     pub(super) fn panel_room(&self, window: &Window) -> f32 {
         match self.panel_place(window) {
@@ -259,12 +297,17 @@ impl Root {
             return 0.;
         }
         let window_height = f32::from(window.viewport_size().height);
-        let room = window_height - header::HEIGHT - self.composer_height(cx) - 2. * COMPOSER_MARGIN;
+        let room = window_height - header::HEIGHT - self.composer_height(&self.open, cx) - 2. * COMPOSER_MARGIN;
         drawer_height(self.preferences.drawer_height, window_height, room)
     }
 
     pub(super) fn page_height(&self, window: &Window, cx: &gpui::App) -> f32 {
         f32::from(window.viewport_size().height) - self.drawer_height(window, cx)
+    }
+
+    /// What the panel can show for the open thread.
+    fn ready(&self) -> Ready {
+        Ready { pull_request: self.pull_request().is_some(), side_chat: self.side_chat_obstacle().is_none() }
     }
 
     pub(super) fn on_act(cx: &Context<Self>) -> OnAct {
@@ -317,6 +360,8 @@ impl Root {
                 let terminal = panels.add(*side);
                 self.show_terminal(&terminal, window, cx);
             }
+            Act::Open(Surface::SideChat) => self.start_side_chat(&self.open.clone(), None, cx),
+            Act::OpenSideChat(id) => self.open_side_chat(id, window, cx),
             Act::Open(Surface::Terminal) => {
                 let terminal = panels.add(Side::Panel);
                 self.show_terminal(&terminal, window, cx);
@@ -334,8 +379,7 @@ impl Root {
                 };
                 if let Some(side) = side {
                     panels.layout_mut(side).activate(page);
-                    self.arrange(window, cx);
-                    self.focus_page(page, window, cx);
+                    self.show_page(page, window, cx);
                 }
             }
             Act::Keep(path) => {
@@ -345,9 +389,8 @@ impl Root {
             Act::Close(page) => self.close_pages(vec![page.clone()], window, cx),
             Act::File(act) => self.act_on_file(act, window, cx),
             Act::Offer(at) => {
-                let has_pull_request = self.pull_request().is_some();
-                let offer = |surface: Surface| Item::new(Choice::Open(surface), surface.is_ready(has_pull_request));
-                let offered = Surface::ALL.map(offer);
+                let ready = self.ready();
+                let offered = Surface::ALL.map(|surface| Item::new(Choice::Open(surface), surface.is_ready(ready)));
                 let choose = |this: &mut Self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>| {
                     if let Choice::Open(surface) = choice {
                         this.act(&Act::Open(*surface), window, cx);
@@ -399,10 +442,14 @@ impl Root {
         page.child(behind.on_any_mouse_down(lower()).on_mouse_down_out(lower()).child(card))
     }
 
-    /// Shows a terminal that was just added or chosen, and lets the user type into it.
     fn show_terminal(&mut self, terminal: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_page(&Page::Terminal(terminal.clone()), window, cx);
+    }
+
+    /// Shows something that was just added or chosen, and lets the user type there.
+    pub(super) fn show_page(&mut self, page: &Page, window: &mut Window, cx: &mut Context<Self>) {
         self.arrange(window, cx);
-        self.focus_terminal(terminal, window, cx);
+        self.focus_page(page, window, cx);
     }
 
     fn focus_terminal(&self, terminal: &Id, window: &mut Window, cx: &mut Context<Self>) {
@@ -414,6 +461,7 @@ impl Root {
     fn focus_page(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) {
         match page {
             Page::Terminal(terminal) => self.focus_terminal(terminal, window, cx),
+            Page::SideChat(chat) => self.focus_prompt(&Some(chat.clone()), window, cx),
             Page::PullRequest(reference) => {
                 if let Some(view) = self.pull_request_view(reference) {
                     view.update(cx, |view, cx| view.focus(window, cx));
@@ -445,10 +493,13 @@ impl Root {
         matches!(self.panel_place(window), Some(PanelPlace::Maximized | PanelPlace::Sheet(_)))
     }
 
-    /// Notices that the user types a prompt now.
+    /// Notices that the user types a prompt now, to the open thread or in the side chat.
     pub(super) fn follow_focus(&mut self, window: &Window, cx: &gpui::App) {
-        if self.draft().editor.read(cx).is_focused(window) {
-            self.around.typing_in = None;
+        let mut shown = self.shown_drafts();
+        if let Some((key, _)) = shown.find(|(_, draft)| draft.editor.read(cx).is_focused(window)) {
+            let side_chat = key.clone().filter(|_| self.is_side_chat(key));
+            drop(shown);
+            self.around.typing_in = side_chat.map(Page::SideChat);
         }
     }
 
@@ -497,9 +548,11 @@ impl Root {
                 view.update(cx, |view, cx| view.leave(cx));
             }
         }
+        self.arrange_side_chat(window, cx);
         self.arrange_files(window, cx);
         self.arrange_pull_requests(window, cx);
         self.fit_column(window, cx);
+        self.fit_editor(window, cx);
         // Nobody should write what they can't see.
         if self.covers_prompt(window) && self.draft().editor.read(cx).is_focused(window) {
             self.focus_panel(window, cx);
@@ -590,8 +643,8 @@ impl Root {
         }
     }
 
-    /// Finds someone else for the keys after a terminal is gone.
-    fn focus_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Finds someone else for the keys after a terminal or a side chat is gone.
+    pub(super) fn focus_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let side = self.panels().map(|panels| {
             let is_used = |side: &Side| panels.is_open(*side) && !panels.layout(*side).is_empty();
             [Side::Drawer, Side::Panel].into_iter().find(is_used)
@@ -603,18 +656,24 @@ impl Root {
         }
     }
 
-    /// Files and pull requests close at once. Terminals ask before, because their programs end then.
+    /// Files, side chats and pull requests close at once. Terminals ask before, because their programs
+    /// end then.
     fn close_pages(&mut self, pages: Vec<Page>, window: &mut Window, cx: &mut Context<Self>) {
-        let (mut terminals, mut pull_requests, mut others) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut terminals, mut side_chats) = (Vec::new(), Vec::new());
+        let (mut pull_requests, mut files) = (Vec::new(), Vec::new());
         for page in pages {
             match page {
                 Page::Terminal(terminal) => terminals.push(terminal),
+                Page::SideChat(chat) => side_chats.push(chat),
                 page @ Page::PullRequest(_) => pull_requests.push(page),
-                page => others.push(page),
+                page => files.push(page),
             }
         }
-        if !others.is_empty() {
-            self.close_files(&others, window, cx);
+        if !files.is_empty() {
+            self.close_files(&files, window, cx);
+        }
+        if !side_chats.is_empty() {
+            self.close_side_chats(&side_chats, window, cx);
         }
         if !pull_requests.is_empty() {
             self.close_pull_requests(&pull_requests, window, cx);
@@ -908,15 +967,18 @@ impl Root {
         Some(drawer)
     }
 
-    pub(super) fn panel(&self, on_act: &OnAct, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn panel(&self, on_act: &OnAct, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let thread = self.panel_thread();
+        let side_chat = self.side_chat_pane(on_act, window, cx);
         let (place, panels) = (self.panel_place(window)?, self.panels()?);
         let is_maximized = place == PanelPlace::Maximized;
         let left = if is_maximized && self.docked_width() == 0. { sidebar::AFTER_TOGGLE } else { 8. };
         let panel = Panel {
             layout: panels.layout(Side::Panel),
             view: &|terminal| self.terminal(terminal),
+            side_chat,
             name: &|terminal| self.around.name(&thread, terminal),
+            side_chat_label: &|chat| Label::side_chat(self.side_chat_name(chat), self.side_chat_mark(chat)),
             left,
             toggles: self.toggles(),
             is_maximized: (!matches!(place, PanelPlace::Sheet(_))).then_some(is_maximized),
@@ -924,7 +986,7 @@ impl Root {
             files: self.files(on_act, window, cx),
             pull_request: self.shown_pull_request().map(|view| kept(view).into_any_element()),
             look: &|reference| self.pull_request_look(reference, cx),
-            has_pull_request: self.pull_request().is_some(),
+            ready: self.ready(),
             on_act,
         };
         let content = div()
@@ -992,7 +1054,7 @@ impl Root {
                 return self.act(&Act::Toggle(Side::Panel), window, cx);
             }
             "enter" => self.around.chosen,
-            key => Surface::of_key(key),
+            key => Surface::of_key(key, self.ready()),
         };
         if let Some(surface) = surface {
             cx.stop_propagation();
@@ -1001,7 +1063,7 @@ impl Root {
     }
 
     fn choose_next(&mut self, is_forward: bool, cx: &mut Context<Self>) {
-        self.around.chosen = Surface::next(self.around.chosen, is_forward, self.pull_request().is_some());
+        self.around.chosen = Surface::next(self.around.chosen, is_forward, self.ready());
         cx.stop_propagation();
         cx.notify();
     }

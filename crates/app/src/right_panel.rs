@@ -26,6 +26,17 @@ const LIST: f32 = 320.;
 const ROW: f32 = 32.;
 const WIDEST_TAB: f32 = 144.;
 
+/// What the thread allows the panel to show, of what not every thread has.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ready {
+    pub pull_request: bool,
+    pub side_chat: bool,
+}
+
+impl Ready {
+    pub const ALL: Self = Self { pull_request: true, side_chat: true };
+}
+
 /// What the panel can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
@@ -95,23 +106,24 @@ impl Surface {
         }
     }
 
-    /// Whether R3 Code can show it already. A pull request also has to be there.
-    pub fn is_ready(self, has_pull_request: bool) -> bool {
+    /// Whether R3 Code can show it already, for a thread that is ready for this much.
+    pub fn is_ready(self, ready: Ready) -> bool {
         match self {
             Self::Terminal | Self::Files => true,
-            Self::PullRequest => has_pull_request,
+            Self::PullRequest => ready.pull_request,
+            Self::SideChat => ready.side_chat,
             _ => false,
         }
     }
 
     /// The one that a key stands for.
-    pub fn of_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|surface| surface.key().eq_ignore_ascii_case(key))
+    pub fn of_key(key: &str, ready: Ready) -> Option<Self> {
+        Self::ALL.into_iter().find(|surface| surface.is_ready(ready) && surface.key().eq_ignore_ascii_case(key))
     }
 
     /// The next one that can be shown, or the one before. After the last one comes the first.
-    pub fn next(from: Option<Self>, is_forward: bool, has_pull_request: bool) -> Option<Self> {
-        let ready: Vec<_> = Self::ALL.into_iter().filter(|surface| surface.is_ready(has_pull_request)).collect();
+    pub fn next(from: Option<Self>, is_forward: bool, ready: Ready) -> Option<Self> {
+        let ready: Vec<_> = Self::ALL.into_iter().filter(|surface| surface.is_ready(ready)).collect();
         let place = from.and_then(|from| ready.iter().position(|surface| *surface == from));
         let next = match place {
             Some(place) if is_forward => (place + 1) % ready.len(),
@@ -127,7 +139,12 @@ impl Surface {
 pub struct Panel<'a> {
     pub layout: &'a Layout,
     pub view: &'a dyn Fn(&Id) -> Option<Entity<TerminalView>>,
+    /// The side chat, if that is what shows.
+    pub side_chat: Option<AnyElement>,
+    /// What a terminal is called.
     pub name: &'a dyn Fn(&Id) -> SharedString,
+    /// What a side chat's tab says.
+    pub side_chat_label: &'a dyn Fn(&Id) -> Label,
     /// Where the bar's content begins.
     pub left: f32,
     /// The buttons that open the drawer and the panel.
@@ -142,19 +159,21 @@ pub struct Panel<'a> {
     pub pull_request: Option<AnyElement>,
     /// The icon and the colour that a pull request has in its state.
     pub look: &'a dyn Fn(&Reference) -> (Icon, Hsla),
-    /// Whether the thread has a pull request that could be opened.
-    pub has_pull_request: bool,
+    pub ready: Ready,
     pub on_act: &'a OnAct,
 }
 
 impl Panel<'_> {
     pub fn show(mut self) -> Div {
+        let side_chat = self.side_chat.take();
         let content = if let Some(files) = self.files.take() {
             files.flex_1().min_h_0()
         } else if let Some(page) = self.pull_request.take() {
             div().flex_1().min_h_0().child(page)
         } else if self.layout.is_empty() {
             self.list()
+        } else if matches!(self.layout.active(), Some(Page::SideChat(_))) {
+            div().flex_1().min_h_0().children(side_chat)
         } else {
             let Self { layout, view, name, on_act, .. } = self;
             div().flex_1().min_h_0().child(Panes { side: Side::Panel, layout, view, name, on_act }.show())
@@ -212,23 +231,22 @@ impl Panel<'_> {
         let page = used.or(shown.first())?;
         let (id, label) = match &page {
             Page::Terminal(terminal) => {
-                let symbol = Symbol::Icon(Icon::SquareTerminal);
-                (format!("surface-{terminal}"), Label { symbol, color: None, name: (self.name)(terminal) })
+                (format!("surface-{terminal}"), Label::new(Icon::SquareTerminal, (self.name)(terminal)))
             }
+            Page::SideChat(chat) => (format!("surface-{chat}"), (self.side_chat_label)(chat)),
             Page::Explorer => {
-                let symbol = Symbol::Icon(Surface::Files.icon());
-                ("surface-files".into(), Label { symbol, color: None, name: Surface::Files.label().into() })
+                ("surface-files".into(), Label::new(Surface::Files.icon(), Surface::Files.label().into()))
             }
             Page::File(path) => {
                 let (symbol, color) = file_icon(path);
                 let name = SharedString::new(name_of(path));
-                (format!("file-{path}"), Label { symbol, color: Some(color), name })
+                (format!("file-{path}"), Label { symbol, color: Some(color), dot: None, name })
             }
             Page::PullRequest(reference) => {
                 let (symbol, color) = (self.look)(reference);
                 let name = format!("#{}", reference.number).into();
                 let id = format!("pull-request-{}-{}", reference.repository, reference.number);
-                (id, Label { symbol: Symbol::Icon(symbol), color: Some(color), name })
+                (id, Label { symbol: Symbol::Icon(symbol), color: Some(color), dot: None, name })
             }
         };
         let press = |act: fn(Page, &MouseDownEvent) -> Act| {
@@ -296,7 +314,7 @@ impl Panel<'_> {
             .child(icon(surface.icon(), 16., theme().foreground).flex_none())
             .child(ui::cut_off(surface.label()).flex_1())
             .child(key_hint(surface.key()));
-        if !surface.is_ready(self.has_pull_request) {
+        if !surface.is_ready(self.ready) {
             return row.opacity(0.5);
         }
         let on_act = self.on_act.clone();
@@ -333,15 +351,22 @@ mod tests {
 
     #[test]
     fn keys_only_open_what_works() {
-        assert_eq!(Surface::of_key("t"), Some(Surface::Terminal));
-        assert_eq!(Surface::of_key("F"), Some(Surface::Files));
-        assert!(!Surface::Browser.is_ready(true));
-        assert!(!Surface::PullRequest.is_ready(false), "the thread has none");
-        let ends = |has| [Surface::next(None, true, has), Surface::next(None, false, has)];
-        assert_eq!(ends(false), [Some(Surface::Terminal), Some(Surface::Files)]);
-        assert_eq!(ends(true), [Some(Surface::Terminal), Some(Surface::PullRequest)]);
-        assert_eq!(Surface::next(Some(Surface::Terminal), true, false), Some(Surface::Files));
-        assert_eq!(Surface::next(Some(Surface::Files), true, false), Some(Surface::Terminal));
+        use Surface::{Browser, Files, PullRequest, SideChat, Terminal};
+        let none = Ready::default();
+        let all = Ready::ALL;
+        assert_eq!(Surface::of_key("t", none), Some(Terminal));
+        assert_eq!(Surface::of_key("F", none), Some(Files));
+        assert_eq!(Surface::of_key("b", all), None);
+        assert!(!Browser.is_ready(all));
+        assert_eq!([Surface::of_key("s", all), Surface::of_key("s", none)], [Some(SideChat), None]);
+        assert_eq!([Surface::of_key("p", all), Surface::of_key("p", none)], [Some(PullRequest), None]);
+        let ends = |ready| [Surface::next(None, true, ready), Surface::next(None, false, ready)];
+        assert_eq!(ends(none), [Some(Terminal), Some(Files)]);
+        assert_eq!(ends(all), [Some(Terminal), Some(SideChat)]);
+        assert_eq!(ends(Ready { side_chat: false, ..all }), [Some(Terminal), Some(PullRequest)]);
+        assert_eq!(Surface::next(Some(Files), true, all), Some(PullRequest));
+        assert_eq!(Surface::next(Some(PullRequest), true, all), Some(SideChat));
+        assert_eq!(Surface::next(Some(SideChat), true, all), Some(Terminal));
     }
 
     #[test]

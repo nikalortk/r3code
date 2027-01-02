@@ -438,6 +438,8 @@ pub struct Environment {
 pub struct Capabilities {
     /// Whether projects can be pinned.
     pub project_organization: bool,
+    /// Whether threads can have side chats.
+    pub side_chats: bool,
 }
 
 impl ThreadShell {

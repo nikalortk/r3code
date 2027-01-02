@@ -11,7 +11,7 @@ use r3code_core::pull_request::model::{Action, MergeMethod, Verdict};
 
 use crate::{
     assets::{Icon, icon},
-    right_panel::Surface,
+    right_panel::{Ready, Surface},
     text::Type,
     theme::{Fonts, fade, theme},
 };
@@ -601,8 +601,10 @@ impl Menu {
                 }
             }
             key => {
-                let Some(surface) = Surface::of_key(key) else { return };
-                let Some(index) = self.rows.iter().position(|row| row.item.choice == Choice::Open(surface)) else {
+                let Some(surface) = Surface::of_key(key, Ready::ALL) else { return };
+                let Some(index) =
+                    self.rows.iter().position(|row| row.item.is_enabled && row.item.choice == Choice::Open(surface))
+                else {
                     return;
                 };
                 self.choose(Spot::Main(index), cx);

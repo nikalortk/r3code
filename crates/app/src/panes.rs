@@ -1,4 +1,4 @@
-//! Terminals next to each other, with the buttons that they have in common.
+//! Terminals next to each other, with the buttons that they have in common, and tabs.
 
 use std::{rc::Rc, sync::Arc};
 
@@ -8,6 +8,7 @@ use gpui::{
 };
 use r3code_core::{
     model::Id,
+    side_chat::Mark,
     terminal::panels::{Group, Layout, Page, Side, Split},
 };
 
@@ -25,6 +26,7 @@ const LIST: f32 = 144.;
 const BUTTON_ROW: f32 = 22.;
 const TAB: f32 = 24.;
 const TAB_ICON: f32 = 12.;
+const DOT: f32 = 6.;
 
 /// What the user does with the drawer and the panel.
 #[derive(Clone, Debug)]
@@ -48,6 +50,8 @@ pub enum Act {
     /// The pointer is on one of the things that the panel could show, or on none.
     PointAt(Option<Surface>),
     Open(Surface),
+    /// Shows a side chat that is already there.
+    OpenSideChat(Id),
     File(FileAct),
 }
 
@@ -225,7 +229,7 @@ impl Panes<'_> {
     fn tab(&self, terminal: &Id) -> Stateful<Div> {
         let is_active = self.layout.active_terminal() == Some(terminal);
         let page = Page::Terminal(terminal.clone());
-        let label = Label { symbol: Symbol::Icon(Icon::SquareTerminal), color: None, name: (self.name)(terminal) };
+        let label = Label::new(Icon::SquareTerminal, (self.name)(terminal));
         tab(format!("terminal-{terminal}").into(), label, is_active, Act::Close(page.clone()), self.on_act)
             .gap(px(4.))
             .hover(|style| style.bg(fade(theme().accent, if is_active { 1. } else { 0.7 })))
@@ -258,7 +262,23 @@ pub struct Label {
     pub symbol: Symbol,
     /// Of the symbol, unless it is that of the text.
     pub color: Option<Hsla>,
+    /// The color of the dot at the symbol.
+    pub dot: Option<Hsla>,
     pub name: SharedString,
+}
+
+impl Label {
+    pub fn new(icon: Icon, name: SharedString) -> Self {
+        Self { symbol: Symbol::Icon(icon), color: None, dot: None, name }
+    }
+
+    pub fn side_chat(name: SharedString, mark: Option<Mark>) -> Self {
+        let dot = mark.map(|mark| match mark {
+            Mark::Working => theme().muted,
+            Mark::Asks => theme().dot_working,
+        });
+        Self { dot, ..Self::new(Icon::MessagesSquare, name) }
+    }
 }
 
 /// A tab's name. Under the pointer, its icon becomes a button that closes it. `group` is a name
@@ -276,7 +296,12 @@ pub fn tab(group: SharedString, label: Label, is_active: bool, close: Act, on_ac
         .size(px(16.))
         .rounded(px(theme().round(4.)))
         .hover(|style| style.bg(theme().accent))
-        .child(div().group_hover(group.clone(), |style| style.invisible()).child(picture))
+        .child(div().relative().group_hover(group.clone(), |style| style.invisible()).child(picture).children(
+            label.dot.map(|dot| {
+                let dot = div().size(px(DOT)).rounded(px(theme().circle(DOT))).bg(dot);
+                dot.absolute().top(px(-2.)).right(px(-2.))
+            }),
+        ))
         .child(
             div()
                 .absolute()

@@ -10,6 +10,7 @@ use gpui::{
 use r3code_core::{
     model::{Id, ModelSelection},
     models::{Label, Models},
+    side_chat::Reference,
     theme::css::Part,
 };
 
@@ -47,6 +48,8 @@ pub enum Press {
     /// Shows an attached image in full.
     Open(Id),
     Remove(Id),
+    /// Takes away what refers to a side chat.
+    RemoveReference(Id),
     Retry(Id),
     /// Shows the models there are.
     Model,
@@ -104,6 +107,7 @@ impl Model {
 pub struct Content<'a> {
     pub editor: &'a Entity<Editor>,
     pub files: &'a [Attached],
+    pub references: &'a [Reference],
     pub model: Model,
     pub action: Action,
     /// Whether the prompt is on its way.
@@ -120,9 +124,10 @@ pub fn text_width(width: f32) -> f32 {
 }
 
 /// The height of a box of this width, which grows with the text and the files.
-pub fn height(width: f32, editor: &Editor, files: &[Attached]) -> f32 {
-    let files = if files.is_empty() { 0. } else { attachments::height(files, text_width(width)) + FILES_BELOW };
-    AROUND + files + editor.height()
+pub fn height(width: f32, editor: &Editor, files: &[Attached], references: &[Reference]) -> f32 {
+    let attached = attachments::height(files, references.len(), text_width(width));
+    let attached = if attached > 0. { attached + FILES_BELOW } else { 0. };
+    AROUND + attached + editor.height()
 }
 
 /// A notice stands out above the space that the box itself takes up.
@@ -134,13 +139,14 @@ pub fn composer(
     window: &Window,
     cx: &mut App,
 ) -> Div {
-    let Content { editor, files, model, action, is_sending, awaits_drop, sky, notice } = content;
-    let files_shown = (!files.is_empty()).then(|| attachments(files, text_width(width), images, on_press, window, cx));
+    let Content { editor, files, references, model, action, is_sending, awaits_drop, sky, notice } = content;
+    let files_shown = (!files.is_empty() || !references.is_empty())
+        .then(|| attachments(files, references, text_width(width), images, on_press, window, cx));
     div()
         .relative()
         .flex_none()
         .w(px(width))
-        .h(px(height(width, editor.read(cx), files)))
+        .h(px(height(width, editor.read(cx), files, references)))
         .children(notice.map(|notice| notice.absolute().left(px(22.)).top(px(-NOTICE))))
         .child(
             input(editor, files_shown, &model, action_button(action, is_sending, sky, on_press), on_press, window, cx)

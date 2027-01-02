@@ -703,6 +703,7 @@ impl Look {
                 icon(Symbol::Icon(Icon::Image), theme().link, 0.25)
             }
             Some(InlineIcon::Image) => icon(Symbol::Icon(Icon::Image), theme().muted, 0.),
+            Some(InlineIcon::Thread) => icon(Symbol::Icon(Icon::MessagesSquare), theme().muted, 0.),
             Some(InlineIcon::Attachment) => icon(Symbol::Icon(Icon::File), theme().muted, 0.),
         }
     }

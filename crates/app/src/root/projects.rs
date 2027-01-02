@@ -206,6 +206,11 @@ impl Root {
         self.unfinished_clone(&self.current_project()?.id)
     }
 
+    /// The one that keeps this prompt from being sent. Side chats have nothing to do with it.
+    pub(super) fn clone_at(&self, key: &Option<Id>) -> Option<&Cloning> {
+        self.clone_here().filter(|_| *key == self.open)
+    }
+
     pub(super) fn clone_notice(&self, clone: &Cloning, on_press: &OnPress) -> Div {
         let button = |id, label, press: Press| {
             let on_press = on_press.clone();

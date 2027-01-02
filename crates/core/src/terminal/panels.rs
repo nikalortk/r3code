@@ -1,5 +1,5 @@
 //! How a thread arranges its terminals, in the drawer below it and in the panel next to it, and the
-//! files and pull requests that the panel has, too.
+//! files, side chats and pull requests that the panel has, too.
 
 use std::{mem, sync::Arc};
 
@@ -36,6 +36,8 @@ pub enum Page {
     Explorer,
     /// One of these files, or one from elsewhere with its whole path.
     File(Arc<str>),
+    /// Another conversation, by the id of its thread.
+    SideChat(Id),
     PullRequest(Arc<Reference>),
 }
 
@@ -48,6 +50,7 @@ pub enum Tab {
         /// Otherwise the next file that the user looks at takes its place.
         is_kept: bool,
     },
+    SideChat(Id),
     PullRequest(Target),
 }
 
@@ -57,6 +60,7 @@ impl Tab {
             (Self::Terminals(group), Page::Terminal(terminal)) => group.terminals.contains(terminal),
             (Self::Explorer, Page::Explorer) => true,
             (Self::File { path, .. }, Page::File(file)) => path == file,
+            (Self::SideChat(chat), Page::SideChat(known)) => chat == known,
             (Self::PullRequest(target), Page::PullRequest(reference)) => target.reference == *reference,
             _ => false,
         }
@@ -68,6 +72,7 @@ impl Tab {
             Self::Terminals(group) => group.terminals.first().cloned().map(Page::Terminal),
             Self::Explorer => Some(Page::Explorer),
             Self::File { path, .. } => Some(Page::File(path.clone())),
+            Self::SideChat(chat) => Some(Page::SideChat(chat.clone())),
             Self::PullRequest(target) => Some(Page::PullRequest(target.reference.clone())),
         }
     }
@@ -133,6 +138,14 @@ impl Layout {
     pub fn files(&self) -> impl Iterator<Item = &Arc<str>> {
         self.tabs.iter().filter_map(|tab| match tab {
             Tab::File { path, .. } => Some(path),
+            _ => None,
+        })
+    }
+
+    /// The side chats that have a tab.
+    pub fn side_chats(&self) -> impl Iterator<Item = &Id> {
+        self.tabs.iter().filter_map(|tab| match tab {
+            Tab::SideChat(chat) => Some(chat),
             _ => None,
         })
     }
@@ -215,6 +228,14 @@ impl Layout {
         self.active = Some(page);
     }
 
+    fn open_side_chat(&mut self, chat: &Id) {
+        let page = Page::SideChat(chat.clone());
+        if self.tab_of(&page).is_none() {
+            self.tabs.push(Tab::SideChat(chat.clone()));
+        }
+        self.active = Some(page);
+    }
+
     /// Shows a pull request. It gets a tab if it has none yet.
     pub fn open_pull_request(&mut self, target: Target) {
         let page = Page::PullRequest(target.reference.clone());
@@ -275,7 +296,8 @@ impl Layout {
         }
     }
 
-    /// Takes the tab of a file, a pull request or the explorer away.
+    /// Takes the tab of a file, a side chat, a pull request or the explorer away. A side chat itself
+    /// stays.
     pub fn close(&mut self, page: &Page) {
         if let Some(index) = self.tab_of(page).filter(|index| !matches!(self.tabs[*index], Tab::Terminals(_))) {
             self.remove_tab(index);
@@ -367,6 +389,20 @@ impl Panels {
     pub fn shown(&self) -> impl Iterator<Item = &Id> {
         let sides = [Side::Drawer, Side::Panel].into_iter().filter(|side| self.is_open(*side));
         sides.filter_map(|side| self.layout(side).active_group()).flat_map(|group| &group.terminals)
+    }
+
+    /// The side chat that the user can see.
+    pub fn shown_side_chat(&self) -> Option<&Id> {
+        match self.panel.active()? {
+            Page::SideChat(chat) if self.is_panel_open => Some(chat),
+            _ => None,
+        }
+    }
+
+    /// Opens the panel with a side chat in it.
+    pub fn show_side_chat(&mut self, chat: &Id) {
+        self.panel.open_side_chat(chat);
+        self.open_panel();
     }
 
     fn free_id(&self) -> Id {
@@ -512,6 +548,9 @@ mod tests {
         panels.toggle_card(false);
         panels.toggle_panel();
         assert!(!panels.shows_card(false), "the panel opened instead");
+        panels.toggle_card(false);
+        panels.show_side_chat(&"chat".into());
+        assert!(!panels.shows_card(false), "and so does a side chat");
     }
 
     #[test]
@@ -550,6 +589,26 @@ mod tests {
     }
 
     #[test]
+    fn side_chats_are_tabs_among_the_others() {
+        let mut panels = Panels::default();
+        let terminal = panels.add(Side::Panel);
+        for chat in ["chat", "other", "chat"] {
+            panels.show_side_chat(&chat.into());
+        }
+        assert_eq!(files(&panels.panel), ["terminals", "chat", "other"]);
+        assert_eq!((panels.shown().count(), panels.shown_side_chat().map(|id| &**id)), (0, Some("chat")));
+        assert_eq!(panels.split(Side::Panel, Split::Stacked), None, "there is no terminal to split");
+        // The server's terminals have nothing to do with them.
+        panels.follow(ids(&["term-1"]));
+        assert_eq!(panels.follow(Vec::new()), [terminal]);
+        panels.panel.close(&Page::SideChat("chat".into()));
+        assert_eq!(panels.shown_side_chat().map(|id| &**id), Some("other"));
+        panels.toggle_panel();
+        assert_eq!(panels.shown_side_chat(), None);
+        assert_eq!(panels.panel.side_chats().count(), 1);
+    }
+
+    #[test]
     fn closed_terminals_do_not_come_back() {
         let mut panels = Panels::default();
         panels.toggle_drawer();
@@ -568,6 +627,7 @@ mod tests {
             Tab::Terminals(_) => "terminals".to_owned(),
             Tab::Explorer => "explorer".to_owned(),
             Tab::File { path, is_kept } => format!("{path}{}", if *is_kept { "" } else { "?" }),
+            Tab::SideChat(chat) => chat.to_string(),
             Tab::PullRequest(target) => format!("#{}", target.reference.number),
         };
         layout.tabs().iter().map(name).collect()

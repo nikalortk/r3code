@@ -208,6 +208,7 @@ async fn starts_a_thread_with_a_file() {
         thread: "new".into(),
         text: "Read this".into(),
         attachments: vec!["file".into()],
+        references: Vec::new(),
         model: ModelSelection { instance_id: "i".into(), model: "m".into(), options: Vec::new() },
         target: Target::New {
             project: "p".into(),
@@ -241,10 +242,11 @@ async fn changes_a_thread() {
     };
     assert_eq!(edited("a", Change::Rename("Better".into())).await, Ok(()));
     assert_eq!(edited("gone", Change::Delete).await, Err("No such thread".into()));
+    assert_eq!(edited("a", Change::StartSideChat("s".into())).await, Ok(()));
     let commands = std::iter::from_fn(|| requests.try_recv().ok())
         .filter(|request| request["tag"] == "orchestration.dispatchCommand")
         .map(|request| request["payload"]["type"].clone());
-    assert_eq!(commands.collect::<Vec<_>>(), ["thread.metadata.update", "thread.delete"]);
+    assert_eq!(commands.collect::<Vec<_>>(), ["thread.metadata.update", "thread.delete", "thread.fork"]);
 }
 
 #[tokio::test]

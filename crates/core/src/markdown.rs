@@ -310,6 +310,8 @@ pub enum InlineIcon {
     Globe,
     File,
     Image,
+    /// Another thread.
+    Thread,
     Attachment,
 }
 
@@ -944,7 +946,11 @@ impl<'a> AttachmentRef<'a> {
     }
 
     fn icon(&self) -> InlineIcon {
-        if self.kind == "image" { InlineIcon::Image } else { InlineIcon::Attachment }
+        match self.kind {
+            "image" => InlineIcon::Image,
+            "thread" => InlineIcon::Thread,
+            _ => InlineIcon::Attachment,
+        }
     }
 }
 
@@ -1409,6 +1415,7 @@ mod tests {
         assert_eq!(prompt("a\nb <b>c</b>"), "p(a\nb <b>c</b>)");
         assert_eq!(prompt("see ![image.png](t3-context://v1/image/image_1) , ok"), "p(see {<Image>image.png} , ok)");
         assert_eq!(prompt("[CV.pdf](t3-context://v1/file/file_1)"), "p({<Attachment>CV.pdf})");
+        assert_eq!(prompt("[Why](t3-context://v1/thread/thread_1)"), "p({<Thread>Why})");
     }
 
     #[test]

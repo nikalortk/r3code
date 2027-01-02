@@ -1,4 +1,4 @@
-//! The files of a prompt that is being written: small pictures, and a list of everything else.
+//! What goes along with a prompt that is being written: small pictures, and a list of everything else.
 
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use r3code_core::{
     client::{Asset, ImageRequest},
     model::Id,
     raster::Fit,
+    side_chat::{self, Reference},
 };
 
 use crate::{
@@ -50,10 +51,10 @@ pub enum Progress {
     Failed(SharedString),
 }
 
-/// What the files take up in a box of this width.
-pub fn height(files: &[Attached], width: f32) -> f32 {
+/// What the files and the references take up in a box of this width.
+pub fn height(files: &[Attached], references: usize, width: f32) -> f32 {
     let images = files.iter().filter(|attached| attached.file.is_image()).count();
-    let others = files.len() - images;
+    let others = files.len() - images + references;
     let in_row = (((width + GAP) / (SIDE + GAP)) as usize).max(1);
     let rows = images.div_ceil(in_row) as f32;
     let pictures = (rows * (SIDE + GAP) - GAP).max(0.);
@@ -64,6 +65,7 @@ pub fn height(files: &[Attached], width: f32) -> f32 {
 
 pub fn attachments(
     files: &[Attached],
+    references: &[Reference],
     width: f32,
     images: &Entity<Images>,
     on_press: &OnPress,
@@ -83,11 +85,13 @@ pub fn attachments(
         .flex_none()
         .gap(px(GAP))
         .w(px(width))
-        .h(px(height(files, width)))
+        .h(px(height(files, references.len(), width)))
         .overflow_y_scroll()
         .when(!tiles.is_empty(), |all| all.child(div().flex().flex_none().flex_wrap().gap(px(GAP)).children(tiles)))
-        .when(!others.is_empty(), |all| {
-            all.child(div().flex_none().children(others.into_iter().map(|attached| line(attached, on_press))))
+        .when(!others.is_empty() || !references.is_empty(), |all| {
+            let references = references.iter().map(|reference| reference_line(reference, on_press));
+            let files = others.into_iter().map(|attached| line(attached, on_press));
+            all.child(div().flex_none().children(references).children(files))
         })
         .into_any_element()
 }
@@ -212,6 +216,23 @@ fn line(attached: &Attached, on_press: &OnPress) -> impl IntoElement + use<> {
         .child(button("remove", Icon::X, 14.).on_click(pressed(on_press, Press::Remove(id.clone()))))
 }
 
+fn reference_line(reference: &Reference, on_press: &OnPress) -> impl IntoElement + use<> {
+    let Reference { thread, label, .. } = reference;
+    let id = SharedString::from(format!("remove-reference-{thread}"));
+    let remove = ui::icon_button(id, Icon::X, 24., 14., theme().muted).cursor_pointer();
+    div()
+        .flex()
+        .items_center()
+        .h(px(LINE))
+        .gap(px(8.))
+        .child(icon(Icon::MessagesSquare, 16., theme().muted))
+        .child(ui::cut_off(ui::shared(label)).flex_shrink(1.))
+        .when(**label != *side_chat::TITLE, |line| {
+            line.child(div().flex_none().text_size(px(12.)).text_color(theme().muted).child(side_chat::TITLE))
+        })
+        .child(remove.on_click(pressed(on_press, Press::RemoveReference(thread.clone()))))
+}
+
 fn pressed(on_press: &OnPress, press: Press) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
     let on_press = on_press.clone();
     move |_, window, cx| on_press(&press, window, cx)
@@ -234,7 +255,9 @@ mod tests {
             images.chain((0..others).map(|_| file("b.txt", b"b"))).collect()
         };
         // Three pictures fit next to each other here.
-        let height = |images, others| height(&files(images, others), 208.);
+        let with_references = |references| height(&files(1, 0), references, 208.);
+        assert_eq!([with_references(0), with_references(2)], [64., 128.]);
+        let height = |images, others| height(&files(images, others), 0, 208.);
         assert_eq!(height(0, 0), 0.);
         assert_eq!([height(1, 0), height(3, 0), height(4, 0)], [64., 64., 136.]);
         assert_eq!([height(0, 2), height(1, 1)], [56., 100.]);

@@ -69,8 +69,8 @@ pub(super) struct Files {
     /// The views, with the one that was shown last at the end.
     recent: Vec<Place>,
     shown: Shown,
-    /// How far the open thread's agent was when the files were read.
-    last_work: Option<(Id, usize)>,
+    /// How far the agents of the open thread and of the side chat were when the files were read.
+    last_work: [Option<(Id, usize)>; 2],
 }
 
 /// How wide the explorer next to a file is, in a panel with this width.
@@ -137,7 +137,7 @@ impl Root {
 
     pub(super) fn focus_file_page(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) {
         match page {
-            Page::Terminal(_) | Page::PullRequest(_) => {}
+            Page::Terminal(_) | Page::SideChat(_) | Page::PullRequest(_) => {}
             Page::Explorer => {
                 if let Some(explorer) = self.explorer() {
                     explorer.update(cx, |explorer, cx| explorer.focus(window, cx));
@@ -246,8 +246,10 @@ impl Root {
     fn use_files(&mut self, page: Page, window: &Window, cx: &mut Context<Self>) {
         self.around.typing_in = Some(page);
         // Otherwise Ctrl+C would copy that instead of what is selected here.
-        self.thread.update(cx, |thread, cx| thread.deselect(cx));
-        self.draft().editor.clone().update(cx, |editor, cx| editor.deselect(window, cx));
+        self.deselect(cx);
+        for (_, draft) in self.shown_drafts() {
+            draft.editor.update(cx, |editor, cx| editor.deselect(window, cx));
+        }
     }
 
     fn save_file(&self, place: &Place, cx: &mut Context<Self>) {
@@ -504,9 +506,16 @@ impl Root {
     }
 
     /// Looks at the files again after the agent has done more.
-    pub(super) fn follow_work(&mut self, work: Option<&(Id, usize)>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.around.files.last_work.as_ref() != work {
-            self.around.files.last_work = work.cloned();
+    pub(super) fn follow_work(
+        &mut self,
+        key: &Option<Id>,
+        work: Option<&(Id, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let place = usize::from(self.is_side_chat(key));
+        if self.around.files.last_work[place].as_ref() != work {
+            self.around.files.last_work[place] = work.cloned();
             self.refresh_files(window, cx);
         }
     }
@@ -635,7 +644,7 @@ impl Root {
         let content = div().flex().flex_col();
         let project = self.folder_name();
         let path = match self.panel_page()? {
-            Page::Terminal(_) | Page::PullRequest(_) => return None,
+            Page::Terminal(_) | Page::SideChat(_) | Page::PullRequest(_) => return None,
             Page::Explorer => {
                 let explorer = self.explorer().map(kept);
                 return Some(
