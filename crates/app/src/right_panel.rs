@@ -6,14 +6,16 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
+    files::name_of,
     model::Id,
-    terminal::panels::{Layout, Side},
+    terminal::panels::{Layout, Page, Side, Tab},
 };
 
 use crate::{
-    assets::{Icon, icon},
+    assets::{Icon, Symbol, icon},
+    files::file_icon,
     header::{self, Toggles},
-    panes::{Act, OnAct, Panes, on_click, tab},
+    panes::{Act, Label, OnAct, Panes, on_click, tab},
     terminal::TerminalView,
     theme::{fade, theme},
     ui,
@@ -94,7 +96,7 @@ impl Surface {
 
     /// Whether R3 Code can show it already.
     pub fn is_ready(self) -> bool {
-        self == Self::Terminal
+        matches!(self, Self::Terminal | Self::Files)
     }
 
     /// The one that a key stands for.
@@ -129,15 +131,19 @@ pub struct Panel<'a> {
     pub is_maximized: Option<bool>,
     /// What Enter opens from the list.
     pub chosen: Option<Surface>,
+    /// The open file with the explorer next to it, if that is what shows.
+    pub files: Option<Div>,
     pub on_act: &'a OnAct,
 }
 
 impl Panel<'_> {
-    pub fn show(&self) -> Div {
-        let content = if self.layout.is_empty() {
+    pub fn show(mut self) -> Div {
+        let content = if let Some(files) = self.files.take() {
+            files.flex_1().min_h_0()
+        } else if self.layout.is_empty() {
             self.list()
         } else {
-            let Self { layout, view, name, on_act, .. } = *self;
+            let Self { layout, view, name, on_act, .. } = self;
             div().flex_1().min_h_0().child(Panes { side: Side::Panel, layout, view, name, on_act }.show())
         };
         div().flex().flex_col().size_full().bg(theme().background).child(self.bar()).child(content)
@@ -156,7 +162,7 @@ impl Panel<'_> {
             .min_w_0()
             .gap(px(4.))
             .overflow_x_scroll()
-            .children(self.layout.groups().iter().filter_map(|group| self.tab(group.terminals.as_slice())));
+            .children(self.layout.tabs().iter().filter_map(|tab| self.tab(tab)));
         let maximize = self.is_maximized.map(|is_maximized| {
             let symbol = if is_maximized { Icon::Minimize } else { Icon::Maximize };
             header::button("maximize", symbol).on_click(on_click(self.on_act, Act::Maximize))
@@ -186,27 +192,51 @@ impl Panel<'_> {
     }
 
     /// Terminals next to each other share a tab, which has the name of the one that is used.
-    fn tab(&self, terminals: &[Id]) -> Option<Stateful<Div>> {
+    fn tab(&self, shown: &Tab) -> Option<Stateful<Div>> {
         let active = self.layout.active();
-        let shown = terminals.iter().find(|terminal| Some(*terminal) == active);
-        let terminal = shown.or(terminals.first())?.clone();
-        let is_active = shown.is_some();
-        let press = |act: fn(Id, &MouseDownEvent) -> Act| {
-            let (on_act, terminal) = (self.on_act.clone(), terminal.clone());
-            move |event: &MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
-                cx.stop_propagation();
-                on_act(&act(terminal.clone(), event), window, cx);
+        let used = shown.pages().into_iter().find(|page| Some(page) == active);
+        let is_active = used.is_some();
+        let page = used.or(shown.first())?;
+        let (id, label) = match &page {
+            Page::Terminal(terminal) => {
+                let symbol = Symbol::Icon(Icon::SquareTerminal);
+                (format!("surface-{terminal}"), Label { symbol, color: None, name: (self.name)(terminal) })
+            }
+            Page::Explorer => {
+                let symbol = Symbol::Icon(Surface::Files.icon());
+                ("surface-files".into(), Label { symbol, color: None, name: Surface::Files.label().into() })
+            }
+            Page::File(path) => {
+                let (symbol, color) = file_icon(path);
+                let name = SharedString::new(name_of(path));
+                (format!("file-{path}"), Label { symbol, color: Some(color), name })
             }
         };
-        let name = (self.name)(&terminal);
-        let tab = tab(("surface", &terminal), name, is_active, Act::Close(terminal.clone()), self.on_act)
+        let press = |act: fn(Page, &MouseDownEvent) -> Act| {
+            let (on_act, page) = (self.on_act.clone(), page.clone());
+            move |event: &MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
+                cx.stop_propagation();
+                on_act(&act(page.clone(), event), window, cx);
+            }
+        };
+        // One that the next file takes the place of is written like this.
+        let is_preview = matches!(shown, Tab::File { is_kept: false, .. });
+        let (on_act, clicked) = (self.on_act.clone(), page.clone());
+        let tab = tab(id.into(), label, is_active, Act::Close(page.clone()), self.on_act)
+            .when(is_preview, |tab| tab.italic())
             .gap(px(2.))
             .max_w(px(WIDEST_TAB))
             .hover(|style| style.bg(theme().accent))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, press(|terminal, _| Act::Close(terminal)))
-            .on_mouse_down(MouseButton::Right, press(|terminal, event| Act::TabMenu(terminal, event.position)))
-            .on_click(on_click(self.on_act, Act::Show(terminal.clone())));
+            .on_mouse_down(MouseButton::Middle, press(|page, _| Act::Close(page)))
+            .on_mouse_down(MouseButton::Right, press(|page, event| Act::TabMenu(page, event.position)))
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                match &clicked {
+                    Page::File(path) if event.click_count() > 1 => on_act(&Act::Keep(path.clone()), window, cx),
+                    _ => on_act(&Act::Show(clicked.clone()), window, cx),
+                }
+            });
         Some(tab)
     }
 
@@ -286,8 +316,11 @@ mod tests {
     fn keys_only_open_what_works() {
         assert_eq!(Surface::of_key("t"), Some(Surface::Terminal));
         assert_eq!(Surface::of_key("b"), None);
-        assert_eq!([Surface::next(None, true), Surface::next(None, false)], [Some(Surface::Terminal); 2]);
-        assert_eq!(Surface::next(Some(Surface::Terminal), true), Some(Surface::Terminal));
+        assert_eq!(Surface::of_key("F"), Some(Surface::Files));
+        let ends = [Surface::next(None, true), Surface::next(None, false)];
+        assert_eq!(ends, [Some(Surface::Terminal), Some(Surface::Files)]);
+        assert_eq!(Surface::next(Some(Surface::Terminal), true), Some(Surface::Files));
+        assert_eq!(Surface::next(Some(Surface::Files), true), Some(Surface::Terminal));
     }
 
     #[test]

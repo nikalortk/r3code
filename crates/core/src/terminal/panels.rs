@@ -1,6 +1,7 @@
-//! How a thread arranges its terminals: in the drawer below it, and in the panel next to it.
+//! How a thread arranges its terminals, in the drawer below it and in the panel next to it, and the
+//! files that the panel has, too.
 
-use std::mem;
+use std::{mem, sync::Arc};
 
 use rustc_hash::FxHashSet;
 
@@ -17,68 +18,189 @@ pub enum Split {
     Stacked,
 }
 
-/// Terminals that show at the same time.
+/// Terminals that show at the same time, in one tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub terminals: Vec<Id>,
     pub split: Split,
 }
 
-/// Groups of terminals, of which one shows.
+/// What a tab shows, or a part of one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Page {
+    Terminal(Id),
+    /// The files of the folder that the thread works in.
+    Explorer,
+    /// One of these files, or one from elsewhere with its whole path.
+    File(Arc<str>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Terminals(Group),
+    Explorer,
+    File {
+        path: Arc<str>,
+        /// Otherwise the next file that the user looks at takes its place.
+        is_kept: bool,
+    },
+}
+
+impl Tab {
+    fn has(&self, page: &Page) -> bool {
+        match (self, page) {
+            (Self::Terminals(group), Page::Terminal(terminal)) => group.terminals.contains(terminal),
+            (Self::Explorer, Page::Explorer) => true,
+            (Self::File { path, .. }, Page::File(file)) => path == file,
+            _ => false,
+        }
+    }
+
+    /// What shows first in it.
+    pub fn first(&self) -> Option<Page> {
+        match self {
+            Self::Terminals(group) => group.terminals.first().cloned().map(Page::Terminal),
+            Self::Explorer => Some(Page::Explorer),
+            Self::File { path, .. } => Some(Page::File(path.clone())),
+        }
+    }
+
+    /// Everything that it shows.
+    pub fn pages(&self) -> Vec<Page> {
+        match self {
+            Self::Terminals(group) => group.terminals.iter().cloned().map(Page::Terminal).collect(),
+            other => other.first().into_iter().collect(),
+        }
+    }
+}
+
+/// Tabs, of which one shows. The drawer only has terminals in them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
-    groups: Vec<Group>,
-    /// The terminal that was used last. Without one, there are no groups.
-    active: Option<Id>,
+    tabs: Vec<Tab>,
+    /// What was used last. Without it, there are no tabs.
+    active: Option<Page>,
 }
 
 impl Layout {
-    pub fn groups(&self) -> &[Group] {
-        &self.groups
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
     }
 
-    pub fn active(&self) -> Option<&Id> {
+    /// The tabs that have terminals.
+    pub fn groups(&self) -> impl Iterator<Item = &Group> {
+        self.tabs.iter().filter_map(|tab| match tab {
+            Tab::Terminals(group) => Some(group),
+            _ => None,
+        })
+    }
+
+    pub fn active(&self) -> Option<&Page> {
         self.active.as_ref()
     }
 
+    pub fn active_terminal(&self) -> Option<&Id> {
+        match &self.active {
+            Some(Page::Terminal(terminal)) => Some(terminal),
+            _ => None,
+        }
+    }
+
+    /// The terminals that show at the same time, if any do.
     pub fn active_group(&self) -> Option<&Group> {
-        self.groups.get(self.group_of(self.active.as_ref()?)?)
+        match self.tabs.get(self.tab_of(self.active.as_ref()?)?) {
+            Some(Tab::Terminals(group)) => Some(group),
+            _ => None,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.tabs.is_empty()
     }
 
     pub fn terminals(&self) -> impl Iterator<Item = &Id> {
-        self.groups.iter().flat_map(|group| &group.terminals)
+        self.groups().flat_map(|group| &group.terminals)
+    }
+
+    /// The files that have a tab.
+    pub fn files(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.tabs.iter().filter_map(|tab| match tab {
+            Tab::File { path, .. } => Some(path),
+            _ => None,
+        })
     }
 
     pub fn has(&self, terminal: &str) -> bool {
         self.terminals().any(|known| &**known == terminal)
     }
 
-    fn group_of(&self, terminal: &str) -> Option<usize> {
-        self.groups.iter().position(|group| group.terminals.iter().any(|known| &**known == terminal))
+    /// Where the tab is that has a page.
+    pub fn tab_of(&self, page: &Page) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.has(page))
     }
 
-    pub fn activate(&mut self, terminal: &Id) {
-        if self.has(terminal) {
-            self.active = Some(terminal.clone());
+    fn group_of(&mut self, terminal: &str) -> Option<(usize, &mut Group)> {
+        self.tabs.iter_mut().enumerate().find_map(|(index, tab)| match tab {
+            Tab::Terminals(group) if group.terminals.iter().any(|known| &**known == terminal) => Some((index, group)),
+            _ => None,
+        })
+    }
+
+    pub fn activate(&mut self, page: &Page) {
+        if self.tab_of(page).is_some() {
+            self.active = Some(page.clone());
         }
     }
 
     /// Goes to the next terminal or the one before, and from the last one to the first.
     pub fn step(&mut self, is_forward: bool) {
         let all: Vec<&Id> = self.terminals().collect();
-        let Some(index) = all.iter().position(|known| Some(*known) == self.active.as_ref()) else { return };
+        let Some(index) = all.iter().position(|known| Some(*known) == self.active_terminal()) else { return };
         let step = if is_forward { 1 } else { all.len() - 1 };
-        self.active = Some(all[(index + step) % all.len()].clone());
+        self.active = Some(Page::Terminal(all[(index + step) % all.len()].clone()));
     }
 
-    /// Adds a terminal with a group of its own, and shows it.
+    /// Adds a terminal with a tab of its own, and shows it.
     fn add(&mut self, terminal: Id) {
-        self.groups.push(Group { terminals: vec![terminal.clone()], split: Split::default() });
-        self.active = Some(terminal);
+        self.tabs.push(Tab::Terminals(Group { terminals: vec![terminal.clone()], split: Split::default() }));
+        self.active = Some(Page::Terminal(terminal));
+    }
+
+    /// Shows the files of the folder, without one in particular.
+    pub fn open_explorer(&mut self) {
+        if self.tab_of(&Page::Explorer).is_none() {
+            self.tabs.push(Tab::Explorer);
+        }
+        self.active = Some(Page::Explorer);
+    }
+
+    /// Shows a file. One that the user only looks at takes the place of the one before. The
+    /// explorer needs no tab of its own anymore, as it is next to the file.
+    pub fn open_file(&mut self, path: &Arc<str>, is_kept: bool) {
+        let page = Page::File(path.clone());
+        let tab = Tab::File { path: path.clone(), is_kept };
+        let explorer = self.tab_of(&Page::Explorer);
+        let preview = self.tabs.iter().position(|tab| matches!(tab, Tab::File { is_kept: false, .. }));
+        match (self.tab_of(&page), preview.filter(|_| !is_kept), explorer) {
+            (Some(index), ..) => {
+                if let Tab::File { is_kept: known, .. } = &mut self.tabs[index] {
+                    *known |= is_kept;
+                }
+            }
+            (None, Some(index), _) | (None, None, Some(index)) => self.tabs[index] = tab,
+            (None, None, None) => self.tabs.push(tab),
+        }
+        self.tabs.retain(|tab| *tab != Tab::Explorer);
+        self.active = Some(page);
+    }
+
+    /// Keeps the tab of a file when the next one opens.
+    pub fn keep(&mut self, path: &str) {
+        for tab in &mut self.tabs {
+            if let Tab::File { path: known, is_kept } = tab {
+                *is_kept |= **known == *path;
+            }
+        }
     }
 
     pub fn can_split(&self) -> bool {
@@ -90,29 +212,43 @@ impl Layout {
         if !self.can_split() {
             return false;
         }
-        let Some(active) = self.active.replace(terminal.clone()) else { return false };
-        let Some(index) = self.group_of(&active) else { return false };
-        let group = &mut self.groups[index];
+        let Some(active) = self.active_terminal().cloned() else { return false };
+        let Some((_, group)) = self.group_of(&active) else { return false };
         let behind = group.terminals.iter().position(|known| *known == active).map_or(0, |place| place + 1);
-        group.terminals.insert(behind, terminal);
+        group.terminals.insert(behind, terminal.clone());
         group.split = split;
+        self.active = Some(Page::Terminal(terminal));
         true
     }
 
     /// Whatever is next to a terminal that goes is active then.
     fn remove(&mut self, terminal: &str) {
-        let Some(index) = self.group_of(terminal) else { return };
-        let group = &mut self.groups[index];
+        let Some((index, group)) = self.group_of(terminal) else { return };
         let place = group.terminals.iter().position(|known| &**known == terminal).unwrap_or(0);
         group.terminals.remove(place);
-        let mut next = group.terminals.get(place).or(group.terminals.last()).cloned();
-        if group.terminals.is_empty() {
-            self.groups.remove(index);
-            let neighbor = self.groups.get(index).or(self.groups.last());
-            next = neighbor.and_then(|group| group.terminals.first()).cloned();
+        let next = group.terminals.get(place).or(group.terminals.last()).cloned();
+        match next {
+            Some(next) if self.active_terminal().is_some_and(|active| &**active == terminal) => {
+                self.active = Some(Page::Terminal(next));
+            }
+            Some(_) => {}
+            None => self.remove_tab(index),
         }
-        if self.active.as_deref() == Some(terminal) {
-            self.active = next;
+    }
+
+    /// Whatever is next to a tab that goes shows then.
+    fn remove_tab(&mut self, index: usize) {
+        let tab = self.tabs.remove(index);
+        // The terminals of the tab may already be gone.
+        if self.active.as_ref().is_some_and(|active| tab.has(active) || self.tab_of(active).is_none()) {
+            self.active = self.tabs.get(index).or(self.tabs.last()).and_then(Tab::first);
+        }
+    }
+
+    /// Takes the tab of a file away, or the explorer's.
+    pub fn close(&mut self, page: &Page) {
+        if let Some(index) = self.tab_of(page).filter(|index| !matches!(self.tabs[*index], Tab::Terminals(_))) {
+            self.remove_tab(index);
         }
     }
 }
@@ -250,7 +386,7 @@ mod tests {
     use super::*;
 
     fn names(layout: &Layout) -> Vec<Vec<&str>> {
-        layout.groups().iter().map(|group| group.terminals.iter().map(|id| &**id).collect()).collect()
+        layout.groups().map(|group| group.terminals.iter().map(|id| &**id).collect()).collect()
     }
 
     fn ids(names: &[&str]) -> Vec<Id> {
@@ -280,9 +416,9 @@ mod tests {
         panels.add(Side::Panel);
         assert_eq!(names(&panels.panel), [["term-1"], ["term-2"]]);
         assert_eq!(panels.shown().map(|id| &**id).collect::<Vec<_>>(), ["term-2"]);
-        panels.layout_mut(Side::Panel).activate(&first);
+        panels.layout_mut(Side::Panel).activate(&Page::Terminal(first.clone()));
         panels.close(&"term-1".into());
-        assert_eq!(panels.panel.active().map(|id| &**id), Some("term-2"));
+        assert_eq!(panels.panel.active_terminal().map(|id| &**id), Some("term-2"));
         panels.close(&"term-2".into());
         assert!(panels.is_panel_open);
     }
@@ -293,19 +429,19 @@ mod tests {
         assert_eq!(panels.split(Side::Drawer, Split::Stacked), None, "there is nothing to split");
         let first = panels.add(Side::Drawer);
         panels.split(Side::Drawer, Split::SideBySide);
-        panels.layout_mut(Side::Drawer).activate(&first);
+        panels.layout_mut(Side::Drawer).activate(&Page::Terminal(first.clone()));
         panels.split(Side::Drawer, Split::Stacked);
         panels.split(Side::Drawer, Split::Stacked);
         assert_eq!(names(&panels.drawer), [["term-1", "term-3", "term-4", "term-2"]]);
-        assert_eq!(panels.drawer.groups()[0].split, Split::Stacked);
+        assert_eq!(panels.drawer.active_group().unwrap().split, Split::Stacked);
         assert!(!panels.drawer.can_split());
         assert_eq!(panels.split(Side::Drawer, Split::Stacked), None);
         panels.close(&"term-4".into());
-        assert_eq!(panels.drawer.active().map(|id| &**id), Some("term-2"));
+        assert_eq!(panels.drawer.active_terminal().map(|id| &**id), Some("term-2"));
         panels.layout_mut(Side::Drawer).step(true);
-        assert_eq!(panels.drawer.active().map(|id| &**id), Some("term-1"));
+        assert_eq!(panels.drawer.active_terminal().map(|id| &**id), Some("term-1"));
         panels.layout_mut(Side::Drawer).step(false);
-        assert_eq!(panels.drawer.active().map(|id| &**id), Some("term-2"));
+        assert_eq!(panels.drawer.active_terminal().map(|id| &**id), Some("term-2"));
     }
 
     #[test]
@@ -315,7 +451,7 @@ mod tests {
         assert!(panels.follow(ids(&["term-10", "term-2"])).is_empty(), "the own one is not listed yet");
         assert_eq!(names(&panels.drawer), [["term-2"], ["term-10"]]);
         assert!(!panels.is_drawer_open, "nobody asked for it");
-        assert_eq!(panels.drawer.active().map(|id| &**id), Some("term-2"));
+        assert_eq!(panels.drawer.active_terminal().map(|id| &**id), Some("term-2"));
         panels.follow(ids(&["term-1", "term-2", "term-10"]));
         assert_eq!(names(&panels.panel), [["term-1"]]);
         assert_eq!(panels.follow(ids(&["term-2", "term-10"])), [mine]);
@@ -333,5 +469,65 @@ mod tests {
         assert_eq!(&*panels.add(Side::Drawer), "term-3", "the first one is still on its way out");
         panels.follow(ids(&["term-2", "term-3"]));
         assert_eq!(&*panels.add(Side::Drawer), "term-1");
+    }
+
+    /// The files with a tab. Those that are not kept have a question mark.
+    fn files(layout: &Layout) -> Vec<String> {
+        let name = |tab: &Tab| match tab {
+            Tab::Terminals(_) => "terminals".to_owned(),
+            Tab::Explorer => "explorer".to_owned(),
+            Tab::File { path, is_kept } => format!("{path}{}", if *is_kept { "" } else { "?" }),
+        };
+        layout.tabs().iter().map(name).collect()
+    }
+
+    fn file(path: &str) -> Page {
+        Page::File(path.into())
+    }
+
+    #[test]
+    fn a_file_takes_the_place_of_the_one_before_unless_that_is_kept() {
+        let mut layout = Layout::default();
+        layout.open_explorer();
+        layout.open_explorer();
+        assert_eq!(files(&layout), ["explorer"]);
+        layout.open_file(&"a".into(), false);
+        assert_eq!(files(&layout), ["a?"], "the explorer is next to it now");
+        layout.open_file(&"b".into(), false);
+        assert_eq!(files(&layout), ["b?"]);
+        layout.open_file(&"b".into(), true);
+        layout.open_file(&"c".into(), false);
+        layout.open_file(&"d".into(), true);
+        assert_eq!(files(&layout), ["b", "c?", "d"]);
+        layout.open_file(&"b".into(), false);
+        assert_eq!((files(&layout), layout.active()), (vec!["b".into(), "c?".into(), "d".into()], Some(&file("b"))));
+        layout.open_file(&"e".into(), false);
+        assert_eq!(files(&layout), ["b", "e?", "d"]);
+    }
+
+    #[test]
+    fn files_and_terminals_share_the_panel() {
+        let mut panels = Panels::default();
+        let terminal = Page::Terminal(panels.add(Side::Panel));
+        let layout = panels.layout_mut(Side::Panel);
+        layout.open_file(&"a".into(), true);
+        assert!(!layout.can_split() && layout.active_group().is_none());
+        layout.step(true);
+        assert_eq!(layout.active(), Some(&file("a")), "there is no next terminal");
+        layout.close(&terminal);
+        assert_eq!(files(layout), ["terminals", "a"], "terminals end in another way");
+        layout.open_file(&"b".into(), true);
+        layout.close(&file("a"));
+        assert_eq!(layout.active(), Some(&file("b")), "what shows stays");
+        layout.close(&file("b"));
+        assert_eq!(layout.active(), Some(&terminal));
+        layout.open_file(&"a".into(), true);
+        layout.activate(&terminal);
+        assert_eq!(panels.shown().count(), 1);
+        panels.close(&"term-1".into());
+        assert_eq!(panels.layout(Side::Panel).active(), Some(&file("a")));
+        panels.layout_mut(Side::Panel).close(&file("a"));
+        assert!(panels.layout(Side::Panel).is_empty() && panels.layout(Side::Panel).active().is_none());
+        assert!(panels.is_panel_open);
     }
 }

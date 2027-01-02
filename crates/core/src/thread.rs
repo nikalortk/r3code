@@ -196,6 +196,26 @@ impl ThreadState {
         self.gap.as_ref().map(|gap| &gap.cursor).or(self.history_cursor.as_ref())
     }
 
+    /// Changes whenever a tool is done that may have changed files. It is the last one, and how
+    /// many before it still run.
+    pub fn last_work(&self) -> Option<(Id, usize)> {
+        let (mut last, mut unfinished) = (None, 0);
+        for VisibleItem { item, .. } in self.visible.iter().rev() {
+            if !matches!(
+                item.body,
+                ItemBody::Command(_) | ItemBody::FileChange(_) | ItemBody::DynamicTool(_) | ItemBody::Subagent(_)
+            ) {
+                continue;
+            }
+            if !item.status.is_active() {
+                last = last.or(Some(&item.id));
+            } else if last.is_some() {
+                unfinished += 1;
+            }
+        }
+        last.map(|last| (last.clone(), unfinished))
+    }
+
     pub fn run(&self, id: &str) -> Option<&Run> {
         self.runs.iter().rfind(|run| &*run.id == id)
     }
@@ -662,6 +682,22 @@ mod tests {
 
     fn ids(state: &ThreadState) -> Vec<&str> {
         state.visible.iter().map(|row| &*row.item.id).collect()
+    }
+
+    #[test]
+    fn finished_tools_may_have_changed_files() {
+        let command = |id: &str, ordinal, status: &str| {
+            item(id, "r", ordinal, r#""type":"command_execution","input":"ls""#)
+                .replace(r#""status":"completed""#, &format!(r#""status":"{status}""#))
+        };
+        let items = [command("a", 1, "running"), command("b", 2, "completed"), reply("c", "r", 3)];
+        let mut state = state(&[run("r", "running")], &items, false);
+        assert!(matches!(state.visible[0].item.body, ItemBody::Command(_)));
+        assert_eq!(state.last_work(), Some(("b".into(), 1)));
+        state.apply(&event(11, "turn-item.updated", &command("d", 4, "running")));
+        assert_eq!(state.last_work(), Some(("b".into(), 1)), "what comes after it is not done yet");
+        state.apply(&event(12, "turn-item.updated", &command("a", 1, "failed")));
+        assert_eq!(state.last_work(), Some(("b".into(), 0)));
     }
 
     #[test]

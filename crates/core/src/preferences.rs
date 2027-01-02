@@ -25,6 +25,13 @@ pub struct Preferences {
     pub drawer_height: Option<f32>,
     /// Of the panel next to a thread.
     pub panel_width: Option<f32>,
+    /// Whether the files of the folder show next to an open one.
+    pub explorer_open: bool,
+    pub explorer_width: Option<f32>,
+    /// Whether Markdown files show as they are meant to look.
+    pub markdown_rendered: bool,
+    /// Whether long lines of files go on below.
+    pub word_wrap: bool,
     /// What the usage page showed last.
     pub usage: UsagePreferences,
 }
@@ -41,6 +48,10 @@ impl Default for Preferences {
             searches: Vec::new(),
             drawer_height: None,
             panel_width: None,
+            explorer_open: true,
+            explorer_width: None,
+            markdown_rendered: true,
+            word_wrap: true,
             usage: UsagePreferences::default(),
         }
     }
@@ -151,6 +162,10 @@ mod tests {
                 searches,
                 drawer_height: sidebar_width,
                 panel_width: None,
+                explorer_open: !sidebar_open,
+                explorer_width: sidebar_width,
+                markdown_rendered: sidebar_open,
+                word_wrap: false,
                 usage,
             };
             preferences.write(&file).unwrap();
