@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, BoxShadow, Context, DismissEvent, Div, Entity, EventEmitter, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder, px,
+    AppContext, Context, DismissEvent, Div, Entity, EventEmitter, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     model::{Id, Project},
@@ -17,25 +17,31 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     assets::{Icon, icon},
-    editor::{self, Editor},
+    dialog::{self, CONTROL},
+    editor::Editor,
     images::Images,
-    theme::{fade, theme},
+    theme::theme,
     ui,
 };
 
-const WIDTH: f32 = 576.;
-const HIGHEST: f32 = 420.;
-const CONTROL: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
 const ALT: &str = if cfg!(target_os = "macos") { "⌥" } else { "Alt" };
 
-/// What the user picked. `None` stands for a thread without a project.
-pub struct Picked(pub Option<Id>);
+/// What the user picked.
+#[derive(Clone)]
+pub enum Picked {
+    Project(Id),
+    /// A thread without a project.
+    Without,
+    /// One that is not there yet.
+    Add,
+}
 
 /// One line of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
     Project(usize),
     Without,
+    Add,
 }
 
 pub struct ProjectPicker {
@@ -101,15 +107,16 @@ impl ProjectPicker {
 
     fn pick(&self, index: usize, cx: &mut Context<Self>) {
         match self.rows.get(index) {
-            Some(Row::Project(project)) => cx.emit(Picked(Some(self.projects[*project].id.clone()))),
-            Some(Row::Without) => cx.emit(Picked(None)),
+            Some(Row::Project(project)) => cx.emit(Picked::Project(self.projects[*project].id.clone())),
+            Some(Row::Without) => cx.emit(Picked::Without),
+            Some(Row::Add) => cx.emit(Picked::Add),
             None => {}
         }
     }
 
     /// The rows that Ctrl and a number pick.
     fn numbered(&self) -> impl Iterator<Item = usize> {
-        let projects = self.rows.iter().enumerate().filter(|(_, row)| **row != Row::Without);
+        let projects = self.rows.iter().enumerate().filter(|(_, row)| matches!(row, Row::Project(_)));
         projects.map(|(index, _)| index).take(9)
     }
 
@@ -153,21 +160,15 @@ impl ProjectPicker {
                 let symbol = icon(Icon::MessageSquareDashed, 16., theme().muted).into_any_element();
                 (symbol, "No project".into(), None, false, Some([CONTROL, ALT, "N"].map(Into::into).into()))
             }
+            Row::Add => {
+                (icon(Icon::FolderPlus, 16., theme().muted).into_any_element(), "Add project".into(), None, false, None)
+            }
         };
-        let pin = (is_active || is_pinned) && self.rows[index] != Row::Without;
+        let pin = (is_active || is_pinned) && matches!(self.rows[index], Row::Project(_));
         let pin_color = if is_pinned { theme().foreground } else { theme().muted };
-        div()
+        dialog::row(is_active)
             .id(("project", index))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .min_h(px(28.))
-            .px(px(8.))
-            .py(px(6.))
-            .rounded(px(theme().round(8.)))
             .cursor_pointer()
-            .when(is_active, |row| row.bg(fade(theme().foreground, 0.08)))
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 if this.active != index {
                     this.active = index;
@@ -176,16 +177,16 @@ impl ProjectPicker {
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.pick(index, cx)))
             .child(symbol)
-            .child(div().flex().flex_col().flex_1().min_w_0().child(ui::cut_off(title).line_height(px(20.))).children(
-                about.map(|about| {
-                    ui::cut_off(about).text_size(px(12.)).line_height(px(16.)).text_color(fade(theme().muted, 0.7))
-                }),
-            ))
+            .child(
+                div().flex().flex_col().flex_1().min_w_0().child(ui::cut_off(title)).children(about.map(dialog::about)),
+            )
             .when(pin, |row| {
                 let pin = div().flex().flex_none().items_center().justify_center().size(px(24.));
                 row.child(pin.child(icon(Icon::Pin, 14., pin_color)))
             })
-            .children(keys.map(|keys| div().flex().flex_none().gap(px(4.)).children(keys.into_iter().map(keycap))))
+            .children(
+                keys.map(|keys| div().flex().flex_none().gap(px(4.)).children(keys.into_iter().map(dialog::keycap))),
+            )
     }
 
     fn list(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -202,9 +203,7 @@ impl ProjectPicker {
             .flex_1()
             .min_h_0()
             .when(!is_empty, |all| {
-                let label = div().flex_none().px(px(16.)).pt(px(14.)).pb(px(6.));
-                let label = label.text_size(px(12.)).line_height(px(16.)).font_weight(FontWeight::MEDIUM);
-                all.child(label.text_color(theme().muted).child("Projects")).child(
+                all.child(dialog::label("Projects")).child(
                     div()
                         .id("projects")
                         .flex()
@@ -218,74 +217,21 @@ impl ProjectPicker {
                         .children(list),
                 )
             })
-            .when(is_empty, |all| {
-                let note = div().py(px(40.)).flex().justify_center().text_color(theme().muted);
-                all.child(note.child("No matching projects."))
-            })
+            .when(is_empty, |all| all.child(dialog::note("No matching projects.")))
     }
 }
 
 impl Render for ProjectPicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let height = f32::from(window.viewport_size().height);
-        let top = (height * 0.25).min(height * 0.9 - HIGHEST).max(height * 0.1);
         let is_empty = self.search.read(cx).draft().text().is_empty();
-        let back = cx.listener(|_, _, _, cx| cx.emit(DismissEvent));
-        let search = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .px(px(8.))
-            .py(px(6.))
-            .child(ui::icon_button("back", Icon::ArrowLeft, 32., 16., theme().muted).cursor_pointer().on_click(back))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(34.))
-                    .pt(px((34. - 22.75) / 2. - editor::EDGE))
-                    .line_height(px(22.75))
-                    .when(is_empty, |field| {
-                        let hint = div().absolute().left(px(editor::EDGE)).top(px((34. - 22.75) / 2.));
-                        field.child(hint.text_color(theme().muted).child("Search..."))
-                    })
-                    .child(self.search.clone()),
-            );
-        let dialog = div()
-            .id("project-dialog")
-            .flex()
-            .flex_col()
-            .w(px(WIDTH))
-            .max_w(window.viewport_size().width - px(32.))
-            .max_h(px(HIGHEST.min(height * 0.8)))
-            .overflow_hidden()
-            .rounded(px(theme().round(16.)))
-            .border_1()
-            .border_color(theme().border)
-            .bg(theme().background)
-            .shadow(vec![BoxShadow {
-                color: theme().dialog_shadow,
-                offset: point(px(0.), px(24.)),
-                blur_radius: px(64.),
-                spread_radius: px(-24.),
-                inset: false,
-            }])
-            .text_size(px(14.))
+        let back = dialog::back_button().on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)));
+        let dialog = dialog::dialog(window)
             // A press inside must not reach the backdrop.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(search)
+            .child(dialog::field(back, &self.search, is_empty, "Search...".into()))
             .child(self.list(window, cx))
-            .child(footer());
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(top))
-            .bg(fade(theme().background, 0.64))
+            .child(dialog::footer(Some("Select")));
+        dialog::backdrop(window)
             .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .child(dialog)
@@ -325,59 +271,15 @@ fn rows(projects: &[Arc<Project>], has_scratch: bool, query: &str) -> Vec<Row> {
         // It follows the pinned projects and one more.
         let pinned = rows.iter().take_while(|row| match row {
             Row::Project(index) => projects[*index].pinned_at.is_some(),
-            Row::Without => false,
+            Row::Without | Row::Add => false,
         });
         let place = (pinned.count() + 1).min(rows.len());
         rows.insert(place, Row::Without);
     }
+    if fits("Add project") {
+        rows.push(Row::Add);
+    }
     rows
-}
-
-fn keycap(key: SharedString) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .h(px(20.))
-        .min_w(px(20.))
-        .px(px(4.))
-        .rounded(px(theme().round(4.)))
-        .bg(fade(theme().foreground, 0.07))
-        .text_size(px(12.))
-        .line_height(px(16.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme().muted)
-        .child(key)
-}
-
-/// Says what the keys do.
-fn footer() -> Div {
-    let key = |key: &'static str| keycap(key.into()).bg(fade(theme().foreground, 0.08)).text_color(theme().foreground);
-    let arrow =
-        |symbol| keycap("".into()).bg(fade(theme().foreground, 0.08)).child(icon(symbol, 12., theme().foreground));
-    let hint = |keys: Vec<Div>, label: &'static str| {
-        div().flex().items_center().gap(px(6.)).child(div().flex().gap(px(4.)).children(keys)).child(label)
-    };
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .px(px(16.))
-        .py(px(10.))
-        .gap(px(12.))
-        .border_t_1()
-        .border_color(fade(theme().foreground, 0.07))
-        .bg(fade(theme().foreground, 0.025))
-        .rounded_b(px(theme().round(15.)))
-        .text_size(px(14.))
-        .line_height(px(20.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme().muted)
-        .child(hint(vec![arrow(Icon::ArrowUp), arrow(Icon::ArrowDown)], "Navigate"))
-        .child(hint(vec![key("Enter")], "Select"))
-        .child(hint(vec![key("Backspace")], "Back"))
-        .child(hint(vec![key("Esc")], "Back"))
 }
 
 #[cfg(test)]
@@ -395,13 +297,13 @@ mod tests {
 
     #[test]
     fn doing_without_a_project_comes_after_the_first_one() {
-        use Row::{Project, Without};
+        use Row::{Add, Project, Without};
         let some = projects(&[("Aurora", false), ("Lantern", false)]);
-        assert_eq!(rows(&some, true, ""), [Project(0), Without, Project(1)]);
-        assert_eq!(rows(&some, false, ""), [Project(0), Project(1)]);
+        assert_eq!(rows(&some, true, ""), [Project(0), Without, Project(1), Add]);
+        assert_eq!(rows(&some, false, ""), [Project(0), Project(1), Add]);
         let pinned = projects(&[("Aurora", true), ("Lantern", false), ("Notes", false)]);
-        assert_eq!(rows(&pinned, true, ""), [Project(0), Project(1), Without, Project(2)]);
-        assert_eq!(rows(&[], true, ""), [Without]);
+        assert_eq!(rows(&pinned, true, ""), [Project(0), Project(1), Without, Project(2), Add]);
+        assert_eq!(rows(&[], true, ""), [Without, Add]);
     }
 
     #[test]
@@ -410,6 +312,7 @@ mod tests {
         assert_eq!(rows(&some, true, "lan"), [Row::Project(1)]);
         assert_eq!(rows(&some, true, "work aur"), [Row::Project(0)]);
         assert_eq!(rows(&some, true, "no pro"), [Row::Without]);
+        assert_eq!(rows(&some, true, "add"), [Row::Add]);
         assert!(rows(&some, true, "unknown").is_empty());
     }
 }

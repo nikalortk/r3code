@@ -54,6 +54,7 @@ icons! {
     CircleStop = "circle-stop",
     Code = "code",
     Copy = "copy",
+    CornerLeftUp = "corner-left-up",
     CornerUpRight = "corner-up-right",
     Download = "download",
     Earth = "earth",
@@ -173,9 +174,15 @@ macro_rules! brand {
 }
 
 brand! {
+    AzureDevOps = "azure-devops",
+    Bitbucket = "bitbucket",
     Browser = "browser",
     Claude = "claude",
+    Cursor = "cursor",
+    Forgejo = "forgejo",
+    GitCafe = "gitcafe",
     GitHub = "github",
+    GitLab = "gitlab",
     OpenAi = "openai",
     OpenCode = "opencode",
     R3 = "r3-wordmark",
@@ -188,6 +195,7 @@ brand! {
     StatusShield = "status-shield",
     StatusUser = "status-user",
     StatusUserAlert = "status-user-alert",
+    TanStack = "tanstack",
 }
 
 /// Any picture in one color.

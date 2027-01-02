@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Instant};
 use gpui::{AppContext, Context, RenderImage, Window};
 use image::{Frame, RgbaImage};
 use r3code_core::{
-    client::{Client, Command, ImageRequest},
+    client::{Asset, Client, Command, ImageRequest},
     raster::{self, Pixels},
     sidebar::Monogram,
 };
@@ -121,6 +121,14 @@ impl Images {
                 _ = window.drop_image(picture.image.clone());
             }
         }
+    }
+
+    /// Lets a project that had no icon be asked about again. Files have come into its folder.
+    pub fn look_for_favicon(&mut self, folder: &str) {
+        self.entries.retain(|request, entry| {
+            let is_its = matches!(&request.asset, Asset::ProjectFavicon { cwd, .. } if **cwd == *folder);
+            !(is_its && matches!(entry.loaded, Loaded::Missing))
+        });
     }
 
     /// Returns a drawing of a project's letters, once it is there. `svg` describes it.
