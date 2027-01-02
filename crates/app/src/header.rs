@@ -64,9 +64,11 @@ fn still_button(id: &'static str, symbol: Icon) -> Stateful<Div> {
         .child(icon(symbol, 16., theme().header_icon))
 }
 
-/// The button for the details card. `has_card` is for a window with the card in it.
-pub fn details_button(has_card: bool) -> Stateful<Div> {
-    button("details", Icon::SquareMenu).when(has_card, |button| button.bg(theme().header_button_hover))
+/// The button for the details card.
+pub fn details_button(is_open: bool, on_act: &OnAct) -> Stateful<Div> {
+    button("details", Icon::SquareMenu)
+        .when(is_open, |button| button.bg(theme().header_button_hover))
+        .on_click(on_click(on_act, Act::Details))
 }
 
 /// `left` is where the project begins.

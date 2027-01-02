@@ -317,7 +317,7 @@ impl Root {
     /// Makes sure that the explorer shows, and gives it the keys.
     fn show_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_explorer_open(true);
-        self.panels_mut().is_panel_open = true;
+        self.panels_mut().open_panel();
         self.arrange(window, cx);
         self.around.typing_in = Some(Page::Explorer);
         self.focus_file_page(&Page::Explorer, window, cx);
@@ -343,7 +343,7 @@ impl Root {
     ) {
         let panels = self.panels_mut();
         panels.layout_mut(Side::Panel).open_file(path, is_kept);
-        panels.is_panel_open = true;
+        panels.open_panel();
         self.arrange(window, cx);
         let Some(view) = self.file_view(path).cloned() else { return };
         view.update(cx, |view, cx| {

@@ -82,6 +82,7 @@ actions!(
         TogglePin,
         ToggleDrawer,
         TogglePanel,
+        ToggleDetails,
         MaximizePanel,
         OfferSurfaces,
         CloseTab,
@@ -119,13 +120,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(usage, ToggleUsage, None),
     ]);
     #[cfg(target_os = "macos")]
-    let [drawer, panel, maximize, offer, close, files] = ["cmd-j", "cmd-alt-b", "cmd-alt-e", "cmd-t", "cmd-w", "cmd-p"];
+    let [drawer, panel, details, maximize, offer, close, files] =
+        ["cmd-j", "cmd-alt-b", "cmd-shift-b", "cmd-alt-e", "cmd-t", "cmd-w", "cmd-p"];
     #[cfg(not(target_os = "macos"))]
-    let [drawer, panel, maximize, offer, close, files] =
-        ["ctrl-j", "ctrl-alt-b", "ctrl-alt-e", "ctrl-t", "ctrl-w", "ctrl-p"];
+    let [drawer, panel, details, maximize, offer, close, files] =
+        ["ctrl-j", "ctrl-alt-b", "ctrl-shift-b", "ctrl-alt-e", "ctrl-t", "ctrl-w", "ctrl-p"];
     cx.bind_keys([
         KeyBinding::new(drawer, ToggleDrawer, None),
         KeyBinding::new(panel, TogglePanel, None),
+        KeyBinding::new(details, ToggleDetails, None),
         KeyBinding::new(maximize, MaximizePanel, None),
         KeyBinding::new(offer, OfferSurfaces, None),
         KeyBinding::new(close, CloseTab, None),
@@ -717,7 +720,15 @@ impl Root {
             cx.notify();
         }
         let width = f32::from(viewport.width) - self.docked_width() - self.panel_width(window);
-        let column = Column::new(width, self.page_height(window, cx));
+        let height = self.page_height(window, cx);
+        let has_room = Column::has_room(width, height);
+        let thread = self.panel_thread();
+        let panels = self.around.panels.get_mut(&thread);
+        let has_card = panels.map_or(has_room, |panels| {
+            panels.settle_card(has_room);
+            has_room && panels.shows_card(true)
+        });
+        let column = Column::new(width, has_room, has_card);
         if self.column != column {
             self.column = column;
             self.thread.update(cx, |thread, cx| thread.set_column(column.left, column.width, cx));
@@ -1174,20 +1185,20 @@ impl Root {
         let title = shell.map(|thread| ui::shared(&thread.title)).unwrap_or_default();
         let composer = self.composer(self.thread.read(cx).action(), on_press, window, cx);
         let top = self.page_height(window, cx) - COMPOSER_MARGIN - self.composer_height(cx);
-        let buttons =
-            [header::details_button(self.column.has_card)].into_iter().chain(self.header_toggles(window, on_act));
+        let has_card = self.is_card_shown();
+        let buttons = [header::details_button(has_card, on_act)].into_iter().chain(self.header_toggles(window, on_act));
         let page = page
             .child(header(project, title, self.title_left(), buttons, &self.images, window, cx))
             .child(div().absolute().top(px(header::HEIGHT)).bottom_0().left_0().right_0().child(kept(&self.thread)))
             .child(
                 composer.block_mouse_except_scroll().absolute().left(px(self.column.left)).bottom(px(COMPOSER_MARGIN)),
             )
-            .when_some(shell.filter(|_| self.column.has_card), |page, thread| {
+            .when_some(shell.filter(|_| has_card), |page, thread| {
                 let changes = self.shell.folder(id).and_then(|folder| self.changes.get(folder));
                 let environment = self.environment.as_ref();
                 let card =
                     details::thread_card(thread, project, &self.shell, environment, changes, on_act, Fonts::get(cx));
-                page.child(card.block_mouse_except_scroll())
+                self.with_card(page, card, cx)
             });
         (page, top)
     }
@@ -1200,7 +1211,8 @@ impl Root {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> (Div, f32) {
-        let Column { left, width, has_card } = self.column;
+        let Column { left, width, .. } = self.column;
+        let has_card = self.is_card_shown();
         let place = match self.project() {
             Some(project) if self.models.is_scratch(project) => Place::Scratch,
             Some(project) => Place::Project(project),
@@ -1213,11 +1225,13 @@ impl Root {
         let settings = self.settings();
         let composer = self.composer(Action::Idle, on_press, window, cx);
         let (landing, top) = landing(width, &place, composer, settings.clone(), on_press, window, Fonts::get(cx));
-        let buttons = [header::details_button(has_card)].into_iter().chain(self.toggles().show(on_act));
+        let buttons = [header::details_button(has_card, on_act)].into_iter().chain(self.toggles().show(on_act));
         let page = page
             .child(landing.left(px(left)))
             .child(header(project, "New thread".into(), self.title_left(), buttons, &self.images, window, cx))
-            .when(has_card, |page| page.child(details::new_thread_card(self.environment.as_ref(), &settings)));
+            .when(has_card, |page| {
+                self.with_card(page, details::new_thread_card(self.environment.as_ref(), &settings), cx)
+            });
         (page, top)
     }
 }
@@ -1287,6 +1301,12 @@ impl Render for Root {
             .children(self.overlay(top, window, cx))
             // Nothing else gets the pointer until the edge is let go.
             .when(self.drag.is_some() || self.around.is_held(), |root| root.child(div().absolute().inset_0().occlude()))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let is_covered = this.overlay.is_some() || this.is_sheet_open;
+                if event.keystroke.key == "escape" && !is_covered && this.lower_card(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             // The prompt has the focus even while text in the thread is selected.
             .capture_action(cx.listener(|this, _: &Copy, window, cx| {
                 if this.overlay.is_none() && this.thread.read(cx).has_selection() {
@@ -1376,23 +1396,33 @@ pub fn kept<V: Render>(view: &Entity<V>) -> impl IntoElement + use<V> {
 pub struct Column {
     pub left: f32,
     pub width: f32,
-    /// Whether there is room for the details card.
-    pub has_card: bool,
+    /// Whether there is room for the details card next to it. The user may have closed the card.
+    pub has_room: bool,
 }
 
 impl Column {
-    /// The column is in the middle, but moves aside for the card. Without enough room for both,
-    /// the column gets a little narrower at first, and then the card goes.
-    fn new(available: f32, window_height: f32) -> Self {
-        const CARD: f32 = details::WIDTH + details::GAP + 32.;
+    /// What the details card takes from the page.
+    const CARD: f32 = details::WIDTH + details::GAP + 32.;
+
+    fn edge(available: f32) -> f32 {
+        if available < 512. { 12. } else { 48. }
+    }
+
+    /// Whether the details card fits next to the column.
+    fn has_room(available: f32, height: f32) -> bool {
         const WIDE_ENOUGH: f32 = 640.;
+        available - Self::CARD - Self::edge(available) >= WIDE_ENOUGH && height >= details::LOWEST_WINDOW
+    }
+
+    /// The column is in the middle, but moves aside for the card. Without enough room for both,
+    /// the column gets a little narrower at first. `has_card` is for a card next to it.
+    fn new(available: f32, has_room: bool, has_card: bool) -> Self {
         const NARROWEST: f32 = 240.;
-        let edge = if available < 512. { 12. } else { 48. };
-        let has_card = available - CARD - edge >= WIDE_ENOUGH && window_height >= details::LOWEST_WINDOW;
-        let right = available - if has_card { CARD } else { edge };
+        let edge = Self::edge(available);
+        let right = available - if has_card { Self::CARD } else { edge };
         let width = (right - edge).floor().clamp(NARROWEST, composer::WIDTH);
         let left = ((available - width) / 2.).min(right - width).max(edge);
-        Self { left, width, has_card }
+        Self { left, width, has_room }
     }
 }
 
@@ -1402,8 +1432,9 @@ mod tests {
 
     #[test]
     fn the_column_makes_room_for_the_card() {
-        let column = |available, left, width, has_card| {
-            assert_eq!(Column::new(available, 900.), Column { left, width, has_card }, "in {available}");
+        let column = |available, left, width, has_room| {
+            assert_eq!(Column::has_room(available, 900.), has_room, "in {available}");
+            assert_eq!(Column::new(available, has_room, has_room), Column { left, width, has_room }, "in {available}");
         };
         column(2000., 632., 736., true);
         column(1256., 196., 736., true);
@@ -1414,6 +1445,8 @@ mod tests {
         column(600., 48., 504., false);
         column(464., 12., 440., false);
         column(100., 12., 240., false);
-        assert!(!Column::new(1256., 200.).has_card);
+        assert!(!Column::has_room(1256., 200.));
+        // Once the card is closed, the column is in the middle again.
+        assert_eq!(Column::new(1100., true, false), Column { left: 182., width: 736., has_room: true });
     }
 }

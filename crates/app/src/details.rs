@@ -27,7 +27,7 @@ use crate::{
 pub const WIDTH: f32 = 280.;
 /// The card's distance from the window and the header.
 pub const GAP: f32 = 12.;
-/// In lower windows there is no card.
+/// In lower windows there is no room for the card next to the thread.
 pub const LOWEST_WINDOW: f32 = header::HEIGHT + 2. * GAP + 160.;
 
 /// The space inside of the card's border, next to its icons.
@@ -40,27 +40,33 @@ fn label_color() -> Hsla {
 }
 
 /// Everything a card shows, in groups with a line between them.
-fn card(sections: impl IntoIterator<Item = Div>) -> Div {
+fn card(sections: impl IntoIterator<Item = Div>) -> Stateful<Div> {
     let sections = sections.into_iter().enumerate().map(|(index, section)| {
         section
             .flex()
+            .flex_none()
             .flex_col()
             .pt(px(8.))
             .pb(px(10.))
             .when(index > 0, |section| section.border_t_1().border_color(theme().divider))
     });
     let card = div().border_1().border_color(theme().popover_edge).bg(theme().popover);
-    let card = styled(card, Part::Details)
+    styled(card, Part::Details)
+        .id("details-card")
         .flex()
         .flex_col()
         .max_h_full()
-        .overflow_hidden()
+        .overflow_y_scroll()
         .rounded(px(theme().corner(Part::Details, 16.)))
         .text_size(px(13.))
         .line_height(px(19.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(label_color())
-        .children(sections);
+        .children(sections)
+}
+
+/// Where the card is on the page.
+pub fn place_card(card: Stateful<Div>) -> Div {
     div().absolute().top(px(header::HEIGHT + GAP)).right(px(GAP)).bottom(px(GAP)).w(px(WIDTH)).child(card)
 }
 
@@ -103,7 +109,7 @@ fn place(environment: Option<&Arc<Environment>>, folder: Option<Div>) -> Div {
 }
 
 /// The card of a thread that does not exist yet.
-pub fn new_thread_card(environment: Option<&Arc<Environment>>, settings: &Settings) -> Div {
+pub fn new_thread_card(environment: Option<&Arc<Environment>>, settings: &Settings) -> Stateful<Div> {
     let folder = settings.folder.clone().map(|(symbol, label)| menu_row(symbol, label));
     let branch = settings.branch.clone().map(|label| div().child(menu_row(Icon::GitBranch, label)));
     card([Some(place(environment, folder)), branch].into_iter().flatten())
@@ -117,7 +123,7 @@ pub fn thread_card(
     changes: Option<&Changes>,
     on_act: &OnAct,
     fonts: &Fonts,
-) -> Div {
+) -> Stateful<Div> {
     let worktree = thread.worktree_path.as_deref().and_then(|path| path.rsplit('/').find(|part| !part.is_empty()));
     let has_git = thread.branch.is_some() || project.is_some_and(|project| project.repository_identity.is_some());
     let folder = match worktree {
