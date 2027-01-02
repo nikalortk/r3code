@@ -509,11 +509,15 @@ impl FileView {
         let canvas = known.unwrap_or_else(|| {
             let fonts = Fonts::get(cx).clone();
             let mut images = |source: &str, room| {
-                if source.is_empty() || source.contains("://") || source.starts_with("data:") {
+                if source.is_empty() || source.starts_with("data:") {
                     return Loaded::Missing;
                 }
-                let path = PathBuf::from(&folder).join(source.trim_start_matches("./"));
-                let asset = self.asset(&path.to_string_lossy());
+                let asset = if source.contains("://") {
+                    Asset::Web(source.into())
+                } else {
+                    let path = PathBuf::from(&folder).join(source.trim_start_matches("./"));
+                    self.asset(&path.to_string_lossy())
+                };
                 let space = space(room, Fit::Contain, window);
                 self.images.update(cx, |images, _| images.get(ImageRequest { asset, space }))
             };

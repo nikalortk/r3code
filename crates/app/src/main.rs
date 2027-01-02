@@ -25,6 +25,7 @@ mod menu;
 mod model_picker;
 mod panes;
 mod project_picker;
+mod pull_request;
 mod right_panel;
 mod root;
 mod selectable;

@@ -1,10 +1,11 @@
 //! Small elements that several views use.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use gpui::{
-    App, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, Stateful, Styled, StyledImage, Svg, Window, div, img, prelude::FluentBuilder, px,
+    App, AppContext, Context, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage, Svg, Window, div,
+    img, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     client::{Asset, ImageRequest},
@@ -256,6 +257,55 @@ pub fn outline_button(id: impl Into<ElementId>, label: impl IntoElement) -> Stat
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme().foreground)
         .child(label)
+}
+
+/// How long the pointer rests on something before it says what it is.
+pub const TIP_DELAY: Duration = Duration::from_millis(600);
+
+/// Says what something is or does, in words.
+struct Tip {
+    text: SharedString,
+    is_code: bool,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fonts = Fonts::get(cx);
+        tip_frame()
+            .font_family(if self.is_code { fonts.code.clone() } else { fonts.text.clone() })
+            .child(self.text.clone())
+    }
+}
+
+/// What the words of a tip lie on.
+pub fn tip_frame() -> Div {
+    div()
+        .max_w(px(320.))
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(theme().round(6.)))
+        .border_1()
+        .border_color(theme().popover_edge)
+        .bg(theme().popover)
+        .shadow_md()
+        .text_color(theme().foreground)
+        .text_size(px(12.))
+        .line_height(px(16.))
+}
+
+/// Shows words while the pointer rests on an element.
+pub fn tipped(element: Stateful<Div>, text: impl Into<SharedString>) -> Stateful<Div> {
+    with_tip(element, text.into(), false)
+}
+
+/// The same in the font for code.
+pub fn code_tipped(element: Stateful<Div>, text: impl Into<SharedString>) -> Stateful<Div> {
+    with_tip(element, text.into(), true)
+}
+
+fn with_tip(element: Stateful<Div>, text: SharedString, is_code: bool) -> Stateful<Div> {
+    let build = move |_: &mut Window, cx: &mut App| cx.new(|_| Tip { text: text.clone(), is_code }).into();
+    element.tooltip(build).tooltip_show_delay(TIP_DELAY)
 }
 
 /// How a checkbox looks.

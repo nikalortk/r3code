@@ -12,6 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     file_link::{FileRef, decode, folders},
+    forge::Forge,
     highlight::Highlight,
     html::{Attributes, Step, Steps},
     model::Dimensions,
@@ -60,6 +61,16 @@ pub enum Block {
     Rule,
     /// Blocks that HTML put on one side or in the middle.
     Aligned(Alignment, Vec<Arc<Block>>),
+    /// Images on the same line, as far as there is room.
+    Row(Vec<Arc<Block>>),
+    /// A table with images in it. Its columns are as wide as each other.
+    Grid(Grid),
+}
+
+#[derive(Debug)]
+pub struct Grid {
+    /// What the cells of each row show. The first row is the header.
+    pub rows: Vec<Vec<Vec<Arc<Block>>>>,
 }
 
 #[derive(Debug)]
@@ -162,7 +173,8 @@ pub fn images(blocks: &[Arc<Block>]) -> Vec<&Image> {
         for block in blocks {
             match &**block {
                 Block::Image(image) => found.push(image),
-                Block::Quote(blocks) | Block::Aligned(_, blocks) => collect(blocks, found),
+                Block::Quote(blocks) | Block::Aligned(_, blocks) | Block::Row(blocks) => collect(blocks, found),
+                Block::Grid(grid) => grid.rows.iter().flatten().for_each(|cell| collect(cell, found)),
                 Block::List(list) => list.items.iter().for_each(|item| collect(&item.blocks, found)),
                 _ => {}
             }
@@ -173,10 +185,10 @@ pub fn images(blocks: &[Arc<Block>]) -> Vec<&Image> {
     found
 }
 
-/// An image that stands by itself. Those on websites are links instead.
+/// An image that stands by itself.
 #[derive(Debug)]
 pub struct Image {
-    /// The path of a file, unless it starts with another scheme.
+    /// The path of a file, or an address on the web.
     pub source: Arc<str>,
     pub alt: Arc<str>,
     /// Set when the server knows it, which it says before the image itself is here.
@@ -190,7 +202,8 @@ pub struct Image {
 
 impl Image {
     fn new(url: &str, alt: &str, Attributes { width, height, .. }: Attributes) -> Self {
-        Self { source: image_path(url).into(), alt: alt.into(), size: OnceLock::new(), width, height, link: None }
+        let source = if is_web(url) { url.into() } else { image_path(url).into() };
+        Self { source, alt: alt.into(), size: OnceLock::new(), width, height, link: None }
     }
 }
 
@@ -327,11 +340,11 @@ impl Document {
             return document;
         }
         let mut used = Folders::default();
-        let mut built = Builder::new(source, flavor, &used).document();
+        let mut built = Builder::new(source, flavor, None, &used).document();
         let needed = folders(built.files.iter().map(|path| &**path));
         if !needed.is_empty() {
             used = needed;
-            built = Builder::new(source, flavor, &used).document();
+            built = Builder::new(source, flavor, None, &used).document();
         }
         Self {
             blocks: built.blocks,
@@ -341,6 +354,21 @@ impl Document {
             has_definitions: built.has_definitions,
             files: built.files,
             folders: used,
+        }
+    }
+
+    /// A text from a pull request. Paths in it are not on this computer, so they are no links.
+    pub fn from_forge(source: &Arc<str>, forge: &Forge) -> Self {
+        let folders = Folders::default();
+        let built = Builder::new(source, Flavor::Reply, Some(forge), &folders).document();
+        Self {
+            blocks: built.blocks,
+            source: source.clone(),
+            flavor: Flavor::Reply,
+            open: built.open,
+            has_definitions: built.has_definitions,
+            files: built.files,
+            folders,
         }
     }
 
@@ -367,7 +395,7 @@ impl Document {
     /// Reads only what follows the finished blocks. `None` when that is not enough.
     fn extended(&self, source: &Arc<str>) -> Option<Self> {
         let (offset, kept) = self.open[0];
-        let mut tail = Builder::new(&source[offset..], self.flavor, &self.folders).document();
+        let mut tail = Builder::new(&source[offset..], self.flavor, None, &self.folders).document();
         let mut files = self.files.clone();
         files.extend(tail.files);
         // A new file can need the folder shown of one that was named before.
@@ -419,6 +447,8 @@ struct Builder<'a> {
     /// What HTML says about the event that was read last.
     attributes: Attributes,
     flavor: Flavor,
+    /// The host of a pull request, for its texts.
+    forge: Option<&'a Forge>,
     folders: &'a Folders,
     files: FxHashSet<Box<str>>,
     has_definitions: bool,
@@ -427,7 +457,7 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(source: &'a str, flavor: Flavor, folders: &'a Folders) -> Self {
+    fn new(source: &'a str, flavor: Flavor, forge: Option<&'a Forge>, folders: &'a Folders) -> Self {
         let parser = Parser::new_ext(source, EXTENSIONS);
         let has_definitions = parser.reference_definitions().iter().next().is_some();
         Self {
@@ -435,6 +465,7 @@ impl<'a> Builder<'a> {
             steps: Steps::new(parser, flavor == Flavor::Prompt).peekable(),
             attributes: Attributes::default(),
             flavor,
+            forge,
             folders,
             files: FxHashSet::default(),
             has_definitions,
@@ -576,7 +607,7 @@ impl<'a> Builder<'a> {
             }
             Tag::Table(alignments) => {
                 let table = self.table(alignments, range);
-                blocks.push(Arc::new(Block::Table(table)));
+                blocks.push(Arc::new(table));
             }
             Tag::HtmlBlock if self.flavor == Flavor::Prompt => {
                 self.html(blocks);
@@ -589,8 +620,8 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn table(&mut self, mut alignments: Vec<Alignment>, range: Range<usize>) -> Table {
-        let mut rows = Vec::new();
+    fn table(&mut self, mut alignments: Vec<Alignment>, range: Range<usize>) -> Block {
+        let mut rows: Vec<Vec<Vec<Inline>>> = Vec::new();
         while let Some(event) = self.next() {
             match event {
                 Event::Start(Tag::TableHead | Tag::TableRow) => rows.push(Vec::new()),
@@ -601,19 +632,35 @@ impl<'a> Builder<'a> {
                         alignments.resize(row.len(), Alignment::None);
                         alignments.push(align);
                     }
-                    let mut cell = self.inlines(true).into_iter().map(|inline| match inline {
-                        Inline::Text(text) => text,
-                        Inline::Image(image) => RichText::plain(&image.alt),
-                    });
+                    let cell = self.inlines(true);
                     if let Some(row) = rows.last_mut() {
-                        row.push(cell.next().unwrap_or_default());
+                        row.push(cell);
                     }
                 }
                 Event::End(TagEnd::Table) => break,
                 _ => {}
             }
         }
-        Table { alignments, rows, source: self.source[range].trim_end().into() }
+        let has_image = rows.iter().flatten().flatten().any(|inline| matches!(inline, Inline::Image(_)));
+        if has_image {
+            let cell = |inlines| {
+                let mut blocks = Vec::new();
+                push_paragraphs(&mut blocks, inlines, Block::Paragraph);
+                blocks
+            };
+            let rows = rows.into_iter().map(|row| row.into_iter().map(cell).collect()).collect();
+            return Block::Grid(Grid { rows });
+        }
+        // Without images, a cell has one text at most.
+        let text = |cell: Vec<Inline>| {
+            let text = cell.into_iter().find_map(|inline| match inline {
+                Inline::Text(text) => Some(text),
+                _ => None,
+            });
+            text.unwrap_or_default()
+        };
+        let rows = rows.into_iter().map(|row| row.into_iter().map(text).collect()).collect();
+        Block::Table(Table { alignments, rows, source: self.source[range].trim_end().into() })
     }
 
     /// Reads a run of HTML in a prompt, which shows its tags.
@@ -658,12 +705,13 @@ impl<'a> Builder<'a> {
             match event {
                 // What follows an image starts a line.
                 Event::Text(content) if text.text.is_empty() && !out.is_empty() => {
-                    text.push_linked(content.trim_start(), style);
+                    self.words(content.trim_start(), style, &mut text);
                 }
-                Event::SoftBreak | Event::HardBreak if text.text.is_empty() && !out.is_empty() => {}
-                Event::Text(content) => text.push_linked(&content, style),
+                Event::HardBreak if text.text.is_empty() && !out.is_empty() => out.push(Inline::Break),
+                Event::SoftBreak if text.text.is_empty() && !out.is_empty() => {}
+                Event::Text(content) => self.words(&content, style, &mut text),
                 Event::Code(code) => self.inline_code(&code, style, &mut text),
-                Event::SoftBreak if self.flavor == Flavor::Reply => text.push(" ", style),
+                Event::SoftBreak if !self.keeps_lines() => text.push(" ", style),
                 Event::SoftBreak | Event::HardBreak => text.push("\n", style),
                 // Only prompts still have tags.
                 Event::InlineHtml(html) | Event::Html(html) => {
@@ -685,7 +733,8 @@ impl<'a> Builder<'a> {
                         text.push_chip(&alt, reference.icon());
                         continue;
                     }
-                    if is_web(&dest_url) {
+                    // Prompts show what was typed.
+                    if is_web(&dest_url) && self.flavor == Flavor::Prompt {
                         let link = text.add_link(&dest_url, true);
                         let label = if alt.is_empty() { &*dest_url } else { &*alt };
                         text.push_span(
@@ -716,6 +765,23 @@ impl<'a> Builder<'a> {
         out
     }
 
+    fn keeps_lines(&self) -> bool {
+        self.forge.map_or(self.flavor != Flavor::Reply, |forge| forge.keeps_lines)
+    }
+
+    /// Reads plain text that may have links in it.
+    fn words(&mut self, first: &str, style: Style, text: &mut TextBuilder) {
+        let Some(forge) = self.forge else { return text.push_linked(first, style) };
+        // The parser cuts text where a sign could have meant something.
+        let mut whole = first.to_owned();
+        while let Some(Step { event: Event::Text(more), .. }) =
+            self.steps.next_if(|step| matches!(step.event, Event::Text(_)))
+        {
+            whole.push_str(&more);
+        }
+        text.push_referenced(&forge.with_emoji(&whole), style, forge);
+    }
+
     fn image_label(&mut self) -> String {
         let mut label = String::new();
         let mut depth = 1;
@@ -737,7 +803,7 @@ impl<'a> Builder<'a> {
     }
 
     fn inline_code(&mut self, code: &str, style: Style, text: &mut TextBuilder) {
-        match FileRef::in_code(code) {
+        match FileRef::in_code(code).filter(|_| self.forge.is_none()) {
             Some(file) => self.file_chip(&file, code, style, text),
             None => text.push(code, Style { kind: SpanKind::Code, ..style }),
         }
@@ -759,13 +825,17 @@ impl<'a> Builder<'a> {
         let mut styles = Vec::new();
         while let Some(event) = self.next() {
             match event {
-                Event::Text(content) => label.push(&content, style),
+                Event::Text(content) => match self.forge {
+                    Some(forge) => label.push(&forge.with_emoji(&content), style),
+                    None => label.push(&content, style),
+                },
                 Event::Code(code) => label.push(&code, Style { kind: SpanKind::Code, ..style }),
                 Event::SoftBreak | Event::HardBreak => label.push(" ", style),
                 Event::Start(Tag::Image { dest_url, .. }) => {
                     let size = self.attributes;
                     let alt = self.image_label();
-                    if is_web(&dest_url) || AttachmentRef::parse(&dest_url).is_some() {
+                    let is_named = is_web(&dest_url) && self.flavor == Flavor::Prompt;
+                    if is_named || AttachmentRef::parse(&dest_url).is_some() {
                         label.push(&alt, style);
                     } else {
                         let link = Some(Link { url: url.into(), is_web: is_web(url) });
@@ -794,22 +864,23 @@ impl<'a> Builder<'a> {
             return images;
         }
         let file = FileRef::in_link(url);
-        if let Some(file) = file.as_ref().filter(|file| file.is_named_by(&label.text)) {
+        if let Some(file) = file.as_ref().filter(|file| self.forge.is_none() && file.is_named_by(&label.text)) {
             self.file_chip(file, url, outer, text);
             return images;
         }
         if label.text.trim().is_empty() {
             return images;
         }
-        let link = text.add_link(url, is_web(url));
+        let link = (self.forge.is_none() || file.is_none()).then(|| text.add_link(url, is_web(url)));
         let mut icon = link_icon(url).filter(|_| file.is_none());
         let mut start = 0;
         for span in &label.spans {
             let style = match span.style.kind {
                 SpanKind::Code => span.style,
+                _ if link.is_none() => span.style,
                 _ => Style { kind: SpanKind::Link, ..span.style },
             };
-            text.push_span(&label.text[start..span.end], style, icon.take(), Some(link));
+            text.push_span(&label.text[start..span.end], style, icon.take(), link);
             start = span.end;
         }
         images
@@ -819,6 +890,8 @@ impl<'a> Builder<'a> {
 enum Inline {
     Text(RichText),
     Image(Image),
+    /// The next image starts a line.
+    Break,
 }
 
 /// Ends the text in front of an image.
@@ -830,12 +903,22 @@ fn flush(text: &mut TextBuilder, out: &mut Vec<Inline>) {
 }
 
 fn push_paragraphs(blocks: &mut Vec<Arc<Block>>, inlines: Vec<Inline>, wrap: impl Fn(RichText) -> Block) {
-    blocks.extend(inlines.into_iter().map(|inline| {
-        Arc::new(match inline {
-            Inline::Text(text) => wrap(text),
-            Inline::Image(image) => Block::Image(image),
-        })
-    }));
+    let mut row = Vec::new();
+    let end_row = |row: &mut Vec<Arc<Block>>, blocks: &mut Vec<Arc<Block>>| match row.len() {
+        0 | 1 => blocks.append(row),
+        _ => blocks.push(Arc::new(Block::Row(std::mem::take(row)))),
+    };
+    for inline in inlines {
+        match inline {
+            Inline::Image(image) => row.push(Arc::new(Block::Image(image))),
+            Inline::Text(text) => {
+                end_row(&mut row, blocks);
+                blocks.push(Arc::new(wrap(text)));
+            }
+            Inline::Break => end_row(&mut row, blocks),
+        }
+    }
+    end_row(&mut row, blocks);
 }
 
 fn is_block(tag: &Tag) -> bool {
@@ -943,16 +1026,35 @@ impl TextBuilder {
 
     /// Adds text, with the web addresses in it as links.
     fn push_linked(&mut self, text: &str, style: Style) {
+        self.push_with_addresses(text, style, |this, words| this.push(words, style));
+    }
+
+    /// Adds text, with the web addresses in it and what the host knows as links.
+    fn push_referenced(&mut self, text: &str, style: Style, forge: &Forge) {
+        self.push_with_addresses(text, style, |this, words| {
+            let mut rest = 0;
+            for found in forge.references(words) {
+                this.push(&words[rest..found.range.start], style);
+                let link = this.add_link(&found.url, true);
+                this.push_span(&found.label, Style { kind: SpanKind::Link, ..style }, None, Some(link));
+                rest = found.range.end;
+            }
+            this.push(&words[rest..], style);
+        });
+    }
+
+    /// Adds web addresses as links, and lets `push` add what is between them.
+    fn push_with_addresses(&mut self, text: &str, style: Style, push: impl Fn(&mut Self, &str)) {
         let mut rest = 0;
         while let Some(address) = find_address(text, rest) {
-            self.push(&text[rest..address.start], style);
+            push(self, &text[rest..address.start]);
             let label = &text[address.clone()];
             let url = if is_web(label) { label.to_owned() } else { format!("https://{label}") };
             let link = self.add_link(&url, true);
             self.push_span(label, Style { kind: SpanKind::Link, ..style }, link_icon(&url), Some(link));
             rest = address.end;
         }
-        self.push(&text[rest..], style);
+        push(self, &text[rest..]);
     }
 }
 
@@ -1113,6 +1215,16 @@ mod tests {
         assert_eq!(code_title(""), None);
     }
 
+    #[test]
+    fn a_text_from_a_host_reads_as_it_does_there() {
+        let forge = Forge::new("github", Some("https://github.com/acme/app"));
+        let source: Arc<str> = "Fixes #12 :tada:\nsee [this](src/main.rs)".into();
+        let there = outline(&Document::from_forge(&source, &forge).blocks);
+        assert_eq!(there, "p(Fixes [#12] 🎉\nsee this)");
+        let here = outline(&Document::parse(&source, Flavor::Reply, None).blocks);
+        assert!(!here.contains("[#12]") && here.contains(":tada:"), "{here}");
+    }
+
     /// Writes blocks down in a short form that shows their structure.
     fn outline(blocks: &[Arc<Block>]) -> String {
         let parts: Vec<String> = blocks
@@ -1153,6 +1265,12 @@ mod tests {
                 }
                 Block::Rule => "hr".into(),
                 Block::Aligned(align, blocks) => format!("{align:?}[{}]", outline(blocks)),
+                Block::Row(blocks) => format!("row({})", outline(blocks)),
+                Block::Grid(grid) => {
+                    let row =
+                        |row: &Vec<Vec<Arc<Block>>>| row.iter().map(|cell| outline(cell)).collect::<Vec<_>>().join("|");
+                    format!("grid({})", grid.rows.iter().map(row).collect::<Vec<_>>().join(" / "))
+                }
             })
             .collect();
         parts.join(" ")
@@ -1229,7 +1347,7 @@ mod tests {
         assert_eq!(reply("<pre><code class=\"language-sh\">a &lt;b\n  c</code></pre>"), "code[sh](a <b\n  c)");
         assert_eq!(reply("<blockquote>a<hr>b</blockquote><script>x</script>"), "q(p(a) hr p(b))");
         assert_eq!(reply("[![a](b.png)](c.md)"), "img(b.png, a -> c.md)");
-        assert_eq!(reply("[![a](https://x.y/b.svg)](https://x.y)"), "p([<Globe>a])");
+        assert_eq!(reply("[![a](https://x.y/b.svg)](https://x.y)"), "img(https://x.y/b.svg, a -> https://x.y)");
     }
 
     #[test]
@@ -1254,23 +1372,33 @@ mod tests {
     }
 
     #[test]
-    fn images_are_files_or_links_to_websites() {
+    fn images_are_files_or_on_the_web() {
         assert_eq!(reply("![Shot](file:///tmp/my%20shot.png?v=2#top)"), "img(/tmp/my shot.png, Shot)");
         assert_eq!(
             reply("![Badge](https://x.y/b.svg) ![](https://x.y/c.svg)"),
-            "p([<Image>Badge] [<Image>https://x.y/c.svg])"
+            "row(img(https://x.y/b.svg, Badge) img(https://x.y/c.svg, ))"
         );
+        assert_eq!(
+            reply("Look: ![a](https://x.y/a?b=c%20d)\\\n![b](b.png)"),
+            "p(Look:) img(https://x.y/a?b=c%20d, a) img(b.png, b)"
+        );
+        assert_eq!(reply("[![a](https://x.y/a.png)](https://z)"), "img(https://x.y/a.png, a -> https://z)");
         let document = Document::parse(&"![a](a.png) ![b](b.png)".into(), Flavor::Reply, None);
         let size = |width, height| Dimensions { width, height };
         document.set_image_sizes(&FxHashMap::from_iter([
             ("a.png".into(), size(30., 20.)),
             ("b.png".into(), size(0., 20.)),
         ]));
-        let sizes = document.blocks.iter().map(|block| match &**block {
-            Block::Image(image) => image.size.get().copied(),
-            other => panic!("{other:?}"),
-        });
-        assert_eq!(sizes.collect::<Vec<_>>(), [Some(size(30., 20.)), None], "a size of nothing is not known");
+        let sizes: Vec<_> = images(&document.blocks).iter().map(|image| image.size.get().copied()).collect();
+        assert_eq!(sizes, [Some(size(30., 20.)), None], "a size of nothing is not known");
+    }
+
+    #[test]
+    fn tables_can_show_images() {
+        let table = "| Before | After |\n| --- | --- |\n| ![a](https://x.y/a.png) | see ![b](b.png) |";
+        assert_eq!(reply(table), "grid(p(Before)|p(After) / img(https://x.y/a.png, a)|p(see) img(b.png, b))");
+        let document = Document::parse(&table.into(), Flavor::Reply, None);
+        assert_eq!(images(&document.blocks).len(), 2);
     }
 
     #[test]

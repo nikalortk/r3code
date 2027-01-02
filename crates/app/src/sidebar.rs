@@ -4,9 +4,9 @@ use std::{sync::Arc, time::Duration};
 
 use gpui::{
     AnyElement, App, AppContext, BoxShadow, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, FontWeight,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
-    img, point, prelude::FluentBuilder, px, transparent_black,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Point, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, img, point, prelude::FluentBuilder, px, transparent_black,
 };
 use r3code_core::{
     groups::{Group, Listed},
@@ -115,6 +115,8 @@ pub fn filter_place(place: Place) -> (f32, f32) {
 
 pub enum SidebarEvent {
     Open(Id),
+    /// Opens a thread together with its pull request.
+    OpenPullRequest(Id),
     /// Goes back to the thread that was not started yet.
     OpenDraft,
     NewThread {
@@ -544,7 +546,29 @@ impl SidebarView {
         let label = environment.map(|environment| ui::shared(&environment.label)).unwrap_or_default();
         let pull_request = shown_pull_request(thread).map(|pull_request| {
             let (symbol, color) = ui::pull_request_look(pull_request);
+            let (id, url) = (thread.id.clone(), pull_request.url.clone());
             div()
+                .id("pull-request")
+                .cursor_pointer()
+                .hover(|style| style.underline())
+                // The row would open only the thread, or be dragged.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, {
+                    let url = url.clone();
+                    move |_, _, cx| {
+                        cx.stop_propagation();
+                        url.iter().for_each(|url| cx.open_url(url));
+                    }
+                })
+                .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    // Without the keyboard, the window does not hear that a key was let go.
+                    let held = if window.is_window_active() { event.modifiers() } else { Modifiers::default() };
+                    match &url {
+                        Some(url) if held.secondary(cx) || held.shift || held.alt => cx.open_url(url),
+                        _ => cx.emit(SidebarEvent::OpenPullRequest(id.clone())),
+                    }
+                }))
                 .flex()
                 .flex_none()
                 .items_center()

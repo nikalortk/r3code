@@ -2,17 +2,18 @@
 //! open tab, or else a list of what there could be.
 
 use gpui::{
-    AnyElement, Div, Entity, FontWeight, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Div, Entity, FontWeight, Hsla, InteractiveElement, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     files::name_of,
     model::Id,
+    pull_request::Reference,
     terminal::panels::{Layout, Page, Side, Tab},
 };
 
 use crate::{
-    assets::{Icon, icon},
+    assets::{Icon, Symbol, icon},
     files::file_icon,
     header::{self, Toggles},
     panes::{Act, Label, OnAct, Panes, on_click, tab},
@@ -24,6 +25,17 @@ use crate::{
 const LIST: f32 = 320.;
 const ROW: f32 = 32.;
 const WIDEST_TAB: f32 = 144.;
+
+/// What the thread allows the panel to show, of what not every thread has.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ready {
+    pub pull_request: bool,
+    pub side_chat: bool,
+}
+
+impl Ready {
+    pub const ALL: Self = Self { pull_request: true, side_chat: true };
+}
 
 /// What the panel can show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,19 +106,24 @@ impl Surface {
         }
     }
 
-    /// Whether R3 Code can show it already. Not every thread can have side chats.
-    pub fn is_ready(self, can_chat: bool) -> bool {
-        matches!(self, Self::Terminal | Self::Files) || self == Self::SideChat && can_chat
+    /// Whether R3 Code can show it already, for a thread that is ready for this much.
+    pub fn is_ready(self, ready: Ready) -> bool {
+        match self {
+            Self::Terminal | Self::Files => true,
+            Self::PullRequest => ready.pull_request,
+            Self::SideChat => ready.side_chat,
+            _ => false,
+        }
     }
 
     /// The one that a key stands for.
-    pub fn of_key(key: &str, can_chat: bool) -> Option<Self> {
-        Self::ALL.into_iter().find(|surface| surface.is_ready(can_chat) && surface.key().eq_ignore_ascii_case(key))
+    pub fn of_key(key: &str, ready: Ready) -> Option<Self> {
+        Self::ALL.into_iter().find(|surface| surface.is_ready(ready) && surface.key().eq_ignore_ascii_case(key))
     }
 
     /// The next one that can be shown, or the one before. After the last one comes the first.
-    pub fn next(from: Option<Self>, is_forward: bool, can_chat: bool) -> Option<Self> {
-        let ready: Vec<_> = Self::ALL.into_iter().filter(|surface| surface.is_ready(can_chat)).collect();
+    pub fn next(from: Option<Self>, is_forward: bool, ready: Ready) -> Option<Self> {
+        let ready: Vec<_> = Self::ALL.into_iter().filter(|surface| surface.is_ready(ready)).collect();
         let place = from.and_then(|from| ready.iter().position(|surface| *surface == from));
         let next = match place {
             Some(place) if is_forward => (place + 1) % ready.len(),
@@ -124,7 +141,6 @@ pub struct Panel<'a> {
     pub view: &'a dyn Fn(&Id) -> Option<Entity<TerminalView>>,
     /// The side chat, if that is what shows.
     pub side_chat: Option<AnyElement>,
-    pub can_chat: bool,
     /// What a terminal is called.
     pub name: &'a dyn Fn(&Id) -> SharedString,
     /// What a side chat's tab says.
@@ -139,6 +155,11 @@ pub struct Panel<'a> {
     pub chosen: Option<Surface>,
     /// The open file with the explorer next to it, if that is what shows.
     pub files: Option<Div>,
+    /// The page of the pull request that shows.
+    pub pull_request: Option<AnyElement>,
+    /// The icon and the colour that a pull request has in its state.
+    pub look: &'a dyn Fn(&Reference) -> (Icon, Hsla),
+    pub ready: Ready,
     pub on_act: &'a OnAct,
 }
 
@@ -147,6 +168,8 @@ impl Panel<'_> {
         let side_chat = self.side_chat.take();
         let content = if let Some(files) = self.files.take() {
             files.flex_1().min_h_0()
+        } else if let Some(page) = self.pull_request.take() {
+            div().flex_1().min_h_0().child(page)
         } else if self.layout.is_empty() {
             self.list()
         } else if matches!(self.layout.active(), Some(Page::SideChat(_))) {
@@ -219,6 +242,12 @@ impl Panel<'_> {
                 let name = SharedString::new(name_of(path));
                 (format!("file-{path}"), Label { symbol, color: Some(color), dot: None, name })
             }
+            Page::PullRequest(reference) => {
+                let (symbol, color) = (self.look)(reference);
+                let name = format!("#{}", reference.number).into();
+                let id = format!("pull-request-{}-{}", reference.repository, reference.number);
+                (id, Label { symbol: Symbol::Icon(symbol), color: Some(color), dot: None, name })
+            }
         };
         let press = |act: fn(Page, &MouseDownEvent) -> Act| {
             let (on_act, page) = (self.on_act.clone(), page.clone());
@@ -285,7 +314,7 @@ impl Panel<'_> {
             .child(icon(surface.icon(), 16., theme().foreground).flex_none())
             .child(ui::cut_off(surface.label()).flex_1())
             .child(key_hint(surface.key()));
-        if !surface.is_ready(self.can_chat) {
+        if !surface.is_ready(self.ready) {
             return row.opacity(0.5);
         }
         let on_act = self.on_act.clone();
@@ -322,16 +351,22 @@ mod tests {
 
     #[test]
     fn keys_only_open_what_works() {
-        use Surface::{Files, SideChat, Terminal};
-        assert_eq!(Surface::of_key("t", false), Some(Terminal));
-        assert_eq!(Surface::of_key("b", true), None);
-        assert_eq!(Surface::of_key("F", false), Some(Files));
-        assert_eq!([Surface::of_key("s", true), Surface::of_key("s", false)], [Some(SideChat), None]);
-        let ends = |can_chat| [Surface::next(None, true, can_chat), Surface::next(None, false, can_chat)];
-        assert_eq!(ends(false), [Some(Terminal), Some(Files)]);
-        assert_eq!(ends(true), [Some(Terminal), Some(SideChat)]);
-        assert_eq!(Surface::next(Some(Files), true, true), Some(SideChat));
-        assert_eq!(Surface::next(Some(SideChat), true, true), Some(Terminal));
+        use Surface::{Browser, Files, PullRequest, SideChat, Terminal};
+        let none = Ready::default();
+        let all = Ready::ALL;
+        assert_eq!(Surface::of_key("t", none), Some(Terminal));
+        assert_eq!(Surface::of_key("F", none), Some(Files));
+        assert_eq!(Surface::of_key("b", all), None);
+        assert!(!Browser.is_ready(all));
+        assert_eq!([Surface::of_key("s", all), Surface::of_key("s", none)], [Some(SideChat), None]);
+        assert_eq!([Surface::of_key("p", all), Surface::of_key("p", none)], [Some(PullRequest), None]);
+        let ends = |ready| [Surface::next(None, true, ready), Surface::next(None, false, ready)];
+        assert_eq!(ends(none), [Some(Terminal), Some(Files)]);
+        assert_eq!(ends(all), [Some(Terminal), Some(SideChat)]);
+        assert_eq!(ends(Ready { side_chat: false, ..all }), [Some(Terminal), Some(PullRequest)]);
+        assert_eq!(Surface::next(Some(Files), true, all), Some(PullRequest));
+        assert_eq!(Surface::next(Some(PullRequest), true, all), Some(SideChat));
+        assert_eq!(Surface::next(Some(SideChat), true, all), Some(Terminal));
     }
 
     #[test]

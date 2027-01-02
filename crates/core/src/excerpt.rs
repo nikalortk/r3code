@@ -5,7 +5,7 @@ use std::{ops::Range, sync::Arc};
 use crate::{
     draft::{line_at, word_at},
     file_link::FileRef,
-    markdown::{Block, List, RichText, Span, SpanKind, Style, Table, TableAlignment},
+    markdown::{Block, Grid, List, RichText, Span, SpanKind, Style, Table, TableAlignment},
 };
 
 /// A place in a document. Everything in it that has no parts of its own counts as a leaf, from top
@@ -48,7 +48,8 @@ fn find(blocks: &[Arc<Block>], leaf: u32) -> Option<Leaf<'_>> {
         for block in blocks {
             let found = match &**block {
                 Block::List(list) => list.items.iter().find_map(|item| search(&item.blocks, left)),
-                Block::Quote(blocks) | Block::Aligned(_, blocks) => search(blocks, left),
+                Block::Quote(blocks) | Block::Aligned(_, blocks) | Block::Row(blocks) => search(blocks, left),
+                Block::Grid(grid) => grid.rows.iter().flatten().find_map(|cell| search(cell, left)),
                 Block::Table(table) => table.rows.iter().flatten().find(|_| counted(left)).map(Leaf::Rich),
                 Block::Paragraph(text) | Block::Heading(_, text) => counted(left).then_some(Leaf::Rich(text)),
                 Block::Code(code) => counted(left).then_some(Leaf::Code(&code.code)),
@@ -174,6 +175,8 @@ impl Writer<'_> {
             }),
             Block::Rule => self.covers().then(|| "---".to_owned()),
             Block::Aligned(_, blocks) => self.blocks(blocks, "\n\n"),
+            Block::Row(blocks) => self.blocks(blocks, " "),
+            Block::Grid(grid) => self.grid(grid),
         }
     }
 
@@ -227,6 +230,24 @@ impl Writer<'_> {
                     _ => "---",
                 });
                 lines.push(format!("| {} |", marks.collect::<Vec<_>>().join(" | ")));
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    fn grid(&mut self, grid: &Grid) -> Option<String> {
+        let columns = grid.rows.iter().map(Vec::len).max()?;
+        let mut lines = Vec::new();
+        for row in &grid.rows {
+            let mut cells: Vec<Option<String>> = row.iter().map(|cell| self.blocks(cell, " ")).collect();
+            if cells.iter().all(Option::is_none) {
+                continue;
+            }
+            cells.resize(columns, None);
+            let cells = cells.into_iter().map(|cell| cell.unwrap_or_default().replace('|', "\\|").replace('\n', " "));
+            lines.push(format!("| {} |", cells.collect::<Vec<_>>().join(" | ")));
+            if lines.len() == 1 {
+                lines.push(format!("|{}", " --- |".repeat(columns)));
             }
         }
         (!lines.is_empty()).then(|| lines.join("\n"))
