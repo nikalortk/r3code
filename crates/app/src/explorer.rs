@@ -212,6 +212,11 @@ impl Explorer {
         self.search(cx);
     }
 
+    /// Whether this is known to be a folder.
+    pub fn is_folder(&self, path: &str) -> bool {
+        self.tree.is_folder(path)
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
     }

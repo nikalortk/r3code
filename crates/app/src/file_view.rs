@@ -23,7 +23,7 @@ use crate::{
     assets::Icon,
     canvas::{Canvas, CanvasElement},
     code_editor::{CodeEditor, CodeEvent},
-    document::{Layouter, MAX_IMAGE, Setting},
+    document::{Layouter, Setting},
     images::{Images, Loaded},
     panes::{Act, FileAct, OnAct, on_click},
     text::Type,
@@ -508,13 +508,13 @@ impl FileView {
         let known = page.canvases[index].clone().filter(|canvas| !canvas.is_waiting || page.images == arrived);
         let canvas = known.unwrap_or_else(|| {
             let fonts = Fonts::get(cx).clone();
-            let space = space((MAX_IMAGE, MAX_IMAGE), Fit::Contain, window);
-            let mut images = |source: &str| {
+            let mut images = |source: &str, room| {
                 if source.is_empty() || source.contains("://") || source.starts_with("data:") {
                     return Loaded::Missing;
                 }
                 let path = PathBuf::from(&folder).join(source.trim_start_matches("./"));
                 let asset = self.asset(&path.to_string_lossy());
+                let space = space(room, Fit::Contain, window);
                 self.images.update(cx, |images, _| images.get(ImageRequest { asset, space }))
             };
             let setting = Setting::new(width, Type::body());

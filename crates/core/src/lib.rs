@@ -14,6 +14,7 @@ pub mod files;
 pub mod groups;
 pub mod highlight;
 pub mod history;
+mod html;
 pub mod markdown;
 pub mod model;
 pub mod models;

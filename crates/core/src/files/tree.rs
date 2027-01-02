@@ -164,6 +164,11 @@ impl Tree {
         self.folders.get(folder_of(path))?.iter().find(|entry| &*entry.path == path)
     }
 
+    /// Whether a folder that is listed has this one in it.
+    pub fn is_folder(&self, path: &str) -> bool {
+        self.entry(path).is_some_and(|entry| entry.kind == Kind::Folder)
+    }
+
     /// Drops folders that are no longer there, with everything in them.
     fn forget_gone(&mut self, folder: &Arc<str>, entries: &[Entry]) {
         let Some(before) = self.folders.get(folder) else { return };
@@ -455,6 +460,8 @@ mod tests {
         let rows = tree.rows();
         assert!(rows.iter().any(|row| &*row.path == "src/main/java/a.java"));
         assert!(rows.iter().any(|row| &*row.path == "Docs/more"), "what was open before is so again");
+        let folders = ["Docs", "src/main", "src/main/java/a.java", "gone"].map(|path| tree.is_folder(path));
+        assert_eq!(folders, [true, true, false, false]);
     }
 
     #[test]

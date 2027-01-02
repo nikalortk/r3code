@@ -373,8 +373,10 @@ impl Root {
             Some(folder) if !folder.is_empty() && !is_elsewhere(&file.path) => format!("{folder}/{}", file.path),
             _ => file.path.clone(),
         };
-        let is_folder = path.ends_with('/');
+        let has_slash = path.ends_with('/');
         let path: Arc<str> = from_root(&root, &path).into();
+        let explorer = self.around.files.explorers.get(&root);
+        let is_folder = has_slash || explorer.is_some_and(|explorer| explorer.read(cx).is_folder(&path));
         // What covers the thread would cover the file, too.
         self.overlay = None;
         if is_folder || path.is_empty() {

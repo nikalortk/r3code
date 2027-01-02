@@ -48,7 +48,7 @@ fn find(blocks: &[Arc<Block>], leaf: u32) -> Option<Leaf<'_>> {
         for block in blocks {
             let found = match &**block {
                 Block::List(list) => list.items.iter().find_map(|item| search(&item.blocks, left)),
-                Block::Quote(blocks) => search(blocks, left),
+                Block::Quote(blocks) | Block::Aligned(_, blocks) => search(blocks, left),
                 Block::Table(table) => table.rows.iter().flatten().find(|_| counted(left)).map(Leaf::Rich),
                 Block::Paragraph(text) | Block::Heading(_, text) => counted(left).then_some(Leaf::Rich(text)),
                 Block::Code(code) => counted(left).then_some(Leaf::Code(&code.code)),
@@ -165,8 +165,15 @@ impl Writer<'_> {
                 Some(text)
             }
             Block::Table(table) => self.table(table),
-            Block::Image(image) => self.covers().then(|| format!("![{}]({})", image.alt, address(&image.source))),
+            Block::Image(image) => self.covers().then(|| {
+                let written = format!("![{}]({})", image.alt, address(&image.source));
+                match &image.link {
+                    Some(link) => format!("[{written}]({})", address(&link.url)),
+                    None => written,
+                }
+            }),
             Block::Rule => self.covers().then(|| "---".to_owned()),
+            Block::Aligned(_, blocks) => self.blocks(blocks, "\n\n"),
         }
     }
 
@@ -375,6 +382,7 @@ mod tests {
             "> quoted\n>\n> more",
             "| a | b |\n| --- | ---: |\n| 1 | `2` |",
             "![A picture](shots/one.png)",
+            "[![A picture](shots/one.png)](https://a.b/c)",
             "See https://a.b/c and `src/main.rs:12`.",
             "Above\n\n---\n\nBelow",
             "``a ` b``",
