@@ -52,7 +52,7 @@ use crate::{
     assets::{Icon, icon},
     canvas::Canvas,
     composer::{self, Action},
-    document::{Layouter, MAX_IMAGE, Setting},
+    document::{Layouter, Setting},
     images::{Images, Loaded},
     selectable::Regions,
     theme::{Fonts, fade, theme},
@@ -419,10 +419,12 @@ impl ThreadView {
             return canvas;
         }
         let fonts = Fonts::get(cx).clone();
-        let space = space((MAX_IMAGE, MAX_IMAGE), Fit::Contain, window);
         let (thread, folder) = (self.thread.clone(), self.folder.clone());
-        let mut images = |source: &str| match media(source, thread.as_ref(), folder.as_deref()) {
-            Some(asset) => self.images.update(cx, |images, _| images.get(ImageRequest { asset, space })),
+        let mut images = |source: &str, room| match media(source, thread.as_ref(), folder.as_deref()) {
+            Some(asset) => {
+                let space = space(room, Fit::Contain, window);
+                self.images.update(cx, |images, _| images.get(ImageRequest { asset, space }))
+            }
             None => Loaded::Missing,
         };
         let mut layouter = Layouter { window, fonts: &fonts, images: &mut images, setting, leaf: 0 };

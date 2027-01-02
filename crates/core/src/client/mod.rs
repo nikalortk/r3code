@@ -42,6 +42,11 @@ pub enum Asset {
         thread_id: Id,
         path: Arc<str>,
     },
+    /// A file in the folder that a new thread will work in.
+    DraftWorkspaceFile {
+        cwd: Arc<str>,
+        path: Arc<str>,
+    },
     ProjectFavicon {
         cwd: Arc<str>,
         #[serde(skip_serializing_if = "Option::is_none")]

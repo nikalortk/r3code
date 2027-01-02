@@ -43,6 +43,8 @@ const LEAST_MORE_WIDTH: f32 = 128.;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Choice {
     OpenLink(SharedString),
+    /// One that leads to a file.
+    OpenFile(SharedString),
     CopyLink(SharedString),
     Cut,
     Copy,
@@ -72,6 +74,11 @@ pub enum Choice {
     AddToChat,
     JumpToLatest,
 
+    // About a file.
+    OpenInNewTab,
+    CopyFilePath,
+    CopyMention,
+
     // About the panel next to a thread.
     Open(Surface),
     CloseTab,
@@ -99,6 +106,7 @@ impl Choice {
         let (label, key) = match self {
             Self::ResetZoom(percent) => return (format!("Reset zoom ({percent}%)").into(), Some("0")),
             Self::OpenLink(_) => ("Open in system browser", None),
+            Self::OpenFile(_) => ("Open file", None),
             Self::CopyLink(_) => ("Copy Link", None),
             Self::Cut => ("Cut", Some("X")),
             Self::Copy => ("Copy", Some("C")),
@@ -123,6 +131,9 @@ impl Choice {
             Self::Delete => ("Delete…", None),
             Self::AddToChat => ("Add to chat", None),
             Self::JumpToLatest => ("Jump to latest", None),
+            Self::OpenInNewTab => ("Open in new tab", None),
+            Self::CopyFilePath => ("Copy path", None),
+            Self::CopyMention => ("Copy mention", None),
             Self::Open(surface) => (surface.label(), None),
             Self::CloseTab => ("Close", None),
             Self::CloseOtherTabs => ("Close others", None),

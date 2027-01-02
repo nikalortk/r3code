@@ -1,4 +1,4 @@
-//! The pages in the panel next to a thread.
+//! The browser in the panel next to a thread.
 
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use r3code_core::{
     browser::{Adjustment, Appearance, Key, LocalServer, Tab, zoom_step},
     client::{BrowserCommand, BrowserEvent, Command, PageEvent},
     model::Id,
-    terminal::panels::Side,
+    terminal::panels::{Page, Side},
     time::Ts,
 };
 use rustc_hash::FxHashMap;
@@ -26,7 +26,7 @@ const MOST_HIDDEN: usize = 6;
 
 /// What is known about the tabs of all threads that were open.
 #[derive(Default)]
-pub(super) struct Pages {
+pub(super) struct Browsers {
     /// The thread that the server tells about.
     followed: Option<Id>,
     tabs: FxHashMap<Id, Arc<[Tab]>>,
@@ -36,13 +36,14 @@ pub(super) struct Pages {
     servers: Arc<[LocalServer]>,
 }
 
-impl Pages {
+impl Browsers {
     fn tab(&self, key: &Key) -> Option<&Tab> {
         self.tabs.get(&key.thread)?.iter().find(|tab| tab.id == key.tab)
     }
 
-    pub fn name(&self, key: &Key) -> SharedString {
-        self.tab(key).map_or_else(|| "Browser".into(), |tab| tab.name().into())
+    pub fn name(&self, thread: &Id, tab: &Id) -> SharedString {
+        self.tab(&Key { thread: thread.clone(), tab: tab.clone() })
+            .map_or_else(|| "Browser".into(), |tab| tab.name().into())
     }
 }
 
@@ -51,17 +52,17 @@ impl Root {
         self.client.send(Command::Browser(command));
     }
 
-    pub(super) fn page_key(&self, tab: &Id) -> Key {
+    fn browser_key(&self, tab: &Id) -> Key {
         Key { thread: self.panel_thread(), tab: tab.clone() }
     }
 
-    pub(super) fn page_view(&self, tab: &Id) -> Option<Entity<BrowserView>> {
-        self.around.pages.views.get(&self.page_key(tab)).cloned()
+    fn browser_view(&self, tab: &Id) -> Option<Entity<BrowserView>> {
+        self.around.browsers.views.get(&self.browser_key(tab)).cloned()
     }
 
     /// The page that the user can see.
-    pub(super) fn shown_page(&self) -> Option<Entity<BrowserView>> {
-        self.page_view(self.panels()?.shown_page()?)
+    pub(super) fn shown_browser(&self) -> Option<Entity<BrowserView>> {
+        self.browser_view(self.panels()?.shown_browser()?)
     }
 
     /// Opens another tab, which shows as soon as the server has it.
@@ -81,55 +82,67 @@ impl Root {
     /// Shows the last page, or hides the one that shows.
     pub(super) fn toggle_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panels) = self.panels() else { return self.act(&Act::Open(Surface::Browser), window, cx) };
-        if panels.shown_page().is_some() {
+        if panels.shown_browser().is_some() {
             return self.act(&Act::Toggle(Side::Panel), window, cx);
         }
         let layout = panels.layout(Side::Panel);
-        let recent = self.around.pages.recent.iter().rev().find(|key| layout.has(&key.tab)).map(|key| key.tab.clone());
-        let any = || layout.groups().iter().rev().find(|group| group.is_page)?.items.first().cloned();
-        match recent.or_else(any) {
-            Some(tab) => self.show_page(&tab, window, cx),
+        let recent = self
+            .around
+            .browsers
+            .recent
+            .iter()
+            .rev()
+            .find(|key| layout.tab_of(&Page::Browser(key.tab.clone())).is_some())
+            .map(|key| key.tab.clone());
+        match recent.or_else(|| layout.browsers().next_back().cloned()) {
+            Some(tab) => self.show_browser(&tab, window, cx),
             None => self.act(&Act::Open(Surface::Browser), window, cx),
         }
     }
 
-    fn show_page(&mut self, tab: &Id, window: &mut Window, cx: &mut Context<Self>) {
-        self.panels_mut().open_page(tab);
+    fn show_browser(&mut self, tab: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.panels_mut().open_browser(tab);
         self.arrange(window, cx);
-        self.focus_item(tab, window, cx);
+        self.focus_browser(tab, window, cx);
+    }
+
+    pub(super) fn focus_browser(&self, tab: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.browser_view(tab) {
+            view.update(cx, |view, cx| view.focus(window, cx));
+        }
     }
 
     /// Makes sure that the page that shows has a view, and that the others cost little.
-    pub(super) fn arrange_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn arrange_browsers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let thread = self.panel_thread();
-        if self.around.pages.followed.as_ref() != Some(&thread) {
-            self.around.pages.followed = Some(thread.clone());
+        if self.around.browsers.followed.as_ref() != Some(&thread) {
+            self.around.browsers.followed = Some(thread.clone());
             self.browse(BrowserCommand::Follow(Some(thread)));
         }
-        let shown = self.panels().and_then(|panels| panels.shown_page()).cloned().map(|tab| self.page_key(&tab));
+        let shown = self.panels().and_then(|panels| panels.shown_browser()).cloned().map(|tab| self.browser_key(&tab));
         if let Some(key) = &shown {
-            if !self.around.pages.views.contains_key(key) {
-                let view = self.new_page(key, window, cx);
-                self.around.pages.views.insert(key.clone(), view);
+            if !self.around.browsers.views.contains_key(key) {
+                let view = self.new_browser(key, window, cx);
+                self.around.browsers.views.insert(key.clone(), view);
             }
-            self.around.pages.recent.retain(|known| known != key);
-            self.around.pages.recent.push(key.clone());
+            self.around.browsers.recent.retain(|known| known != key);
+            self.around.browsers.recent.push(key.clone());
         }
         let hidden: Vec<Key> =
-            self.around.pages.recent.iter().filter(|key| Some(*key) != shown.as_ref()).cloned().collect();
+            self.around.browsers.recent.iter().filter(|key| Some(*key) != shown.as_ref()).cloned().collect();
         for (index, key) in hidden.iter().enumerate() {
             if index + MOST_HIDDEN < hidden.len() {
-                self.forget_page(key, window, cx);
-            } else if let Some(view) = self.around.pages.views.get(key) {
+                self.forget_browser(key, window, cx);
+            } else if let Some(view) = self.around.browsers.views.get(key) {
                 view.update(cx, |view, cx| view.leave(cx));
             }
         }
         self.offer_pages(cx);
     }
 
-    fn new_page(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) -> Entity<BrowserView> {
+    fn new_browser(&self, key: &Key, window: &mut Window, cx: &mut Context<Self>) -> Entity<BrowserView> {
         let client = self.client.clone();
-        let tab = self.around.pages.tab(key).cloned();
+        let tab = self.around.browsers.tab(key).cloned();
         let view = cx.new(|cx| {
             let mut view = BrowserView::new(client, key.clone(), window, cx);
             if let Some(tab) = &tab {
@@ -139,9 +152,9 @@ impl Root {
         });
         let key = key.clone();
         cx.subscribe_in(&view, window, move |this, _, notice, window, cx| match notice {
-            Notice::Focused => this.typing_in(&key.tab, cx),
+            Notice::Focused => this.use_browser(&key.tab, cx),
             Notice::Menu(at) => this.open_page_menu(&key, *at, window, cx),
-            Notice::Popup(tab) if this.panel_thread() == key.thread => this.show_page(tab, window, cx),
+            Notice::Popup(tab) if this.panel_thread() == key.thread => this.show_browser(tab, window, cx),
             Notice::Popup(_) => {}
             Notice::Visited(url) => {
                 if let Some(project) = this.panel_project() {
@@ -158,11 +171,17 @@ impl Root {
                 }
             }
             Notice::Problem(title, reason) => {
-                this.complain(&this.open.clone(), Problem::new(title, reason.clone()), cx);
+                this.complain(&this.open.clone(), Problem::new(*title, reason.clone()), cx);
             }
         })
         .detach();
         view
+    }
+
+    /// Notices that the user clicked or typed in a page.
+    fn use_browser(&mut self, tab: &Id, cx: &mut Context<Self>) {
+        self.around.typing_in = Some(Page::Browser(tab.clone()));
+        cx.notify();
     }
 
     /// The project that the panel's pages belong to.
@@ -175,17 +194,17 @@ impl Root {
 
     /// An empty tab shows what could be opened in it. Only then the server has to look for that.
     fn offer_pages(&self, cx: &mut Context<Self>) {
-        let empty = self.shown_page().filter(|view| view.read(cx).is_idle());
+        let empty = self.shown_browser().filter(|view| view.read(cx).is_idle());
         self.browse(BrowserCommand::FindServers(empty.is_some()));
         if let Some(view) = empty {
             let visits = self.panel_project().and_then(|project| self.preferences.visits.get(&project));
             let visits = visits.map_or(&[][..], Vec::as_slice);
-            view.update(cx, |view, cx| view.set_offers(visits, &self.around.pages.servers, cx));
+            view.update(cx, |view, cx| view.set_offers(visits, &self.around.browsers.servers, cx));
         }
     }
 
     pub(super) fn handle_page(&self, key: &Key, event: PageEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(view) = self.around.pages.views.get(key) {
+        if let Some(view) = self.around.browsers.views.get(key) {
             view.update(cx, |view, cx| view.handle(event, window, cx));
         }
     }
@@ -195,9 +214,9 @@ impl Root {
             BrowserEvent::Tabs { thread, tabs } => self.follow_tabs(&thread, tabs, window, cx),
             BrowserEvent::Opened { thread, result: Ok(tab) } => {
                 if thread == self.panel_thread() {
-                    self.show_page(&tab.id, window, cx);
+                    self.show_browser(&tab.id, window, cx);
                 } else if let Some(panels) = self.around.panels.get_mut(&thread) {
-                    panels.open_page(&tab.id);
+                    panels.open_browser(&tab.id);
                 }
             }
             BrowserEvent::Opened { result: Err(reason), .. } => {
@@ -210,7 +229,7 @@ impl Root {
                 self.complain(&self.open.clone(), Problem::new("Couldn't hand over the file", reason), cx);
             }
             BrowserEvent::Servers(servers) => {
-                self.around.pages.servers = servers;
+                self.around.browsers.servers = servers;
                 self.offer_pages(cx);
             }
             BrowserEvent::Page(key, event) => self.handle_page(&key, event, window, cx),
@@ -225,16 +244,16 @@ impl Root {
             self.panels_mut();
         }
         let Some(panels) = self.around.panels.get_mut(thread) else { return };
-        let gone = panels.follow_pages(&tabs);
+        let gone = panels.follow_browsers(&tabs);
         for tab in &*tabs {
-            if let Some(view) = self.around.pages.views.get(&key(&tab.id)) {
+            if let Some(view) = self.around.browsers.views.get(&key(&tab.id)) {
                 view.update(cx, |view, cx| view.set_tab(tab, window, cx));
             }
         }
-        self.around.pages.tabs.insert(thread.clone(), tabs);
+        self.around.browsers.tabs.insert(thread.clone(), tabs);
         let mut had_keys = false;
         for tab in &gone {
-            had_keys |= self.forget_page(&key(tab), window, cx);
+            had_keys |= self.forget_browser(&key(tab), window, cx);
         }
         self.arrange(window, cx);
         if had_keys {
@@ -243,9 +262,9 @@ impl Root {
     }
 
     /// Drops what is known about a page. Returns whether it had the keys.
-    fn forget_page(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.around.pages.recent.retain(|known| known != key);
-        let Some(view) = self.around.pages.views.remove(key) else { return false };
+    fn forget_browser(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.around.browsers.recent.retain(|known| known != key);
+        let Some(view) = self.around.browsers.views.remove(key) else { return false };
         view.update(cx, |view, cx| {
             let had_keys = view.is_focused(window, cx);
             view.leave(cx);
@@ -254,21 +273,21 @@ impl Root {
         })
     }
 
-    pub(super) fn forget_pages(&mut self, thread: &Id, window: &mut Window, cx: &mut Context<Self>) {
-        self.around.pages.tabs.remove(thread);
-        let keys: Vec<Key> = self.around.pages.views.keys().filter(|key| key.thread == *thread).cloned().collect();
+    pub(super) fn forget_browsers(&mut self, thread: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.around.browsers.tabs.remove(thread);
+        let keys: Vec<Key> = self.around.browsers.views.keys().filter(|key| key.thread == *thread).cloned().collect();
         for key in keys {
-            self.forget_page(&key, window, cx);
+            self.forget_browser(&key, window, cx);
         }
     }
 
     /// Closes tabs for good.
-    pub(super) fn close_pages(&mut self, tabs: &[Id], window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_browsers(&mut self, tabs: &[Id], window: &mut Window, cx: &mut Context<Self>) {
         let mut had_keys = false;
         for tab in tabs {
-            let key = self.page_key(tab);
-            had_keys |= self.forget_page(&key, window, cx);
-            self.panels_mut().close(tab);
+            let key = self.browser_key(tab);
+            had_keys |= self.forget_browser(&key, window, cx);
+            self.panels_mut().close_browser(tab);
             self.browse(BrowserCommand::Close(key));
         }
         self.arrange(window, cx);
@@ -277,14 +296,14 @@ impl Root {
         }
     }
 
-    pub(super) fn draw_pages_again(&self, cx: &mut Context<Self>) {
-        for view in self.around.pages.views.values() {
+    pub(super) fn draw_browsers_again(&self, cx: &mut Context<Self>) {
+        for view in self.around.browsers.views.values() {
             view.update(cx, |_, cx| cx.notify());
         }
     }
 
     fn open_page_menu(&mut self, key: &Key, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.around.pages.tab(key) else { return };
+        let Some(tab) = self.around.browsers.tab(key) else { return };
         let (has_page, is_here, zoom) = (tab.page.url().is_some(), tab.is_on_server(), tab.zoom());
         let appearance =
             |appearance| Item::new(Choice::Appear(appearance), true).with_mark(tab.appearance == appearance);

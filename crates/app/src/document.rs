@@ -10,7 +10,7 @@ use r3code_core::{
 
 use crate::{
     assets::{Icon, Symbol},
-    canvas::{Canvas, CodeLines, CopyButton, Header, Ink, Item, Rect, Scroll},
+    canvas::{Canvas, CodeLines, CopyButton, Header, Ink, Item, LinkArea, Rect, Scroll},
     files::{file_icon, language_icon},
     images::Loaded,
     text::{Align, Text, Type, wrap_code},
@@ -24,8 +24,8 @@ pub const MAX_IMAGE: f32 = 480.;
 pub struct Layouter<'a> {
     pub window: &'a Window,
     pub fonts: &'a Fonts,
-    /// Finds the image that a document refers to.
-    pub images: &'a mut dyn FnMut(&str) -> Loaded,
+    /// Finds the image that a document refers to, for the most room that it can have.
+    pub images: &'a mut dyn FnMut(&str, (f32, f32)) -> Loaded,
     pub setting: Setting,
     /// The number of the next leaf, as `excerpt` counts them.
     pub leaf: u32,
@@ -59,13 +59,14 @@ struct Context {
     /// How many lists of each kind are around the text.
     bullets: usize,
     numbers: usize,
+    align: Align,
 }
 
 impl Layouter<'_> {
     /// The canvas is as wide as the text needs it to be.
     pub fn lay_out(&mut self, blocks: &[Arc<Block>]) -> Canvas {
         let mut canvas = Canvas::default();
-        let context = Context { base: self.setting.base, bullets: 0, numbers: 0 };
+        let context = Context { base: self.setting.base, bullets: 0, numbers: 0, align: Align::Start };
         canvas.height = self.blocks(blocks, Place { x: 0., y: 0., width: self.setting.width }, context, &mut canvas);
         canvas
     }
@@ -89,8 +90,8 @@ impl Layouter<'_> {
 
     fn block(&mut self, block: &Arc<Block>, at: Place, context: Context, canvas: &mut Canvas) -> f32 {
         match &**block {
-            Block::Paragraph(text) => self.text(text, context.base, at, canvas),
-            Block::Heading(level, text) => self.text(text, heading(*level), at, canvas),
+            Block::Paragraph(text) => self.text(text, context.base, context.align, at, canvas),
+            Block::Heading(level, text) => self.text(text, heading(*level), context.align, at, canvas),
             Block::List(list) => self.list(list, at, context, canvas),
             Block::Quote(blocks) => {
                 const EDGE: f32 = 2. + 12.8;
@@ -109,20 +110,30 @@ impl Layouter<'_> {
                 canvas.widen(at.x + at.width);
                 1.
             }
+            Block::Aligned(align, blocks) => {
+                let align = match align {
+                    TableAlignment::Center => Align::Center,
+                    TableAlignment::Right => Align::End,
+                    _ => Align::Start,
+                };
+                self.blocks(blocks, at, Context { align, ..context }, canvas)
+            }
         }
     }
 
-    fn text(&mut self, text: &RichText, base: Type, at: Place, canvas: &mut Canvas) -> f32 {
+    fn text(&mut self, text: &RichText, base: Type, align: Align, at: Place, canvas: &mut Canvas) -> f32 {
         let text = Text::new(text, base, self.setting.is_prompt, self.window, self.fonts);
         let lines = text.lines(at.width);
         let leaf = Some(self.next_leaf());
-        canvas.widen(at.x + if text.wraps(&lines) { at.width } else { text.widest(&lines) });
-        text.place(&lines, (at.x, at.y), at.width, Align::Start, leaf, canvas);
+        let is_full = align != Align::Start || text.wraps(&lines);
+        canvas.widen(at.x + if is_full { at.width } else { text.widest(&lines) });
+        text.place(&lines, (at.x, at.y), at.width, align, leaf, canvas);
         text.height(&lines)
     }
 
     fn list(&mut self, list: &List, at: Place, context: Context, canvas: &mut Canvas) -> f32 {
-        let mut context = context;
+        // Bullets stay next to their text.
+        let mut context = Context { align: Align::Start, ..context };
         if list.start.is_some() {
             context.numbers += 1;
         } else {
@@ -352,16 +363,24 @@ impl Layouter<'_> {
 
     fn image(&mut self, image: &Image, at: Place, context: Context, canvas: &mut Canvas) -> f32 {
         self.next_leaf();
-        let loaded = (self.images)(&image.source);
+        let most = at.width.min(MAX_IMAGE);
+        let room = (image.width.unwrap_or(MAX_IMAGE), image.height.unwrap_or(MAX_IMAGE));
+        let loaded = (self.images)(&image.source, (room.0.min(MAX_IMAGE), room.1.min(MAX_IMAGE)));
         let size = match &loaded {
             Loaded::Ready(picture) => Some(picture.natural),
             _ => image.size.get().map(|size| (size.width, size.height)),
         };
-        let most = at.width.min(MAX_IMAGE);
-        let (width, height) = size.unwrap_or((most, most * 9. / 16.));
-        let shown = width.min(most).min(MAX_IMAGE * width / height);
-        let rect = Rect::new(at.x, at.y, shown, shown * height / width);
-        let radius = theme().round(8.);
+        let (width, height) = image_size(size, (image.width, image.height), most);
+        let free = at.width - width;
+        let left = match context.align {
+            Align::Start => 0.,
+            Align::Center => free / 2.,
+            Align::End => free,
+        };
+        let rect = Rect::new(at.x + left, at.y, width, height);
+        // Images with a size of their own are logos and the like, which have no edge.
+        let has_edge = image.width.is_none() && image.height.is_none();
+        let radius = if has_edge { theme().round(8.) } else { 0. };
         match loaded {
             Loaded::Ready(picture) => {
                 canvas.push(Item::Picture { rect, radius, picture, source: image.source.clone() });
@@ -375,8 +394,15 @@ impl Layouter<'_> {
                 self.missing(&image.alt, rect, canvas);
             }
         }
-        canvas.push(Item::Outline { rect, radius, color: fade(theme().border, 0.4) });
-        canvas.widen(at.x + shown);
+        if has_edge {
+            canvas.push(Item::Outline { rect, radius, color: fade(theme().border, 0.4) });
+        }
+        if let Some(link) = &image.link {
+            let area = LinkArea { rect, link: canvas.links.len(), underline: rect.y + rect.height + 1., inside: None };
+            canvas.links.push(link.opens().then(|| link.url.clone().into()));
+            canvas.areas.push(area);
+        }
+        canvas.widen(rect.x + rect.width);
         // Images stand on the line that text would, with room for its descenders below.
         rect.height + context.base.extent(self.window, self.fonts).1
     }
@@ -397,6 +423,22 @@ impl Layouter<'_> {
         });
         text.place(&lines, (x + ICON, y), width - ICON, Align::Start, None, canvas);
     }
+}
+
+/// How large an image shows, from the size that it has and the one that the text asks for.
+fn image_size(natural: Option<(f32, f32)>, asked: (Option<f32>, Option<f32>), most: f32) -> (f32, f32) {
+    let (width, height) = match (asked, natural) {
+        ((Some(width), Some(height)), _) => (width, height),
+        ((Some(width), None), Some(natural)) => (width, width * natural.1 / natural.0),
+        ((None, Some(height)), Some(natural)) => (height * natural.0 / natural.1, height),
+        ((None, None), Some(natural)) => natural,
+        ((width, height), None) => {
+            let width = width.or(height.map(|height| height * 16. / 9.)).unwrap_or(most);
+            (width, width * 9. / 16.)
+        }
+    };
+    let shown = width.min(most).min(MAX_IMAGE * width / height);
+    (shown, shown * height / width)
 }
 
 /// What stands in the place of an image that is not there.
@@ -504,6 +546,18 @@ mod tests {
         };
         assert_eq!(count(letters, &[1, 2, 26, 27, 52, 53, 703, 0]), ["a", "b", "z", "aa", "az", "ba", "aaa", "0"]);
         assert_eq!(count(roman, &[1, 4, 9, 14, 49, 1999, 0]), ["i", "iv", "ix", "xiv", "xlix", "mcmxcix", "0"]);
+    }
+
+    #[test]
+    fn images_have_the_size_that_is_asked_for() {
+        let logo = Some((1024., 1024.));
+        assert_eq!(image_size(logo, (None, None), 700.), (480., 480.));
+        assert_eq!(image_size(logo, (Some(128.), Some(128.)), 480.), (128., 128.));
+        assert_eq!(image_size(Some((200., 100.)), (Some(80.), None), 480.), (80., 40.));
+        assert_eq!(image_size(Some((200., 100.)), (None, Some(20.)), 480.), (40., 20.));
+        // Never more than there is room for.
+        assert_eq!(image_size(None, (Some(800.), Some(400.)), 300.), (300., 150.));
+        assert_eq!(image_size(None, (None, None), 480.), (480., 270.));
     }
 
     #[test]

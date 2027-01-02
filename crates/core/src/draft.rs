@@ -41,6 +41,14 @@ pub enum Step {
     All,
 }
 
+/// What undoing a change did to the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edited {
+    pub removed: Range<usize>,
+    /// How many bytes took its place.
+    pub added: usize,
+}
+
 struct Change {
     at: usize,
     removed: String,
@@ -160,22 +168,25 @@ impl Draft {
         self.marked = None;
     }
 
-    pub fn undo(&mut self) -> bool {
-        let Some(change) = self.done.pop() else { return false };
+    /// Takes the last change back, if there is one.
+    pub fn undo(&mut self) -> Option<Edited> {
+        let change = self.done.pop()?;
         self.marked = None;
-        self.text.replace_range(change.at..change.at + change.inserted.len(), &change.removed);
+        let edited = Edited { removed: change.at..change.at + change.inserted.len(), added: change.removed.len() };
+        self.text.replace_range(edited.removed.clone(), &change.removed);
         self.selection = change.before;
         self.undone.push(change);
-        true
+        Some(edited)
     }
 
-    pub fn redo(&mut self) -> bool {
-        let Some(change) = self.undone.pop() else { return false };
+    pub fn redo(&mut self) -> Option<Edited> {
+        let change = self.undone.pop()?;
         self.marked = None;
-        self.text.replace_range(change.at..change.at + change.removed.len(), &change.inserted);
+        let edited = Edited { removed: change.at..change.at + change.removed.len(), added: change.inserted.len() };
+        self.text.replace_range(edited.removed.clone(), &change.inserted);
         self.selection = Selection::at(change.at + change.inserted.len());
         self.done.push(change);
-        true
+        Some(edited)
     }
 
     /// Where a step towards the start ends.
@@ -290,16 +301,17 @@ mod tests {
         draft.replace(6..7, "", later);
         write(&mut draft, "second", later);
         assert_eq!(draft.text(), "first second");
-        assert!(draft.undo());
+        assert_eq!(draft.undo(), Some(Edited { removed: 5..12, added: 0 }));
         assert_eq!((draft.text(), draft.selection()), ("first", Selection::at(5)));
-        assert!(draft.undo() && !draft.undo());
+        assert!(draft.undo().is_some() && draft.undo().is_none());
         assert_eq!(draft.text(), "");
-        assert!(draft.redo() && draft.redo() && !draft.redo());
+        assert_eq!(draft.redo(), Some(Edited { removed: 0..0, added: 5 }));
+        assert!(draft.redo().is_some() && draft.redo().is_none());
         assert_eq!((draft.text(), draft.selection()), ("first second", Selection::at(12)));
         // Something new takes the place of what was undone.
         draft.undo();
         write(&mut draft, "!", later);
-        assert!(!draft.redo());
+        assert_eq!(draft.redo(), None);
         assert_eq!(draft.text(), "first!");
     }
 
@@ -314,7 +326,7 @@ mod tests {
         // Forward from there.
         draft.replace(2..3, "", later);
         assert_eq!(draft.text(), "abf");
-        assert!(draft.undo());
+        assert_eq!(draft.undo(), Some(Edited { removed: 2..2, added: 3 }));
         assert_eq!((draft.text(), draft.selection()), ("abcdef", Selection::at(4)));
         draft.redo();
         assert_eq!((draft.text(), draft.selection()), ("abf", Selection::at(2)));
