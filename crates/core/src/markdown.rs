@@ -289,6 +289,13 @@ pub struct Link {
     pub is_web: bool,
 }
 
+impl Link {
+    /// Whether a click leads anywhere: to the web or to a file.
+    pub fn opens(&self) -> bool {
+        self.is_web || FileRef::in_link(&self.url).is_some()
+    }
+}
+
 impl Document {
     /// `previous` is an earlier version of the same text. Its finished blocks are reused while text
     /// is only added to the end.

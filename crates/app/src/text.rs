@@ -139,7 +139,7 @@ pub struct Text {
     len: usize,
     segments: Vec<Segment>,
     clusters: Vec<Cluster>,
-    /// The addresses of links that open in the browser.
+    /// The addresses of links that lead to the web or to a file.
     links: Vec<Option<SharedString>>,
     /// The space above and below the baseline in lines without code.
     extent: (f32, f32),
@@ -258,7 +258,7 @@ impl Text {
             len: rich.text.len(),
             segments: shaper.segments,
             clusters: shaper.clusters,
-            links: rich.links.iter().map(|link| link.is_web.then(|| link.url.clone().into())).collect(),
+            links: rich.links.iter().map(|link| link.opens().then(|| link.url.clone().into())).collect(),
             extent: text,
             code_extent: (text.0.max(code.0), text.1.max(code.1)),
             code_back: if is_prompt { fade(theme().message_text, 0.1) } else { theme().inline_code },

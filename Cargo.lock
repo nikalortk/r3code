@@ -4117,6 +4117,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "svgtypes",
  "thiserror 2.0.28",
  "tokio",

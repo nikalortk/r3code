@@ -9,6 +9,7 @@ pub mod drawing;
 pub mod edit;
 pub mod excerpt;
 pub mod file_link;
+pub mod files;
 pub mod groups;
 pub mod highlight;
 pub mod history;
