@@ -116,7 +116,7 @@ impl Root {
 
     /// Forgets a thread that was deleted, and shows another one if it was open.
     fn leave(&mut self, gone: &Id, next: Option<Id>, window: &mut Window, cx: &mut Context<Self>) {
-        self.forget_panels(gone);
+        self.forget_panels(gone, window, cx);
         let gone = Some(gone.clone());
         if self.open == gone {
             let next = next.filter(|next| !self.is_gone(next));

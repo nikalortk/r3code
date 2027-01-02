@@ -1,5 +1,6 @@
 //! The window: the sidebar and either a thread or the page that starts one.
 
+mod browser;
 mod drafts;
 mod panels;
 mod resize;
@@ -14,7 +15,7 @@ use gpui::{
     StyleRefinement, Styled, Task, Window, actions, div, point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
-    client::{Changes, Checkout, Client, Command, Connection, Update, Updates},
+    client::{BrowserEvent, Changes, Checkout, Client, Command, Connection, Update, Updates},
     edit::Change,
     groups::{Filter, Listed, Source},
     history::{Direction, History},
@@ -78,6 +79,7 @@ actions!(
         MaximizePanel,
         OfferSurfaces,
         CloseTab,
+        ToggleBrowser,
         ToggleUsage,
     ]
 );
@@ -111,15 +113,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(usage, ToggleUsage, None),
     ]);
     #[cfg(target_os = "macos")]
-    let [drawer, panel, maximize, offer, close] = ["cmd-j", "cmd-alt-b", "cmd-alt-e", "cmd-t", "cmd-w"];
+    let [drawer, panel, maximize, offer, close, browser] =
+        ["cmd-j", "cmd-alt-b", "cmd-alt-e", "cmd-t", "cmd-w", "cmd-shift-j"];
     #[cfg(not(target_os = "macos"))]
-    let [drawer, panel, maximize, offer, close] = ["ctrl-j", "ctrl-alt-b", "ctrl-alt-e", "ctrl-t", "ctrl-w"];
+    let [drawer, panel, maximize, offer, close, browser] =
+        ["ctrl-j", "ctrl-alt-b", "ctrl-alt-e", "ctrl-t", "ctrl-w", "ctrl-shift-j"];
     cx.bind_keys([
         KeyBinding::new(drawer, ToggleDrawer, None),
         KeyBinding::new(panel, TogglePanel, None),
         KeyBinding::new(maximize, MaximizePanel, None),
         KeyBinding::new(offer, OfferSurfaces, None),
         KeyBinding::new(close, CloseTab, None),
+        KeyBinding::new(browser, ToggleBrowser, None),
     ]);
 }
 
@@ -381,10 +386,12 @@ impl Root {
     }
 
     fn handle(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
-        // Programs can write a lot, and only their terminal changes then.
-        if let Update::Terminal(key, event) = update {
-            return self.handle_terminal(&key, event, window, cx);
-        }
+        // These come often, and only one terminal or page changes then.
+        let update = match update {
+            Update::Terminal(key, event) => return self.handle_terminal(&key, event, window, cx),
+            Update::Browser(BrowserEvent::Page(key, event)) => return self.handle_page(&key, event, window, cx),
+            update => update,
+        };
         match update {
             Update::Connection(Connection::Online(environment)) => {
                 self.set_offline(None, cx);
@@ -453,6 +460,7 @@ impl Root {
             Update::NotClosed(reason) => {
                 self.complain(&self.open.clone(), Problem::new("Couldn't close the terminal", reason), cx);
             }
+            Update::Browser(event) => self.handle_browser(event, window, cx),
             Update::Terminal(..) => {}
             Update::Item { item, content, .. } => {
                 self.thread.update(cx, |thread, cx| thread.set_content(&item, content, cx))

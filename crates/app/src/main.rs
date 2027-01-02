@@ -3,6 +3,7 @@
 mod art;
 mod assets;
 mod attachments;
+mod browser;
 mod canvas;
 mod composer;
 mod confirm;
@@ -69,6 +70,7 @@ fn main() {
         editor::bind_keys(cx);
         root::bind_keys(cx);
         terminal::bind_keys(cx);
+        browser::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" }, Quit, None)]);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let options = WindowOptions {

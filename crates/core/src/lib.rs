@@ -2,6 +2,7 @@
 //! rules that turn a thread into timeline rows, and Markdown.
 
 pub mod attachment;
+pub mod browser;
 pub mod client;
 mod color_scheme;
 pub mod draft;

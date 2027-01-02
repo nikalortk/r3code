@@ -94,7 +94,7 @@ impl Panes<'_> {
     /// The terminals that show at the same time. All of them are equally large.
     fn group(&self, group: &Group) -> Div {
         let is_stacked = group.split == Split::Stacked;
-        let panes = group.terminals.iter().enumerate().map(|(index, terminal)| {
+        let panes = group.items.iter().enumerate().map(|(index, terminal)| {
             let is_active = self.layout.active() == Some(terminal);
             div()
                 .flex_1()
@@ -186,10 +186,10 @@ impl Panes<'_> {
 
     fn list(&self) -> impl IntoElement {
         let groups = self.layout.groups();
-        let is_grouped = groups.iter().any(|group| group.terminals.len() > 1);
+        let is_grouped = groups.iter().any(|group| group.items.len() > 1);
         let groups = groups.iter().map(|group| {
             let header = is_grouped.then(|| group_header(group));
-            let tabs = group.terminals.iter().map(|terminal| self.tab(terminal));
+            let tabs = group.items.iter().map(|terminal| self.tab(terminal));
             div().flex().flex_col().flex_none().children(header).children(tabs)
         });
         div()
@@ -206,7 +206,8 @@ impl Panes<'_> {
 
     fn tab(&self, terminal: &Id) -> Stateful<Div> {
         let is_active = self.layout.active() == Some(terminal);
-        tab(("terminal", terminal), (self.name)(terminal), is_active, Act::Close(terminal.clone()), self.on_act)
+        let name = ((self.name)(terminal), Icon::SquareTerminal);
+        tab(("terminal", terminal), name, is_active, Act::Close(terminal.clone()), self.on_act)
             .gap(px(4.))
             .hover(|style| style.bg(fade(theme().accent, if is_active { 1. } else { 0.7 })))
             .on_click(on_click(self.on_act, Act::Show(terminal.clone())))
@@ -215,7 +216,7 @@ impl Panes<'_> {
 
 fn group_header(group: &Group) -> Div {
     let (symbol, name) = match group.split {
-        _ if group.terminals.len() == 1 => (Icon::Square, "Single"),
+        _ if group.items.len() == 1 => (Icon::Square, "Single"),
         Split::Stacked => (Icon::SquareSplitVertical, "Stacked"),
         Split::SideBySide => (Icon::SquareSplitHorizontal, "Side by side"),
     };
@@ -230,18 +231,18 @@ fn group_header(group: &Group) -> Div {
         .text_color(theme().muted)
         .child(icon(symbol, 12., theme().muted))
         .child(ui::cut_off(name).flex_1())
-        .child(SharedString::from(group.terminals.len().to_string()))
+        .child(SharedString::from(group.items.len().to_string()))
 }
 
-/// A terminal's name. Under the pointer, its icon becomes a button that closes it.
+/// The name of a terminal or a page. Under the pointer, its icon becomes a button that closes it.
 pub fn tab(
-    (place, terminal): (&'static str, &Id),
-    name: SharedString,
+    (place, item): (&'static str, &Id),
+    (name, mark): (SharedString, Icon),
     is_active: bool,
     close: Act,
     on_act: &OnAct,
 ) -> Stateful<Div> {
-    let group = SharedString::from(format!("{place}-{terminal}"));
+    let group = SharedString::from(format!("{place}-{item}"));
     let color = if is_active { theme().foreground } else { theme().muted };
     let symbol = |symbol, color: Hsla| icon(symbol, TAB_ICON, color);
     let button = div()
@@ -254,7 +255,7 @@ pub fn tab(
         .size(px(16.))
         .rounded(px(theme().round(4.)))
         .hover(|style| style.bg(theme().accent))
-        .child(div().group_hover(group.clone(), |style| style.invisible()).child(symbol(Icon::SquareTerminal, color)))
+        .child(div().group_hover(group.clone(), |style| style.invisible()).child(symbol(mark, color)))
         .child(
             div()
                 .absolute()

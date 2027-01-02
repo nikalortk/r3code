@@ -7,13 +7,15 @@ use gpui::{
 };
 use r3code_core::{
     model::Id,
-    terminal::panels::{Layout, Side},
+    terminal::panels::{Group, Layout, Side},
 };
 
 use crate::{
     assets::{Icon, icon},
+    browser::BrowserView,
     header::{self, Toggles},
     panes::{Act, OnAct, Panes, on_click, tab},
+    root::kept,
     terminal::TerminalView,
     theme::{fade, theme},
     ui,
@@ -94,7 +96,7 @@ impl Surface {
 
     /// Whether R3 Code can show it already.
     pub fn is_ready(self) -> bool {
-        self == Self::Terminal
+        matches!(self, Self::Browser | Self::Terminal)
     }
 
     /// The one that a key stands for.
@@ -120,6 +122,8 @@ impl Surface {
 pub struct Panel<'a> {
     pub layout: &'a Layout,
     pub view: &'a dyn Fn(&Id) -> Option<Entity<TerminalView>>,
+    /// The page that shows, if it is not a terminal.
+    pub page: Option<Entity<BrowserView>>,
     pub name: &'a dyn Fn(&Id) -> SharedString,
     /// Where the bar's content begins.
     pub left: f32,
@@ -136,6 +140,8 @@ impl Panel<'_> {
     pub fn show(&self) -> Div {
         let content = if self.layout.is_empty() {
             self.list()
+        } else if let Some(page) = &self.page {
+            div().flex_1().min_h_0().child(kept(page))
         } else {
             let Self { layout, view, name, on_act, .. } = *self;
             div().flex_1().min_h_0().child(Panes { side: Side::Panel, layout, view, name, on_act }.show())
@@ -156,7 +162,7 @@ impl Panel<'_> {
             .min_w_0()
             .gap(px(4.))
             .overflow_x_scroll()
-            .children(self.layout.groups().iter().filter_map(|group| self.tab(group.terminals.as_slice())));
+            .children(self.layout.groups().iter().filter_map(|group| self.tab(group)));
         let maximize = self.is_maximized.map(|is_maximized| {
             let symbol = if is_maximized { Icon::Minimize } else { Icon::Maximize };
             header::button("maximize", symbol).on_click(on_click(self.on_act, Act::Maximize))
@@ -186,27 +192,27 @@ impl Panel<'_> {
     }
 
     /// Terminals next to each other share a tab, which has the name of the one that is used.
-    fn tab(&self, terminals: &[Id]) -> Option<Stateful<Div>> {
+    fn tab(&self, Group { items, is_page, .. }: &Group) -> Option<Stateful<Div>> {
         let active = self.layout.active();
-        let shown = terminals.iter().find(|terminal| Some(*terminal) == active);
-        let terminal = shown.or(terminals.first())?.clone();
+        let shown = items.iter().find(|item| Some(*item) == active);
+        let item = shown.or(items.first())?.clone();
         let is_active = shown.is_some();
         let press = |act: fn(Id, &MouseDownEvent) -> Act| {
-            let (on_act, terminal) = (self.on_act.clone(), terminal.clone());
+            let (on_act, item) = (self.on_act.clone(), item.clone());
             move |event: &MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App| {
                 cx.stop_propagation();
-                on_act(&act(terminal.clone(), event), window, cx);
+                on_act(&act(item.clone(), event), window, cx);
             }
         };
-        let name = (self.name)(&terminal);
-        let tab = tab(("surface", &terminal), name, is_active, Act::Close(terminal.clone()), self.on_act)
+        let name = ((self.name)(&item), if *is_page { Icon::Globe } else { Icon::SquareTerminal });
+        let tab = tab(("surface", &item), name, is_active, Act::Close(item.clone()), self.on_act)
             .gap(px(2.))
             .max_w(px(WIDEST_TAB))
             .hover(|style| style.bg(theme().accent))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, press(|terminal, _| Act::Close(terminal)))
-            .on_mouse_down(MouseButton::Right, press(|terminal, event| Act::TabMenu(terminal, event.position)))
-            .on_click(on_click(self.on_act, Act::Show(terminal.clone())));
+            .on_mouse_down(MouseButton::Middle, press(|item, _| Act::Close(item)))
+            .on_mouse_down(MouseButton::Right, press(|item, event| Act::TabMenu(item, event.position)))
+            .on_click(on_click(self.on_act, Act::Show(item.clone())));
         Some(tab)
     }
 
@@ -285,9 +291,11 @@ mod tests {
     #[test]
     fn keys_only_open_what_works() {
         assert_eq!(Surface::of_key("t"), Some(Surface::Terminal));
-        assert_eq!(Surface::of_key("b"), None);
-        assert_eq!([Surface::next(None, true), Surface::next(None, false)], [Some(Surface::Terminal); 2]);
-        assert_eq!(Surface::next(Some(Surface::Terminal), true), Some(Surface::Terminal));
+        assert_eq!(Surface::of_key("B"), Some(Surface::Browser));
+        assert_eq!(Surface::of_key("f"), None);
+        let ready = [Surface::Browser, Surface::Terminal].map(Some);
+        assert_eq!([Surface::next(None, true), Surface::next(None, false)], ready);
+        assert_eq!([Surface::next(ready[1], true), Surface::next(ready[0], true)], ready);
     }
 
     #[test]

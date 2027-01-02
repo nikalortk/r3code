@@ -1,4 +1,4 @@
-//! What is around a thread: the drawer below it and the panel next to it, with their terminals.
+//! What is around a thread: the drawer below it and the panel next to it, with what is in them.
 
 use std::{rc::Rc, sync::Arc};
 
@@ -8,6 +8,7 @@ use gpui::{
     SharedString, Styled, Window, div, point, px,
 };
 use r3code_core::{
+    browser,
     client::{Command, TerminalCommand, TerminalEvent},
     model::Id,
     terminal::{
@@ -17,7 +18,10 @@ use r3code_core::{
 };
 use rustc_hash::FxHashMap;
 
-use super::{CloseTab, MaximizePanel, OfferSurfaces, Overlay, Root, ToggleDrawer, TogglePanel, resize::marked};
+use super::{
+    CloseTab, MaximizePanel, OfferSurfaces, Overlay, Root, ToggleBrowser, ToggleDrawer, TogglePanel, browser::Pages,
+    resize::marked,
+};
 use crate::{
     confirm::{Confirm, Confirmed},
     header::{self, Toggles},
@@ -76,13 +80,14 @@ struct Hold {
 
 /// Everything that is around the threads.
 pub(super) struct Around {
-    panels: FxHashMap<Id, Panels>,
+    pub panels: FxHashMap<Id, Panels>,
+    pub pages: Pages,
     views: FxHashMap<Key, Entity<TerminalView>>,
     /// The views, with the one that was shown last at the end.
     recent: Vec<Key>,
     /// What the server knows.
     listed: Arc<[Summary]>,
-    /// The terminal that gets the keys back once nothing is on top of it.
+    /// The terminal or page that gets the keys back once nothing is on top of it.
     typing_in: Option<Id>,
     /// Gets the keys while the panel offers what it could show.
     focus: FocusHandle,
@@ -94,6 +99,7 @@ impl Around {
     pub fn new(cx: &mut Context<Root>) -> Self {
         Self {
             panels: FxHashMap::default(),
+            pages: Pages::default(),
             views: FxHashMap::default(),
             recent: Vec::new(),
             listed: Arc::default(),
@@ -121,6 +127,9 @@ impl Around {
     }
 
     fn name(&self, thread: &Id, terminal: &Id) -> SharedString {
+        if self.panels.get(thread).is_some_and(|panels| panels.layout(Side::Panel).is_page(terminal)) {
+            return self.pages.name(&browser::Key { thread: thread.clone(), tab: terminal.clone() });
+        }
         let is_it = |summary: &&Summary| summary.thread == *thread && summary.terminal == *terminal;
         let label = self.listed.iter().find(is_it).map(|summary| summary.label.clone());
         label.filter(|label| !label.is_empty()).map_or_else(|| terminal::name(terminal).into(), SharedString::from)
@@ -150,15 +159,15 @@ fn panel_place(chosen: Option<f32>, is_maximized: bool, window_width: f32, avail
 impl Root {
     /// The thread whose terminals surround the open page. Before the first prompt is sent, it is
     /// the id that the new thread will have.
-    fn panel_thread(&self) -> Id {
+    pub(super) fn panel_thread(&self) -> Id {
         self.open.clone().unwrap_or_else(|| self.new_thread.clone())
     }
 
-    fn panels(&self) -> Option<&Panels> {
+    pub(super) fn panels(&self) -> Option<&Panels> {
         self.around.panels.get(&self.panel_thread())
     }
 
-    fn panels_mut(&mut self) -> &mut Panels {
+    pub(super) fn panels_mut(&mut self) -> &mut Panels {
         let thread = self.panel_thread();
         let listed = self.around.listed_of(&thread);
         self.around.panels.entry(thread).or_insert_with(|| {
@@ -262,7 +271,7 @@ impl Root {
                 self.around.chosen = None;
                 self.arrange(window, cx);
                 match active.filter(|_| is_open) {
-                    Some(terminal) => self.focus_terminal(&terminal, window, cx),
+                    Some(item) => self.focus_item(&item, window, cx),
                     None if is_open => window.focus(&self.around.focus, cx),
                     None => self.focus_editor(window, cx),
                 }
@@ -281,19 +290,19 @@ impl Root {
                 let terminal = panels.add(*side);
                 self.show_terminal(&terminal, window, cx);
             }
-            // Terminals are all that it can show so far.
-            Act::Open(surface) if surface.is_ready() => {
+            Act::Open(Surface::Browser) => self.open_browser(cx),
+            Act::Open(Surface::Terminal) => {
                 let terminal = panels.add(Side::Panel);
                 self.show_terminal(&terminal, window, cx);
             }
-            Act::Show(terminal) => {
-                let terminal = terminal.clone();
-                if let Some(side) = panels.side_of(&terminal) {
-                    panels.layout_mut(side).activate(&terminal);
-                    self.show_terminal(&terminal, window, cx);
+            Act::Show(item) => {
+                if let Some(side) = panels.side_of(item) {
+                    panels.layout_mut(side).activate(item);
+                    self.arrange(window, cx);
+                    self.focus_item(item, window, cx);
                 }
             }
-            Act::Close(terminal) => self.ask_to_close(vec![terminal.clone()], window, cx),
+            Act::Close(item) => self.close_items(vec![item.clone()], window, cx),
             Act::Offer(at) => {
                 let offered = Surface::ALL.map(|surface| Item::new(Choice::Open(surface), surface.is_ready()));
                 let choose = |this: &mut Self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>| {
@@ -303,7 +312,7 @@ impl Root {
                 };
                 self.open_menu(*at, vec![offered.into()], choose, window, cx);
             }
-            Act::TabMenu(terminal, at) => self.open_tab_menu(terminal.clone(), *at, window, cx),
+            Act::TabMenu(item, at) => self.open_tab_menu(item, *at, window, cx),
             Act::Open(_) | Act::PointAt(_) => {}
         }
     }
@@ -311,27 +320,30 @@ impl Root {
     /// Shows a terminal that was just added or chosen, and lets the user type into it.
     fn show_terminal(&mut self, terminal: &Id, window: &mut Window, cx: &mut Context<Self>) {
         self.arrange(window, cx);
-        self.focus_terminal(terminal, window, cx);
+        self.focus_item(terminal, window, cx);
     }
 
-    fn focus_terminal(&self, terminal: &Id, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(view) = self.terminal(terminal) {
+    pub(super) fn focus_item(&self, item: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.page_view(item) {
+            view.update(cx, |view, cx| view.focus(window, cx));
+        } else if let Some(view) = self.terminal(item) {
             view.update(cx, |view, cx| view.focus(window, cx));
         }
     }
 
     fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
         match self.panels().and_then(|panels| panels.layout(Side::Panel).active()).cloned() {
-            Some(terminal) => self.focus_terminal(&terminal, window, cx),
+            Some(item) => self.focus_item(&item, window, cx),
             None => window.focus(&self.around.focus, cx),
         }
     }
 
     /// Lets the user go on where they typed last.
     pub(super) fn focus_back(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_shown = |terminal: &&Id| self.shown(window).contains(terminal);
+        let page = self.panels().and_then(Panels::shown_page);
+        let is_shown = |item: &&Id| page == Some(*item) || self.shown(window).contains(item);
         match self.around.typing_in.as_ref().filter(is_shown).cloned() {
-            Some(terminal) if !self.is_sheet_open => self.focus_terminal(&terminal, window, cx),
+            Some(item) if !self.is_sheet_open => self.focus_item(&item, window, cx),
             None if !self.is_sheet_open && self.covers_prompt(window) => self.focus_panel(window, cx),
             _ => self.focus_editor(window, cx),
         }
@@ -394,6 +406,7 @@ impl Root {
                 view.update(cx, |view, cx| view.leave(cx));
             }
         }
+        self.arrange_pages(window, cx);
         self.fit_column(window, cx);
         // Nobody should write what they can't see.
         if self.covers_prompt(window) && self.draft().editor.read(cx).is_focused(window) {
@@ -402,11 +415,11 @@ impl Root {
         cx.notify();
     }
 
-    fn typing_in(&mut self, terminal: &Id, cx: &mut Context<Self>) {
-        self.around.typing_in = Some(terminal.clone());
+    pub(super) fn typing_in(&mut self, item: &Id, cx: &mut Context<Self>) {
+        self.around.typing_in = Some(item.clone());
         let panels = self.panels_mut();
-        if let Some(side) = panels.side_of(terminal) {
-            panels.layout_mut(side).activate(terminal);
+        if let Some(side) = panels.side_of(item) {
+            panels.layout_mut(side).activate(item);
         }
         cx.notify();
     }
@@ -420,8 +433,9 @@ impl Root {
     }
 
     /// Drops everything around a thread that is gone.
-    pub(super) fn forget_panels(&mut self, thread: &Id) {
+    pub(super) fn forget_panels(&mut self, thread: &Id, window: &mut Window, cx: &mut Context<Self>) {
         self.around.panels.remove(thread);
+        self.forget_pages(thread, window, cx);
         let keys: Vec<Key> = self.around.views.keys().filter(|key| key.thread == *thread).cloned().collect();
         for key in keys {
             self.forget(&key);
@@ -483,17 +497,28 @@ impl Root {
         }
     }
 
-    /// Finds someone else for the keys after a terminal is gone.
-    fn focus_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Finds someone else for the keys after a terminal or a page is gone.
+    pub(super) fn focus_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let side = self.panels().map(|panels| {
             let is_used = |side: &Side| panels.is_open(*side) && !panels.layout(*side).is_empty();
             [Side::Drawer, Side::Panel].into_iter().find(is_used)
         });
         let active = side.flatten().and_then(|side| self.panels()?.layout(side).active().cloned());
-        match active.filter(|terminal| self.terminal(terminal).is_some()) {
-            Some(terminal) => self.focus_terminal(&terminal, window, cx),
+        let has_view = |item: &Id| self.terminal(item).is_some() || self.page_view(item).is_some();
+        match active.filter(has_view) {
+            Some(item) => self.focus_item(&item, window, cx),
             None => self.focus_editor(window, cx),
         }
+    }
+
+    /// Pages close at once. Terminals may still have something to do, so the user is asked.
+    fn close_items(&mut self, items: Vec<Id>, window: &mut Window, cx: &mut Context<Self>) {
+        let is_page = |item: &Id| self.panels().is_some_and(|panels| panels.layout(Side::Panel).is_page(item));
+        let (pages, terminals): (Vec<Id>, Vec<Id>) = items.into_iter().partition(is_page);
+        if !pages.is_empty() {
+            self.close_pages(&pages, window, cx);
+        }
+        self.ask_to_close(terminals, window, cx);
     }
 
     fn ask_to_close(&mut self, terminals: Vec<Id>, window: &mut Window, cx: &mut Context<Self>) {
@@ -520,10 +545,10 @@ impl Root {
         self.show_overlay(Overlay::Confirm(confirm), cx);
     }
 
-    fn open_tab_menu(&mut self, terminal: Id, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_tab_menu(&mut self, item: &Id, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panels) = self.panels() else { return };
-        let tabs: Vec<Vec<Id>> = panels.layout(Side::Panel).groups().iter().map(|tab| tab.terminals.clone()).collect();
-        let Some(index) = tabs.iter().position(|tab| tab.contains(&terminal)) else { return };
+        let tabs: Vec<Vec<Id>> = panels.layout(Side::Panel).groups().iter().map(|tab| tab.items.clone()).collect();
+        let Some(index) = tabs.iter().position(|tab| tab.contains(item)) else { return };
         let choices = vec![
             Item::new(Choice::CloseTab, true),
             Item::new(Choice::CloseOtherTabs, tabs.len() > 1),
@@ -538,7 +563,7 @@ impl Root {
                 _ => true,
             };
             let meant = tabs.iter().enumerate().filter(|(tab, _)| is_meant(*tab));
-            this.ask_to_close(meant.flat_map(|(_, terminals)| terminals).cloned().collect(), window, cx);
+            this.close_items(meant.flat_map(|(_, items)| items).cloned().collect(), window, cx);
         };
         self.open_menu(at, vec![choices], choose, window, cx);
     }
@@ -599,6 +624,7 @@ impl Root {
         });
         let root = on::<OfferSurfaces>(root, cx, Self::offer_surfaces);
         let root = on::<CloseTab>(root, cx, Self::close_shown_tab);
+        let root = on::<ToggleBrowser>(root, cx, Self::toggle_browser);
         let root = on::<SplitRight>(root, cx, |this, window, cx| {
             this.act(&Act::Split(this.typing_side(), Split::SideBySide), window, cx);
         });
@@ -660,6 +686,7 @@ impl Root {
         for view in self.around.views.values() {
             view.update(cx, |view, cx| view.lay_out_again(cx));
         }
+        self.draw_pages_again(cx);
     }
 
     fn hold_edge(&mut self, side: Side, event: &MouseDownEvent, window: &Window, cx: &mut Context<Self>) {
@@ -779,7 +806,8 @@ impl Root {
         let panel = Panel {
             layout: panels.layout(Side::Panel),
             view: &|terminal| self.terminal(terminal),
-            name: &|terminal| self.around.name(&thread, terminal),
+            page: self.shown_page(),
+            name: &|item| self.around.name(&thread, item),
             left,
             toggles: self.toggles(),
             is_maximized: (!matches!(place, PanelPlace::Sheet(_))).then_some(is_maximized),
