@@ -28,6 +28,10 @@ const LIFT: f32 = 84.;
 pub enum Place<'a> {
     /// The projects are not known yet.
     Unknown,
+    /// There are no projects, but maybe threads can do without one.
+    Nowhere {
+        has_scratch: bool,
+    },
     /// Nothing says which project it could be.
     Undecided,
     Project(&'a Arc<Project>),
@@ -73,12 +77,21 @@ pub fn landing(
     let whole = whole.filter(|heading| heading.width() <= width && viewport.width >= px(1024.));
     let name = project.filter(|_| whole.is_none());
     let top = top(viewport.height.into(), name.is_some());
-    let short = if matches!(place, Place::Scratch) { "What should we work on?" } else { "What should we build?" };
-    let choice = match place {
-        Place::Unknown => None,
-        Place::Project(_) => Some(("or start without a project", Press::NoProject)),
-        Place::Undecided | Place::Scratch => Some(("Choose a project", Press::Project)),
+    let short = if matches!(place, Place::Scratch | Place::Nowhere { .. }) {
+        "What should we work on?"
+    } else {
+        "What should we build?"
     };
+    let without = ("or start without a project", Press::NoProject);
+    let choices = match place {
+        Place::Unknown => Vec::new(),
+        Place::Nowhere { has_scratch } => {
+            [("Add a project", Press::AddProject)].into_iter().chain(has_scratch.then_some(without)).collect()
+        }
+        Place::Project(_) => vec![without],
+        Place::Undecided | Place::Scratch => vec![("Choose a project", Press::Project)],
+    };
+    let whose = if matches!(place, Place::Nowhere { .. }) { Press::AddProject } else { Press::Project };
     let page = div()
         .absolute()
         .top(px(top - LIFT - if name.is_some() { NAME } else { 0. }))
@@ -90,23 +103,31 @@ pub fn landing(
             div()
                 .id("choose-project")
                 .cursor_pointer()
-                .on_click(press(Press::Project))
+                .on_click(press(whose))
                 .child(whole.unwrap_or_else(|| heading(short)).show()),
         )
         .children(name.map(|project| {
             let name = ui::cut_off(ui::shared(&project.title));
             name.max_w_full().h(px(NAME)).pt(px(8.)).text_size(px(16.)).line_height(px(24.))
         }))
-        .child(div().mt(px(10.)).h(px(20.)).text_size(px(14.)).line_height(px(20.)).text_color(theme().muted).children(
-            choice.map(|(label, chosen)| {
-                div()
-                    .id("other-project")
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(theme().foreground))
-                    .on_click(press(chosen))
-                    .child(label)
-            }),
-        ))
+        .child(
+            div()
+                .flex()
+                .gap(px(4.))
+                .mt(px(10.))
+                .h(px(20.))
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(theme().muted)
+                .children(choices.into_iter().map(|(label, chosen)| {
+                    div()
+                        .id(label)
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(theme().foreground))
+                        .on_click(press(chosen))
+                        .child(label)
+                })),
+        )
         .child(composer.mt(px(18.)))
         .child(
             div()

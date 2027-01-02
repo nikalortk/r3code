@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui::{
     App, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, Stateful, Styled, StyledImage, Svg, Window, div, img, px,
+    SharedString, Stateful, Styled, StyledImage, Svg, Window, div, img, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     client::{Asset, ImageRequest},
@@ -256,6 +256,33 @@ pub fn outline_button(id: impl Into<ElementId>, label: impl IntoElement) -> Stat
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme().foreground)
         .child(label)
+}
+
+/// How a checkbox looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    Yes,
+    /// Only some of what it stands for.
+    Some,
+    No,
+}
+
+pub fn checkbox(check: Check) -> Div {
+    let mark = (check == Check::Yes).then(|| icon(Icon::Check, 12., theme().send_icon));
+    let is_checked = check == Check::Yes;
+    let edge = if is_checked { theme().primary } else { fade(theme().foreground, 0.55) };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded(px(theme().round(4.)))
+        .border_1()
+        .border_color(edge)
+        .bg(if is_checked { theme().primary } else { theme().background })
+        .children(mark)
+        .when(check == Check::Some, |field| field.child(div().w(px(8.)).h(px(1.5)).bg(theme().foreground)))
 }
 
 /// "11820" reads as "11,820".
