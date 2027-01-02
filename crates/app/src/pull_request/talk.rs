@@ -39,16 +39,6 @@ use crate::{
 const FOLDED: f32 = 240.;
 const FADE: f32 = 40.;
 
-/// Whether the server can load it. It can with the user's access to GitHub.
-fn is_github_media(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else { return false };
-    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-    match host {
-        "github.com" => path.starts_with("user-attachments/") || path.contains("/assets/") || path.contains("/raw/"),
-        _ => host.ends_with(".githubusercontent.com"),
-    }
-}
-
 /// Applies what the user changed to what the host said last.
 fn with_reaction(reactions: &mut Vec<Reaction>, changed: r3code_core::pull_request::model::Reacted, is_added: bool) {
     match reactions.iter_mut().find(|known| known.content == changed) {
@@ -95,13 +85,14 @@ impl PullRequestView {
         }
         let fonts = Fonts::get(cx).clone();
         let space = space((MAX_IMAGE, MAX_IMAGE), Fit::Contain, window);
-        let folder = self.folder.clone();
-        let mut images = |source: &str, _: (f32, f32)| match &folder {
-            Some(cwd) if is_github_media(source) => {
-                let asset = Asset::GithubMedia { cwd: cwd.clone(), url: source.into() };
-                self.images.update(cx, |images, _| images.get(ImageRequest { asset, space }))
+        let (folder, repository) = (self.folder.clone(), self.reference.repository.clone());
+        let mut images = |source: &str, _: (f32, f32)| {
+            // Files of the repository have no address here.
+            if !source.contains("://") {
+                return Loaded::Missing;
             }
-            _ => Loaded::Missing,
+            let asset = Asset::in_text(source, folder.as_ref(), Some(&repository));
+            self.images.update(cx, |images, _| images.get(ImageRequest { asset, space }))
         };
         let setting = Setting::new(width, Type::body());
         let mut layouter = Layouter { window, fonts: &fonts, images: &mut images, setting, leaf: 0 };
@@ -410,15 +401,6 @@ mod tests {
     use r3code_core::pull_request::model::Reacted;
 
     use super::*;
-
-    #[test]
-    fn pictures_on_github_need_the_users_access() {
-        assert!(is_github_media("https://github.com/user-attachments/assets/1234"));
-        assert!(is_github_media("https://private-user-images.githubusercontent.com/1/2.png?jwt=x"));
-        assert!(!is_github_media("https://github.com/o/r"));
-        assert!(!is_github_media("https://img.shields.io/badge/a-b"));
-        assert!(!is_github_media("http://raw.githubusercontent.com/o/r/a.png"));
-    }
 
     #[test]
     fn reactions_show_before_the_host_answers() {

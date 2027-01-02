@@ -587,7 +587,10 @@ pub fn space((width, height): (f32, f32), fit: Fit, window: &Window) -> Space {
 
 /// Where an image in a reply comes from.
 fn media(source: &str, thread: Option<&Id>, folder: Option<&str>) -> Option<Asset> {
-    if source.is_empty() || source.contains("://") || source.starts_with("data:") {
+    if source.contains("://") {
+        return Some(Asset::Web(source.into()));
+    }
+    if source.is_empty() || source.starts_with("data:") {
         return None;
     }
     let path = if source.starts_with('/') {

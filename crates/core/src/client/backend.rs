@@ -17,6 +17,7 @@ use super::{
     Asset, DiffEvent, DiffRequest, ImageRequest, Options, http, pull_requests, session, socket,
     socket::Socket,
     terminals::{Next, TerminalCommand, TerminalEvent, Terminals, close_request},
+    web,
 };
 use crate::{
     PROTOCOL_VERSION,
@@ -596,8 +597,10 @@ impl State {
             Command::LoadHistory(thread) => self.load_history(&thread),
             Command::LoadImage(request) => match &request.asset {
                 Asset::Upload(id) => self.draw_upload(id.clone(), request),
+                Asset::Web(url) => self.fetch_from_web(url.clone(), request),
                 _ => self.want(Call::Image(request)),
             },
+            Command::LoadFile(Asset::Web(url)) => self.fetch_file_from_web(Asset::Web(url.clone()), url),
             Command::LoadFile(asset) => self.want(Call::File(asset)),
             Command::LoadItem { thread, item } => self.want(Call::Item { thread, item }),
             Command::LoadChanges(folder) => self.want(Call::Changes(folder)),
@@ -1223,12 +1226,19 @@ impl State {
                 let url = value.and_then(|value| serde_json::from_str::<Url>(value).ok()).map(|url| url.relative_url);
                 match url.filter(|url| !url.ends_with(NO_FAVICON)) {
                     Some(url) => self.fetch_image(image, url),
-                    None => self.finish(Finished::Image(image, None)),
+                    None => match &image.asset {
+                        // Most of them are public.
+                        Asset::GithubMedia { url, .. } => self.fetch_from_web(url.clone(), image),
+                        _ => self.finish(Finished::Image(image, None)),
+                    },
                 }
             }
             Call::File(asset) => match value.and_then(|value| serde_json::from_str::<Url>(value).ok()) {
                 Some(url) => self.fetch_file(asset, url.relative_url),
-                None => self.file_ended(asset, Err(reason)),
+                None => match &asset {
+                    Asset::GithubMedia { url, .. } => self.fetch_file_from_web(asset.clone(), url.clone()),
+                    _ => self.file_ended(asset, Err(reason)),
+                },
             },
             Call::Item { thread, item } => {
                 let content = value.and_then(|value| serde_json::from_str::<Item>(value).ok()?.item);
@@ -1455,14 +1465,41 @@ impl State {
         }
     }
 
+    /// Loads an image from elsewhere. There is no need to be connected.
+    fn fetch_from_web(&self, url: Arc<str>, request: ImageRequest) {
+        let finished = self.finished.clone();
+        tokio::spawn(async move {
+            let space = request.space;
+            let pixels = match web::get(&url).await {
+                Some(file) => spawn_blocking(move || raster::decode(&file, space).ok()).await.ok().flatten(),
+                None => None,
+            };
+            _ = finished.send(Finished::Image(request, pixels));
+        });
+    }
+
+    fn fetch_file_from_web(&self, asset: Asset, url: Arc<str>) {
+        let finished = self.finished.clone();
+        tokio::spawn(async move {
+            let file = web::get(&url).await.ok_or_else(|| http::Error::Refused("The image can't be loaded".to_owned()));
+            _ = finished.send(Finished::File { asset, file });
+        });
+    }
+
     fn fetch_image(&self, request: ImageRequest, url: String) {
         let Some(server) = self.server.clone() else { return };
         let finished = self.finished.clone();
         tokio::spawn(async move {
             let space = request.space;
-            let pixels = match http::get(&server.host, &url, None).await {
-                Ok(file) => spawn_blocking(move || raster::decode(&file, space).ok()).await.ok().flatten(),
-                Err(_) => None,
+            let file = match (http::get(&server.host, &url, None).await, &request.asset) {
+                (Ok(file), _) => Some(file),
+                // The server may not reach GitHub with the user's access. Most images are public.
+                (Err(_), Asset::GithubMedia { url, .. }) => web::get(url).await,
+                (Err(_), _) => None,
+            };
+            let pixels = match file {
+                Some(file) => spawn_blocking(move || raster::decode(&file, space).ok()).await.ok().flatten(),
+                None => None,
             };
             _ = finished.send(Finished::Image(request, pixels));
         });
