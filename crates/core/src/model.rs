@@ -426,6 +426,8 @@ pub struct Environment {
 pub struct Capabilities {
     /// Whether projects can be pinned.
     pub project_organization: bool,
+    /// Whether the server has a browser of its own, which shows pages here.
+    pub server_browser: bool,
 }
 
 impl ThreadShell {

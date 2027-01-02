@@ -1,5 +1,5 @@
-//! What is around a thread: the drawer below it and the panel next to it, with their terminals and
-//! files.
+//! What is around a thread: the drawer below it and the panel next to it, with their terminals,
+//! files and web pages.
 
 use std::{rc::Rc, sync::Arc};
 
@@ -19,8 +19,8 @@ use r3code_core::{
 use rustc_hash::FxHashMap;
 
 use super::{
-    CloseTab, MaximizePanel, OfferSurfaces, Overlay, Root, SearchFiles, ToggleDrawer, TogglePanel, files::Files,
-    resize::marked,
+    CloseTab, MaximizePanel, OfferSurfaces, Overlay, Root, SearchFiles, ToggleBrowser, ToggleDrawer, TogglePanel,
+    browser::Browsers, files::Files, resize::marked,
 };
 use crate::{
     confirm::{Confirm, Confirmed},
@@ -91,6 +91,7 @@ struct Hold {
 pub(super) struct Around {
     pub panels: FxHashMap<Id, Panels>,
     pub files: Files,
+    pub browsers: Browsers,
     views: FxHashMap<Key, Entity<TerminalView>>,
     /// The views, with the one that was shown last at the end.
     recent: Vec<Key>,
@@ -109,6 +110,7 @@ impl Around {
         Self {
             panels: FxHashMap::default(),
             files: Files::default(),
+            browsers: Browsers::default(),
             views: FxHashMap::default(),
             recent: Vec::new(),
             listed: Arc::default(),
@@ -313,6 +315,7 @@ impl Root {
                 self.show_terminal(&terminal, window, cx);
             }
             Act::Open(Surface::Files) => self.open_files(window, cx),
+            Act::Open(Surface::Browser) => self.open_browser(cx),
             Act::Show(page) => {
                 let side = match page {
                     Page::Terminal(terminal) => panels.side_of(terminal),
@@ -356,9 +359,10 @@ impl Root {
         }
     }
 
-    fn focus_page(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_page(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) {
         match page {
             Page::Terminal(terminal) => self.focus_terminal(terminal, window, cx),
+            Page::Browser(tab) => self.focus_browser(tab, window, cx),
             page => self.focus_file_page(page, window, cx),
         }
     }
@@ -438,6 +442,7 @@ impl Root {
             }
         }
         self.arrange_files(window, cx);
+        self.arrange_browsers(window, cx);
         self.fit_column(window, cx);
         // Nobody should write what they can't see.
         if self.covers_prompt(window) && self.draft().editor.read(cx).is_focused(window) {
@@ -465,9 +470,10 @@ impl Root {
     }
 
     /// Drops everything around a thread that is gone.
-    pub(super) fn forget_panels(&mut self, thread: &Id, cx: &mut Context<Self>) {
+    pub(super) fn forget_panels(&mut self, thread: &Id, window: &mut Window, cx: &mut Context<Self>) {
         self.around.panels.remove(thread);
         self.forget_files(thread, cx);
+        self.forget_browsers(thread, window, cx);
         let keys: Vec<Key> = self.around.views.keys().filter(|key| key.thread == *thread).cloned().collect();
         for key in keys {
             self.forget(&key);
@@ -529,8 +535,8 @@ impl Root {
         }
     }
 
-    /// Finds someone else for the keys after a terminal is gone.
-    fn focus_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Finds someone else for the keys after a terminal or a tab of the browser is gone.
+    pub(super) fn focus_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let side = self.panels().map(|panels| {
             let is_used = |side: &Side| panels.is_open(*side) && !panels.layout(*side).is_empty();
             [Side::Drawer, Side::Panel].into_iter().find(is_used)
@@ -542,17 +548,21 @@ impl Root {
         }
     }
 
-    /// Files close at once. Terminals ask before, because their programs end then.
+    /// Files and web pages close at once. Terminals ask before, because their programs end then.
     fn close_pages(&mut self, pages: Vec<Page>, window: &mut Window, cx: &mut Context<Self>) {
-        let (mut terminals, mut others) = (Vec::new(), Vec::new());
+        let (mut terminals, mut browsers, mut files) = (Vec::new(), Vec::new(), Vec::new());
         for page in pages {
             match page {
                 Page::Terminal(terminal) => terminals.push(terminal),
-                page => others.push(page),
+                Page::Browser(tab) => browsers.push(tab),
+                page => files.push(page),
             }
         }
-        if !others.is_empty() {
-            self.close_files(&others, window, cx);
+        if !files.is_empty() {
+            self.close_files(&files, window, cx);
+        }
+        if !browsers.is_empty() {
+            self.close_browsers(&browsers, window, cx);
         }
         self.ask_to_close(terminals, window, cx);
     }
@@ -660,6 +670,7 @@ impl Root {
         });
         let root = on::<OfferSurfaces>(root, cx, Self::offer_surfaces);
         let root = on::<SearchFiles>(root, cx, Self::search_files);
+        let root = on::<ToggleBrowser>(root, cx, Self::toggle_browser);
         let root = on::<CloseTab>(root, cx, Self::close_shown_tab);
         let root = on::<SplitRight>(root, cx, |this, window, cx| {
             this.act(&Act::Split(this.typing_side(), Split::SideBySide), window, cx);
@@ -851,11 +862,13 @@ impl Root {
             layout: panels.layout(Side::Panel),
             view: &|terminal| self.terminal(terminal),
             name: &|terminal| self.around.name(&thread, terminal),
+            title: &|tab| self.around.browsers.name(&thread, tab),
             left,
             toggles: self.toggles(),
             is_maximized: (!matches!(place, PanelPlace::Sheet(_))).then_some(is_maximized),
             chosen: self.around.chosen,
             files: self.files(on_act, window, cx),
+            browser: self.shown_browser(),
             on_act,
         };
         let content = div()

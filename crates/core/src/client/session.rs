@@ -14,15 +14,16 @@ use tokio::{process::Command, time::timeout};
 use super::Options;
 use crate::{preferences, time::Ts};
 
-/// What this app may do: read everything, start threads, send prompts, write files, use terminals,
-/// clone and publish repositories, and read what the agents cost.
-const SCOPES: [&str; 8] = [
+/// What this app may do: read everything, start threads, send prompts, write files, use terminals and
+/// the server's browser, clone and publish repositories, and read what the agents cost.
+const SCOPES: [&str; 9] = [
     "orchestration:read",
     "orchestration:operate",
     "filesystem:read",
     "filesystem:write",
     "terminal:read",
     "terminal:operate",
+    "preview:operate",
     "source-control:write",
     "diagnostics:read",
 ];

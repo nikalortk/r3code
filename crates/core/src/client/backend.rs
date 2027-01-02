@@ -13,7 +13,11 @@ use tokio::{
 };
 
 use super::{
-    Asset, ImageRequest, Options, http, session, socket,
+    Asset, ImageRequest, Options,
+    browsers::{self, BrowserCall, BrowserCommand, BrowserEvent, Browsers, News, open_request},
+    http,
+    page::{self, ToPage},
+    session, socket,
     socket::Socket,
     terminals::{Next, TerminalCommand, TerminalEvent, Terminals, close_request},
 };
@@ -21,6 +25,7 @@ use crate::{
     PROTOCOL_VERSION,
     add_project::{Answer, Ask, Cloning, Setup},
     attachment::{File, Kind},
+    browser::Tab,
     edit::Edit,
     files::{self, Listing},
     model::{Environment, Id, TurnItem, new_id},
@@ -101,6 +106,7 @@ pub enum Command {
     /// Finds threads by their messages. Only the last search is answered.
     Search(Option<Arc<MessageQuery>>),
     Terminal(terminal::Key, TerminalCommand),
+    Browser(BrowserCommand),
     /// Asks for files. Of searches, only the last one is answered.
     Files(files::Request),
     /// No longer wants the answer to the last search for files.
@@ -186,6 +192,7 @@ pub enum Update {
     Files(files::Answer),
     /// Why a terminal could not be closed.
     NotClosed(String),
+    Browser(BrowserEvent),
     /// Why a project could not be pinned, or its pin not be removed.
     NotPinned {
         is_pinned: bool,
@@ -368,9 +375,9 @@ async fn talk(
     }
 }
 
-struct Server {
-    host: String,
-    token: String,
+pub(super) struct Server {
+    pub host: String,
+    pub token: String,
 }
 
 /// What a request to the server is for.
@@ -407,6 +414,7 @@ enum Call {
     Terminals,
     Terminal(terminal::Key, Next),
     CloseTerminal(terminal::Key),
+    Browser(BrowserCall),
     Files(files::Request),
     Usage {
         window: Arc<usage::Window>,
@@ -488,6 +496,7 @@ struct State {
     /// Folders of which only the branches are known so far.
     checkouts: FxHashMap<Arc<str>, Checkout>,
     terminals: Terminals,
+    browsers: Browsers,
     offline_reason: Option<String>,
 }
 
@@ -511,6 +520,7 @@ impl State {
             prompts: Vec::new(),
             checkouts: FxHashMap::default(),
             terminals: Terminals::default(),
+            browsers: Browsers::default(),
             offline_reason: None,
         }
     }
@@ -519,6 +529,7 @@ impl State {
         self.server = Some(server);
         self.offline_reason = None;
         self.shell.set_environment(&environment.environment_id);
+        self.browsers.is_available = environment.capabilities.server_browser;
         _ = self.updates.send(Update::Connection(Connection::Online(environment.into())));
         self.call(Call::Shell);
         if let Some(open) = self.open.clone() {
@@ -527,6 +538,12 @@ impl State {
         self.needs_configuration = true;
         for terminal in self.terminals.opened() {
             self.call(Call::Terminal(terminal, Next::Attach));
+        }
+        for page in self.browsers.shown() {
+            self.browsers.start(&page, self.server.as_ref(), &self.updates);
+        }
+        if self.browsers.finds_servers {
+            self.call(Call::Browser(BrowserCall::Servers));
         }
         for call in self.wanted.clone() {
             self.call(call);
@@ -543,6 +560,7 @@ impl State {
             }
         }
         self.terminals.disconnected();
+        self.browsers.disconnected();
         let reason = error.to_string();
         if self.offline_reason.as_ref() != Some(&reason) {
             _ = self.updates.send(Update::Connection(Connection::Offline(reason.clone())));
@@ -596,6 +614,7 @@ impl State {
                 }
             }
             Command::Terminal(key, command) => self.terminal(key, command),
+            Command::Browser(command) => self.browser(command),
             Command::Files(request) => self.files(request),
             Command::EndFileSearch => self.end_file_search(),
             Command::LoadUsage { window, fresh } => {
@@ -653,6 +672,91 @@ impl State {
         };
         if let Some(next) = next {
             self.call(Call::Terminal(key, next));
+        }
+    }
+
+    fn browser(&mut self, command: BrowserCommand) {
+        const NOT_CONNECTED: &str = "T3 Code is not connected.";
+        match command {
+            BrowserCommand::Follow(thread) => {
+                if let Some(before) = self.browsers.followed().cloned() {
+                    self.cancel(&Call::Browser(BrowserCall::Tabs(before)));
+                }
+                if self.browsers.follow(thread) && !self.needs_configuration {
+                    self.list_tabs();
+                }
+            }
+            // By the time there is a connection again, the user may want something else.
+            BrowserCommand::Open { thread, .. } if self.server.is_none() => {
+                self.tell(BrowserEvent::Opened { thread, result: Err(NOT_CONNECTED.into()) });
+            }
+            BrowserCommand::Open { thread, url, settings } => {
+                let request = open_request(&thread, url.as_deref(), &settings).into();
+                self.call(Call::Browser(BrowserCall::Open(thread, request)));
+            }
+            BrowserCommand::Close(key) => {
+                self.browsers.leave(&key);
+                self.want(Call::Browser(BrowserCall::Close(key)));
+            }
+            BrowserCommand::Adjust(..) if self.server.is_none() => {
+                self.tell(BrowserEvent::NotChanged(NOT_CONNECTED.into()));
+            }
+            BrowserCommand::Adjust(key, adjustment) => {
+                self.call(Call::Browser(BrowserCall::Adjust(key, adjustment)));
+            }
+            BrowserCommand::Show(key, room) => {
+                self.browsers.show(key, room, self.server.as_ref(), &self.updates);
+            }
+            BrowserCommand::Leave(key) => self.browsers.leave(&key),
+            BrowserCommand::Retry(key) => self.browsers.start(&key, self.server.as_ref(), &self.updates),
+            BrowserCommand::Input(key, input) => self.browsers.tell(&key, ToPage::Input(input)),
+            BrowserCommand::FindServers(is_wanted) => {
+                if std::mem::replace(&mut self.browsers.finds_servers, is_wanted) != is_wanted {
+                    let call = Call::Browser(BrowserCall::Servers);
+                    if is_wanted { self.call(call) } else { self.cancel(&call) }
+                }
+            }
+            BrowserCommand::Save { key, download, to } => {
+                let Some(server) = self.server.clone() else { return };
+                self.report(async move { page::save(&server, &key, &download, to).await });
+            }
+            BrowserCommand::GiveFiles { key, chooser, files } => {
+                let Some(server) = self.server.clone() else { return };
+                self.report(async move { page::give(&server, &key, &chooser, files).await });
+            }
+        }
+    }
+
+    fn tell(&self, event: BrowserEvent) {
+        _ = self.updates.send(Update::Browser(event));
+    }
+
+    /// Does something with a file, and says if it does not work.
+    fn report(&self, work: impl Future<Output = Result<(), String>> + 'static + Send) {
+        let updates = self.updates.clone();
+        tokio::spawn(async move {
+            if let Err(reason) = work.await {
+                _ = updates.send(Update::Browser(BrowserEvent::FileProblem(reason)));
+            }
+        });
+    }
+
+    fn list_tabs(&mut self) {
+        if self.browsers.is_available
+            && let Some(thread) = self.browsers.followed().cloned()
+        {
+            self.call(Call::Browser(BrowserCall::Tabs(thread)));
+        }
+    }
+
+    /// Passes on what changed about tabs.
+    fn heard_of_tabs(&mut self, news: News) {
+        match (news, self.browsers.followed()) {
+            (News::Tabs, Some(thread)) => {
+                self.tell(BrowserEvent::Tabs { thread: thread.clone(), tabs: self.browsers.tabs() });
+            }
+            (News::Gap, _) => self.list_tabs(),
+            _ => {}
         }
     }
 
@@ -931,6 +1035,10 @@ impl State {
                 request(&id, tag, payload)
             }
             Call::CloseTerminal(terminal) => request(&id, "terminal.close", close_request(terminal)),
+            Call::Browser(call) => {
+                let (tag, payload) = call.request();
+                request(&id, tag, payload)
+            }
             Call::Search(query) => {
                 let payload = SearchThreads { query: &query.text, project_ids: query.projects.as_deref() };
                 request(&id, "orchestration.searchThreads", payload)
@@ -1055,6 +1163,17 @@ impl State {
                 }
                 if let Some(next) = next {
                     self.call(Call::Terminal(key.clone(), next));
+                }
+                Applied::Unchanged
+            }
+            Call::Browser(BrowserCall::Events) => {
+                let news = self.browsers.apply(raw);
+                self.heard_of_tabs(news);
+                Applied::Unchanged
+            }
+            Call::Browser(BrowserCall::Servers) => {
+                if let Some(servers) = browsers::servers(raw) {
+                    self.tell(BrowserEvent::Servers(servers));
                 }
                 Applied::Unchanged
             }
@@ -1268,6 +1387,29 @@ impl State {
                     _ = self.updates.send(Update::NotClosed(reason));
                 }
             }
+            // Without them, pages still show. The next connection asks again.
+            Call::Browser(BrowserCall::Events | BrowserCall::Servers) => {}
+            Call::Browser(BrowserCall::Tabs(thread)) => {
+                let news = value.map_or(News::Nothing, |list| self.browsers.list(&thread, list));
+                self.heard_of_tabs(news);
+            }
+            Call::Browser(BrowserCall::Open(thread, _)) => {
+                let tab = value.and_then(|value| serde_json::from_str::<Tab>(value).ok());
+                if let Some(tab) = &tab {
+                    let news = self.browsers.opened(&thread, tab.clone());
+                    self.heard_of_tabs(news);
+                }
+                self.tell(BrowserEvent::Opened { thread, result: tab.ok_or(reason) });
+            }
+            Call::Browser(call @ BrowserCall::Close(_)) => {
+                // A tab that could not be closed is still in the list.
+                self.wanted.remove(&Call::Browser(call));
+            }
+            Call::Browser(BrowserCall::Adjust(..)) => {
+                if !matches!(exit, Exit::Success(_)) {
+                    self.tell(BrowserEvent::NotChanged(reason));
+                }
+            }
             Call::Search(query) => {
                 self.wanted.remove(&Call::Search(query.clone()));
                 let found = value.and_then(|value| serde_json::from_str::<Matches>(value).ok());
@@ -1322,7 +1464,7 @@ impl State {
         let (Some(server), Some(upload)) = (self.server.clone(), self.uploads.get(&id)) else { return };
         let (finished, file) = (self.finished.clone(), upload.file.clone());
         tokio::spawn(async move {
-            let result = http::post(&server.host, &url, file.mime_type, file.bytes.clone()).await;
+            let result = http::post(&server.host, &url, None, file.mime_type, file.bytes.clone()).await;
             let uploaded = result.map(|_| Uploaded {
                 kind: file.kind,
                 id: attachment,
@@ -1434,6 +1576,10 @@ impl State {
             if is_answered && std::mem::take(&mut self.needs_configuration) {
                 self.call(Call::Configuration);
                 self.call(Call::Terminals);
+                if self.browsers.is_available {
+                    self.call(Call::Browser(BrowserCall::Events));
+                    self.list_tabs();
+                }
                 self.call(Call::Clones);
             }
         }

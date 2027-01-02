@@ -2,23 +2,30 @@
 //! that takes longer than a frame may: reading JSON and Markdown, and decoding images.
 
 mod backend;
+mod browsers;
 #[cfg(debug_assertions)]
 mod dev;
 mod http;
+mod page;
 mod session;
 mod socket;
 mod terminals;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub use hyper::body::Bytes;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
 pub use self::backend::{Changes, Checkout, Command, Connection, ThreadUpdate, Update};
+pub use self::browsers::{BrowserCommand, BrowserEvent};
+pub use self::page::PageEvent;
 pub use self::terminals::{TerminalCommand, TerminalEvent};
 pub(crate) use self::{backend::percent_encode, session::t3_home};
-use crate::{model::Id, raster::Space};
+use crate::{browser::address::Settings, model::Id, raster::Space};
 
 /// An image the server can provide.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -99,19 +106,28 @@ impl Options {
 
 /// Talks to the thread that is connected to the server. That thread ends when this is dropped.
 #[derive(Clone)]
-pub struct Client(mpsc::UnboundedSender<Command>);
+pub struct Client {
+    commands: mpsc::UnboundedSender<Command>,
+    t3_home: Arc<Path>,
+}
 
 impl Client {
     pub fn start(options: Options) -> (Self, Updates) {
         let (commands, received) = mpsc::unbounded_channel();
         let (updates, receiver) = mpsc::unbounded_channel();
+        let t3_home = options.t3_home().into();
         // Without this thread the app shows that it is not connected.
         _ = std::thread::Builder::new().name("client".into()).spawn(move || backend::run(&options, received, updates));
-        (Self(commands), Updates(receiver))
+        (Self { commands, t3_home }, Updates(receiver))
     }
 
     pub fn send(&self, command: Command) {
-        _ = self.0.send(command);
+        _ = self.commands.send(command);
+    }
+
+    /// How T3 Code's settings say that new browser tabs are.
+    pub fn browser_settings(&self) -> Settings {
+        Settings::read(&self.t3_home)
     }
 }
 

@@ -36,18 +36,24 @@ impl From<tungstenite::Error> for Error {
     }
 }
 
+/// Opens a WebSocket at `path`, such as "/ws".
+pub async fn open(host: &str, path: &str, token: &str) -> Result<WebSocketStream<TcpStream>, Error> {
+    let mut request = format!("ws://{host}{path}").into_client_request()?;
+    let token = HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::Unauthorized)?;
+    request.headers_mut().insert(header::AUTHORIZATION, token);
+    let stream = TcpStream::connect(host).await.map_err(|_| Error::Lost)?;
+    stream.set_nodelay(true).map_err(|_| Error::Lost)?;
+    let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
+    let (stream, _) = client_async_with_config(request, stream, Some(config)).await?;
+    Ok(stream)
+}
+
 pub struct Socket(WebSocketStream<TcpStream>);
 
 impl Socket {
     pub async fn connect(host: &str, token: &str) -> Result<Self, Error> {
-        let mut request = format!("ws://{host}/ws?orchestrationProtocol={PROTOCOL_VERSION}").into_client_request()?;
-        let token = HeaderValue::try_from(format!("Bearer {token}")).map_err(|_| Error::Unauthorized)?;
-        request.headers_mut().insert(header::AUTHORIZATION, token);
-        let stream = TcpStream::connect(host).await.map_err(|_| Error::Lost)?;
-        stream.set_nodelay(true).map_err(|_| Error::Lost)?;
-        let config = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
-        let (stream, _) = client_async_with_config(request, stream, Some(config)).await?;
-        Ok(Self(stream))
+        let path = format!("/ws?orchestrationProtocol={PROTOCOL_VERSION}");
+        Ok(Self(open(host, &path, token).await?))
     }
 
     /// Queues a message. [`Self::flush`] sends all queued ones together.

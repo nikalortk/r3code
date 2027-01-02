@@ -3,6 +3,7 @@
 
 pub mod add_project;
 pub mod attachment;
+pub mod browser;
 pub mod client;
 mod color_scheme;
 pub mod draft;

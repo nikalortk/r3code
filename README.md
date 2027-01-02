@@ -31,11 +31,13 @@ Click a picture in a reply or among an agent's steps to open it. Click it again 
 
 Right-click a thread in the list for a menu with what T3 Code offers there. You can pin the thread to the top, rename it in place, copy its link, its ID, its branch or its folder's path, and delete it, which asks first. The other choices are greyed out: R3 Code can't do them yet. Ctrl+Shift+P pins the open thread, and unpins it again.
 
-The two buttons on the right above a thread open terminals: one below the thread, with Ctrl+J, and a panel next to it, with Ctrl+Alt+B. They run where the thread works, and they are T3 Code's own, so they keep running when you hide them, open another thread or close R3 Code. On the page for a new thread they work too, once a project is chosen, and start in its folder. In a terminal, Ctrl+D splits it side by side and Ctrl+Shift+D one below the other, up to four times. Ctrl+N opens another one, Ctrl+Alt+[ and Ctrl+Alt+] go through them, and Ctrl+W closes one for good, which asks first. Drag the edge to make room, and click it twice to go back. Ctrl+Alt+E gives the panel the whole page. It can show files, too; the browser, the diff and the rest are greyed out so far.
+The two buttons on the right above a thread open terminals: one below the thread, with Ctrl+J, and a panel next to it, with Ctrl+Alt+B. They run where the thread works, and they are T3 Code's own, so they keep running when you hide them, open another thread or close R3 Code. On the page for a new thread they work too, once a project is chosen, and start in its folder. In a terminal, Ctrl+D splits it side by side and Ctrl+Shift+D one below the other, up to four times. Ctrl+N opens another one, Ctrl+Alt+[ and Ctrl+Alt+] go through them, and Ctrl+W closes one for good, which asks first. Drag the edge to make room, and click it twice to go back. Ctrl+Alt+E gives the panel the whole page. It can show files and web pages, too; the diff and the rest are greyed out so far.
 
 In the panel, Ctrl+T and then F opens the project's files. Click one to look at it, and click twice or type in it to keep its tab. What you write is saved by itself. Markdown, with the HTML in it, and pictures show as they are meant to look, and the button above them changes to their text. Links to files, in replies and in Markdown, open here as well.
 
 Terminals copy with Ctrl+Shift+C and paste with Ctrl+Shift+V. Ctrl+C copies, too, if something is selected, and otherwise stops the program. Ctrl+click opens a link. Shift+Page Up and the wheel scroll back, and Shift selects text in programs that use the mouse themselves.
+
+Ctrl+Shift+J opens a browser in the panel, and so does B on its start page. Type an address or a search, or pick a page you used before or a server that runs on your computer. The browser is T3 Code's own and runs in its server, which also lets your agents use it. R3 Code only draws the picture and passes on what you type and click, so there is still no browser inside it. Your pages stay open when you close R3 Code. Pages can ask questions, open more tabs, give you files and take yours. Ctrl+L goes to the address, Ctrl+R reloads, and Ctrl+= and Ctrl+- zoom. The menu next to the address has the rest, such as dark pages and clearing cookies. When an agent uses a page, you can watch, and take control if you want to. Pages that T3 Code's desktop app opened in its own window show only there.
 
 The button in the top left corner hides the list of threads, and so does Ctrl+B. R3 Code remembers that for its next start.
 
@@ -59,7 +61,7 @@ You need [Rust](https://rustup.rs) 1.95 or newer and a running [T3 Code](https:/
 cargo run --release
 ```
 
-On its first start, R3 Code asks T3 Code for a session that can read, send prompts, use terminals, read what the agents used, and clone and publish repositories, and keeps it in `~/.config/r3code/sessions`. A session from an older R3 Code can't do all of that, so it asks for a new one once. `t3 auth session list` shows it, and `t3 auth session revoke <id>` ends it.
+On its first start, R3 Code asks T3 Code for a session that can read, send prompts, use terminals and the browser, read what the agents used, and clone and publish repositories, and keeps it in `~/.config/r3code/sessions`. A session from an older R3 Code can't do all of that, so it asks for a new one once. `t3 auth session list` shows it, and `t3 auth session revoke <id>` ends it.
 
 | Variable | Meaning |
 | --- | --- |

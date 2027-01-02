@@ -1,10 +1,14 @@
 //! The menu that opens with the right mouse button.
 
+use std::borrow::Cow;
+
 use gpui::{
     BoxShadow, Context, DismissEvent, Div, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseMoveEvent, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
     Styled, Window, div, point, prelude::FluentBuilder, px,
 };
+
+use r3code_core::browser::Appearance;
 
 use crate::{
     assets::{Icon, icon},
@@ -81,12 +85,26 @@ pub enum Choice {
     CloseOtherTabs,
     CloseTabsToTheRight,
     CloseAllTabs,
+
+    // About a page in the browser.
+    HardReload,
+    ShowDeviceToolbar,
+    Appearance,
+    Appear(Appearance),
+    ZoomIn,
+    ZoomOut,
+    /// From this many percent.
+    ResetZoom(u16),
+    Profile,
+    ClearCookies,
+    ClearCache,
 }
 
 impl Choice {
     /// Returns what the choice is called, and the key that does the same.
-    fn label(&self) -> (&'static str, Option<&'static str>) {
-        match self {
+    fn label(&self) -> (Cow<'static, str>, Option<&'static str>) {
+        let (label, key) = match self {
+            Self::ResetZoom(percent) => return (format!("Reset zoom ({percent}%)").into(), Some("0")),
             Self::OpenLink(_) => ("Open in system browser", None),
             Self::OpenFile(_) => ("Open file", None),
             Self::CopyLink(_) => ("Copy Link", None),
@@ -121,7 +139,19 @@ impl Choice {
             Self::CloseOtherTabs => ("Close others", None),
             Self::CloseTabsToTheRight => ("Close to the right", None),
             Self::CloseAllTabs => ("Close all", None),
-        }
+            Self::HardReload => ("Hard reload", None),
+            Self::ShowDeviceToolbar => ("Show device toolbar", None),
+            Self::Appearance => ("Appearance", None),
+            Self::Appear(Appearance::System) => ("System", None),
+            Self::Appear(Appearance::Light) => ("Light", None),
+            Self::Appear(Appearance::Dark) => ("Dark", None),
+            Self::ZoomIn => ("Zoom in", Some("+")),
+            Self::ZoomOut => ("Zoom out", Some("-")),
+            Self::Profile => ("Profile", None),
+            Self::ClearCookies => ("Clear cookies", None),
+            Self::ClearCache => ("Clear cache", None),
+        };
+        (label.into(), key)
     }
 
     fn icon(&self) -> Option<Icon> {
@@ -141,6 +171,8 @@ pub struct Item {
     is_enabled: bool,
     /// What does the same outside of the menu.
     key: Option<&'static str>,
+    /// Whether it is the one of several that is on. `None` for everything else.
+    is_on: Option<bool>,
     /// Whether it leads to more choices, even if it can't be chosen now.
     has_more: bool,
     more: Vec<Vec<Item>>,
@@ -149,7 +181,7 @@ pub struct Item {
 impl Item {
     pub fn new(choice: Choice, is_enabled: bool) -> Self {
         let key = choice.label().1;
-        Self { choice, is_enabled, key, has_more: false, more: Vec::new() }
+        Self { choice, is_enabled, key, is_on: None, has_more: false, more: Vec::new() }
     }
 
     /// Leads to another menu with these choices.
@@ -160,6 +192,11 @@ impl Item {
     /// Leaves out the key, which would do something else here.
     pub fn without_key(self) -> Self {
         Self { key: None, ..self }
+    }
+
+    /// Is one of several, of which one is on.
+    pub fn with_mark(self, is_on: bool) -> Self {
+        Self { is_on: Some(is_on), ..self }
     }
 
     /// Has another key than usual.
@@ -400,6 +437,10 @@ impl Menu {
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.choose(spot, cx)))
             .children(item.choice.icon().map(|symbol| div().mr(px(ICON_GAP)).child(icon(symbol, ICON, color))))
+            .children(item.is_on.map(|is_on| {
+                let mark = is_on.then(|| icon(Icon::Check, ICON, color));
+                div().flex_none().mr(px(ICON_GAP)).size(px(ICON)).children(mark)
+            }))
             .child(div().flex_1().whitespace_nowrap().child(item.choice.label().0))
             .children(item.key().map(|key| div().text_size(px(KEY_TEXT)).text_color(quiet).child(key)))
             .when(item.has_more, |row| {
@@ -476,8 +517,9 @@ fn width(rows: &[Row], least: f32, window: &Window, fonts: &Fonts) -> f32 {
     let widths = rows.iter().map(|Row { item, .. }| {
         let key = item.key().map_or(0., |key| KEY_GAP + extent(&key, KEY_TEXT));
         let arrow = if item.has_more { INSET + ARROW - 2. } else { 0. };
-        let icon = item.choice.icon().map_or(0., |_| ICON + ICON_GAP);
-        icon + extent(item.choice.label().0, TEXT) + key + arrow
+        let has_icon = item.choice.icon().is_some() || item.is_on.is_some();
+        let icon = if has_icon { ICON + ICON_GAP } else { 0. };
+        icon + extent(&item.choice.label().0, TEXT) + key + arrow
     });
     (widths.fold(0., f32::max) + 2. * (INSET + PADDING)).ceil().max(least)
 }

@@ -13,9 +13,11 @@ use r3code_core::{
 
 use crate::{
     assets::{Icon, Symbol, icon},
+    browser::BrowserView,
     files::file_icon,
     header::{self, Toggles},
     panes::{Act, Label, OnAct, Panes, on_click, tab},
+    root::kept,
     terminal::TerminalView,
     theme::{fade, theme},
     ui,
@@ -96,7 +98,7 @@ impl Surface {
 
     /// Whether R3 Code can show it already.
     pub fn is_ready(self) -> bool {
-        matches!(self, Self::Terminal | Self::Files)
+        matches!(self, Self::Browser | Self::Terminal | Self::Files)
     }
 
     /// The one that a key stands for.
@@ -123,6 +125,8 @@ pub struct Panel<'a> {
     pub layout: &'a Layout,
     pub view: &'a dyn Fn(&Id) -> Option<Entity<TerminalView>>,
     pub name: &'a dyn Fn(&Id) -> SharedString,
+    /// The names of the browser's tabs.
+    pub title: &'a dyn Fn(&Id) -> SharedString,
     /// Where the bar's content begins.
     pub left: f32,
     /// The buttons that open the drawer and the panel.
@@ -133,6 +137,8 @@ pub struct Panel<'a> {
     pub chosen: Option<Surface>,
     /// The open file with the explorer next to it, if that is what shows.
     pub files: Option<Div>,
+    /// The browser, if that is what shows.
+    pub browser: Option<Entity<BrowserView>>,
     pub on_act: &'a OnAct,
 }
 
@@ -140,6 +146,8 @@ impl Panel<'_> {
     pub fn show(mut self) -> Div {
         let content = if let Some(files) = self.files.take() {
             files.flex_1().min_h_0()
+        } else if let Some(browser) = &self.browser {
+            div().flex_1().min_h_0().child(kept(browser))
         } else if self.layout.is_empty() {
             self.list()
         } else {
@@ -210,6 +218,10 @@ impl Panel<'_> {
                 let (symbol, color) = file_icon(path);
                 let name = SharedString::new(name_of(path));
                 (format!("file-{path}"), Label { symbol, color: Some(color), name })
+            }
+            Page::Browser(tab) => {
+                let symbol = Symbol::Icon(Icon::Globe);
+                (format!("browser-{tab}"), Label { symbol, color: None, name: (self.title)(tab) })
             }
         };
         let press = |act: fn(Page, &MouseDownEvent) -> Act| {
@@ -315,12 +327,13 @@ mod tests {
     #[test]
     fn keys_only_open_what_works() {
         assert_eq!(Surface::of_key("t"), Some(Surface::Terminal));
-        assert_eq!(Surface::of_key("b"), None);
+        assert_eq!(Surface::of_key("b"), Some(Surface::Browser));
+        assert_eq!(Surface::of_key("d"), None);
         assert_eq!(Surface::of_key("F"), Some(Surface::Files));
         let ends = [Surface::next(None, true), Surface::next(None, false)];
-        assert_eq!(ends, [Some(Surface::Terminal), Some(Surface::Files)]);
+        assert_eq!(ends, [Some(Surface::Browser), Some(Surface::Files)]);
         assert_eq!(Surface::next(Some(Surface::Terminal), true), Some(Surface::Files));
-        assert_eq!(Surface::next(Some(Surface::Files), true), Some(Surface::Terminal));
+        assert_eq!(Surface::next(Some(Surface::Files), true), Some(Surface::Browser));
     }
 
     #[test]

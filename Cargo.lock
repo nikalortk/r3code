@@ -4125,8 +4125,11 @@ dependencies = [
  "unicode-ident",
  "unicode-normalization",
  "unicode-segmentation",
+ "url",
  "uuid",
  "wasmi",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

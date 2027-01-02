@@ -1,6 +1,7 @@
 //! What R3 Code itself remembers between two starts.
 
 use std::{
+    collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -8,8 +9,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::groups::Filter;
-use crate::usage::{Metric, Period, Provider};
+use crate::{
+    browser::address,
+    groups::Filter,
+    model::Id,
+    time::Ts,
+    usage::{Metric, Period, Provider},
+};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -34,10 +40,20 @@ pub struct Preferences {
     pub word_wrap: bool,
     /// What the usage page showed last.
     pub usage: UsagePreferences,
+    /// The web pages that the user went to, for each project. The last one comes first.
+    pub visits: BTreeMap<Id, Vec<Visit>>,
+}
+
+/// A web page that the user went to.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Visit {
+    pub url: Arc<str>,
+    pub at: Ts,
 }
 
 /// Searches from longer ago are forgotten.
 const KEPT_SEARCHES: usize = 10;
+const KEPT_VISITS: usize = 10;
 
 impl Default for Preferences {
     fn default() -> Self {
@@ -53,6 +69,7 @@ impl Default for Preferences {
             markdown_rendered: true,
             word_wrap: true,
             usage: UsagePreferences::default(),
+            visits: BTreeMap::new(),
         }
     }
 }
@@ -99,6 +116,21 @@ impl Preferences {
         true
     }
 
+    /// Puts a page before all others of its project. Names and passwords are left out.
+    pub fn remember_visit(&mut self, project: &Id, url: &str, at: Ts) {
+        let Some(url) = address::without_credentials(url) else { return };
+        let visits = self.visits.entry(project.clone()).or_default();
+        visits.retain(|visit| *visit.url != *url);
+        visits.insert(0, Visit { url: url.into(), at });
+        visits.truncate(KEPT_VISITS);
+    }
+
+    pub fn forget_visit(&mut self, project: &Id, url: &str) {
+        if let Some(visits) = self.visits.get_mut(project) {
+            visits.retain(|visit| *visit.url != *url);
+        }
+    }
+
     fn read(file: &Path) -> Self {
         fs::read(file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default()
     }
@@ -143,6 +175,23 @@ mod tests {
     }
 
     #[test]
+    fn each_project_has_its_own_visits() {
+        let mut preferences = Preferences::default();
+        let (one, other): (Id, Id) = ("one".into(), "other".into());
+        for (at, url) in ["http://a/", "https://me:secret@b.c/d", "http://a/"].into_iter().enumerate() {
+            preferences.remember_visit(&one, url, Ts(at as i64));
+        }
+        preferences.remember_visit(&other, "nonsense", Ts(0));
+        let urls = |preferences: &Preferences| {
+            preferences.visits[&one].iter().map(|visit| visit.url.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(urls(&preferences), ["http://a/", "https://b.c/d"]);
+        assert!(!preferences.visits.contains_key(&other));
+        preferences.forget_visit(&one, "http://a/");
+        assert_eq!(urls(&preferences), ["https://b.c/d"]);
+    }
+
+    #[test]
     fn preferences_outlast_a_restart() {
         let folder = env::temp_dir().join(format!("r3code-preferences-{}", std::process::id()));
         let file = folder.join("r3code/preferences.json");
@@ -167,6 +216,7 @@ mod tests {
                 markdown_rendered: sidebar_open,
                 word_wrap: false,
                 usage,
+                visits: BTreeMap::from([("p".into(), vec![Visit { url: "http://a/".into(), at: Ts(5) }])]),
             };
             preferences.write(&file).unwrap();
             assert_eq!(Preferences::read(&file), preferences);

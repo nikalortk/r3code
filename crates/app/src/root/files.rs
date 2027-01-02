@@ -136,7 +136,7 @@ impl Root {
 
     pub(super) fn focus_file_page(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) {
         match page {
-            Page::Terminal(_) => {}
+            Page::Terminal(_) | Page::Browser(_) => {}
             Page::Explorer => {
                 if let Some(explorer) = self.explorer() {
                     explorer.update(cx, |explorer, cx| explorer.focus(window, cx));
@@ -624,7 +624,7 @@ impl Root {
         let content = div().flex().flex_col();
         let project = self.folder_name();
         let path = match self.panel_page()? {
-            Page::Terminal(_) => return None,
+            Page::Terminal(_) | Page::Browser(_) => return None,
             Page::Explorer => {
                 let explorer = self.explorer().map(kept);
                 return Some(

@@ -1,12 +1,12 @@
 //! How a thread arranges its terminals, in the drawer below it and in the panel next to it, and the
-//! files that the panel has, too.
+//! files and web pages that the panel has, too.
 
 use std::{mem, sync::Arc};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::free_id;
-use crate::model::Id;
+use crate::{browser, model::Id};
 
 /// More don't fit next to each other.
 pub const MOST_IN_GROUP: usize = 4;
@@ -33,6 +33,8 @@ pub enum Page {
     Explorer,
     /// One of these files, or one from elsewhere with its whole path.
     File(Arc<str>),
+    /// A tab of the browser.
+    Browser(Id),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +46,7 @@ pub enum Tab {
         /// Otherwise the next file that the user looks at takes its place.
         is_kept: bool,
     },
+    Browser(Id),
 }
 
 impl Tab {
@@ -52,6 +55,7 @@ impl Tab {
             (Self::Terminals(group), Page::Terminal(terminal)) => group.terminals.contains(terminal),
             (Self::Explorer, Page::Explorer) => true,
             (Self::File { path, .. }, Page::File(file)) => path == file,
+            (Self::Browser(tab), Page::Browser(page)) => tab == page,
             _ => false,
         }
     }
@@ -62,6 +66,7 @@ impl Tab {
             Self::Terminals(group) => group.terminals.first().cloned().map(Page::Terminal),
             Self::Explorer => Some(Page::Explorer),
             Self::File { path, .. } => Some(Page::File(path.clone())),
+            Self::Browser(tab) => Some(Page::Browser(tab.clone())),
         }
     }
 
@@ -130,6 +135,21 @@ impl Layout {
         })
     }
 
+    /// The tabs of the browser.
+    pub fn browsers(&self) -> impl DoubleEndedIterator<Item = &Id> {
+        self.tabs.iter().filter_map(|tab| match tab {
+            Tab::Browser(tab) => Some(tab),
+            _ => None,
+        })
+    }
+
+    pub fn active_browser(&self) -> Option<&Id> {
+        match &self.active {
+            Some(Page::Browser(tab)) => Some(tab),
+            _ => None,
+        }
+    }
+
     pub fn has(&self, terminal: &str) -> bool {
         self.terminals().any(|known| &**known == terminal)
     }
@@ -164,6 +184,13 @@ impl Layout {
     fn add(&mut self, terminal: Id) {
         self.tabs.push(Tab::Terminals(Group { terminals: vec![terminal.clone()], split: Split::default() }));
         self.active = Some(Page::Terminal(terminal));
+    }
+
+    /// Adds a tab that does not take the place of what the user looks at.
+    fn add_behind(&mut self, tab: Tab) {
+        let first = tab.first();
+        self.tabs.push(tab);
+        self.active = self.active.take().or(first);
     }
 
     /// Shows the files of the folder, without one in particular.
@@ -253,6 +280,23 @@ impl Layout {
     }
 }
 
+/// What the server lists of a thread, as far as this app has to know.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Listed {
+    last: FxHashSet<Id>,
+    /// Those that were closed, but that the server may still list for a moment.
+    closed: FxHashSet<Id>,
+}
+
+impl Listed {
+    /// Returns those that are gone. Those that the server never listed have only just been opened.
+    fn follow(&mut self, listed: FxHashSet<Id>) -> Vec<Id> {
+        let before = mem::replace(&mut self.last, listed);
+        self.closed.retain(|item| self.last.contains(item) || !before.contains(item));
+        before.into_iter().filter(|item| !self.last.contains(item)).collect()
+    }
+}
+
 /// Where a terminal is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -271,10 +315,13 @@ pub struct Panels {
     pub is_maximized: bool,
     drawer: Layout,
     panel: Layout,
-    /// Those the server listed last.
-    listed: FxHashSet<Id>,
-    /// Those that were closed, but that the server may still list for a moment.
-    closed: FxHashSet<Id>,
+    terminals: Listed,
+    /// `None` until the server has listed them once.
+    browsers: Option<Listed>,
+    /// The tabs of the browser that opened others.
+    openers: FxHashMap<Id, Id>,
+    /// What was last shown because someone wanted it. Each wish counts once.
+    revealed: FxHashMap<Id, Arc<str>>,
 }
 
 impl Panels {
@@ -309,8 +356,14 @@ impl Panels {
         sides.filter_map(|side| self.layout(side).active_group()).flat_map(|group| &group.terminals)
     }
 
+    /// The tab of the browser that the user can see.
+    pub fn shown_browser(&self) -> Option<&Id> {
+        self.panel.active_browser().filter(|_| self.is_panel_open)
+    }
+
     fn free_id(&self) -> Id {
-        let known = self.drawer.terminals().chain(self.panel.terminals()).chain(&self.listed).chain(&self.closed);
+        let Listed { last, closed } = &self.terminals;
+        let known = self.drawer.terminals().chain(self.panel.terminals()).chain(last).chain(closed);
         free_id(known.map(|id| &**id))
     }
 
@@ -348,7 +401,36 @@ impl Panels {
     /// more to offer than terminals.
     pub fn close(&mut self, terminal: &Id) {
         self.forget(terminal);
-        self.closed.insert(terminal.clone());
+        self.terminals.closed.insert(terminal.clone());
+    }
+
+    /// Shows a tab of the browser in the panel, which has it from now on.
+    pub fn open_browser(&mut self, tab: &Id) {
+        let page = Page::Browser(tab.clone());
+        if self.panel.tab_of(&page).is_none() {
+            self.panel.tabs.push(Tab::Browser(tab.clone()));
+        }
+        self.panel.active = Some(page);
+        self.is_panel_open = true;
+    }
+
+    pub fn close_browser(&mut self, tab: &Id) {
+        self.browsers.get_or_insert_default().closed.insert(tab.clone());
+        self.forget_browser(tab);
+    }
+
+    fn forget_browser(&mut self, tab: &Id) {
+        let is_shown = self.panel.active_browser() == Some(tab);
+        self.panel.close(&Page::Browser(tab.clone()));
+        let opener = self.openers.remove(tab);
+        if is_shown {
+            // It leads back to where the user came from, or at least to another page.
+            let opener = opener.filter(|opener| self.panel.browsers().any(|tab| tab == opener));
+            let next = opener.or_else(|| self.panel.active_browser().or(self.panel.browsers().next()).cloned());
+            if let Some(next) = next {
+                self.panel.active = Some(Page::Browser(next));
+            }
+        }
     }
 
     fn forget(&mut self, terminal: &str) {
@@ -360,22 +442,44 @@ impl Panels {
     /// Follows the server's list. Terminals from elsewhere go to the drawer. Returns those that are
     /// gone.
     pub fn follow(&mut self, listed: Vec<Id>) -> Vec<Id> {
-        let listed: FxHashSet<Id> = listed.into_iter().collect();
-        let before = mem::replace(&mut self.listed, listed);
-        self.closed.retain(|terminal| self.listed.contains(terminal) || !before.contains(terminal));
-        let is_new = |terminal: &&Id| self.side_of(terminal).is_none() && !self.closed.contains(*terminal);
-        let mut new: Vec<Id> = self.listed.iter().filter(is_new).cloned().collect();
+        let gone = self.terminals.follow(listed.into_iter().collect());
+        let Listed { last, closed } = &self.terminals;
+        let is_new = |terminal: &&Id| self.side_of(terminal).is_none() && !closed.contains(*terminal);
+        let mut new: Vec<Id> = last.iter().filter(is_new).cloned().collect();
         new.sort_by(|one, other| (one.len(), one).cmp(&(other.len(), other)));
         for terminal in new {
-            let active = self.drawer.active.clone();
-            self.drawer.add(terminal);
-            // It does not take the place of what the user looks at.
-            self.drawer.active = active.or(self.drawer.active.take());
+            self.drawer.add_behind(Tab::Terminals(Group { terminals: vec![terminal], split: Split::default() }));
         }
-        // Those that the server never listed have only just been opened.
-        let gone: Vec<Id> = before.into_iter().filter(|terminal| !self.listed.contains(terminal)).collect();
         for terminal in &gone {
             self.forget(terminal);
+        }
+        gone
+    }
+
+    /// Follows the server's list of the browser's tabs. Those that were opened elsewhere get a tab
+    /// here, too, unless only an agent needs them. Returns those that are gone.
+    pub fn follow_browsers(&mut self, tabs: &[browser::Tab]) -> Vec<Id> {
+        let is_first = self.browsers.is_none();
+        let listed = self.browsers.get_or_insert_default();
+        let gone = listed.follow(tabs.iter().map(|tab| tab.id.clone()).collect());
+        let closed = listed.closed.clone();
+        for tab in tabs.iter().filter(|tab| !closed.contains(&tab.id)) {
+            if let Some(opener) = &tab.opener {
+                self.openers.insert(tab.id.clone(), opener.clone());
+            }
+            if !tab.is_hidden() && self.panel.tab_of(&Page::Browser(tab.id.clone())).is_none() {
+                self.panel.add_behind(Tab::Browser(tab.id.clone()));
+            }
+            let Some(wish) = &tab.wants_reveal else { continue };
+            let is_new = self.revealed.insert(tab.id.clone(), wish.id.clone()).as_ref() != Some(&wish.id);
+            // What someone wanted before this app came is over.
+            if is_new && wish.is_forced && !is_first {
+                self.open_browser(&tab.id);
+            }
+        }
+        for tab in &gone {
+            self.forget_browser(tab);
+            self.revealed.remove(tab);
         }
         gone
     }
@@ -471,12 +575,13 @@ mod tests {
         assert_eq!(&*panels.add(Side::Drawer), "term-1");
     }
 
-    /// The files with a tab. Those that are not kept have a question mark.
-    fn files(layout: &Layout) -> Vec<String> {
+    /// The tabs. Files that are not kept have a question mark.
+    fn tabs(layout: &Layout) -> Vec<String> {
         let name = |tab: &Tab| match tab {
             Tab::Terminals(_) => "terminals".to_owned(),
             Tab::Explorer => "explorer".to_owned(),
             Tab::File { path, is_kept } => format!("{path}{}", if *is_kept { "" } else { "?" }),
+            Tab::Browser(tab) => tab.to_string(),
         };
         layout.tabs().iter().map(name).collect()
     }
@@ -490,19 +595,19 @@ mod tests {
         let mut layout = Layout::default();
         layout.open_explorer();
         layout.open_explorer();
-        assert_eq!(files(&layout), ["explorer"]);
+        assert_eq!(tabs(&layout), ["explorer"]);
         layout.open_file(&"a".into(), false);
-        assert_eq!(files(&layout), ["a?"], "the explorer is next to it now");
+        assert_eq!(tabs(&layout), ["a?"], "the explorer is next to it now");
         layout.open_file(&"b".into(), false);
-        assert_eq!(files(&layout), ["b?"]);
+        assert_eq!(tabs(&layout), ["b?"]);
         layout.open_file(&"b".into(), true);
         layout.open_file(&"c".into(), false);
         layout.open_file(&"d".into(), true);
-        assert_eq!(files(&layout), ["b", "c?", "d"]);
+        assert_eq!(tabs(&layout), ["b", "c?", "d"]);
         layout.open_file(&"b".into(), false);
-        assert_eq!((files(&layout), layout.active()), (vec!["b".into(), "c?".into(), "d".into()], Some(&file("b"))));
+        assert_eq!((tabs(&layout), layout.active()), (vec!["b".into(), "c?".into(), "d".into()], Some(&file("b"))));
         layout.open_file(&"e".into(), false);
-        assert_eq!(files(&layout), ["b", "e?", "d"]);
+        assert_eq!(tabs(&layout), ["b", "e?", "d"]);
     }
 
     #[test]
@@ -515,7 +620,7 @@ mod tests {
         layout.step(true);
         assert_eq!(layout.active(), Some(&file("a")), "there is no next terminal");
         layout.close(&terminal);
-        assert_eq!(files(layout), ["terminals", "a"], "terminals end in another way");
+        assert_eq!(tabs(layout), ["terminals", "a"], "terminals end in another way");
         layout.open_file(&"b".into(), true);
         layout.close(&file("a"));
         assert_eq!(layout.active(), Some(&file("b")), "what shows stays");
@@ -529,5 +634,70 @@ mod tests {
         panels.layout_mut(Side::Panel).close(&file("a"));
         assert!(panels.layout(Side::Panel).is_empty() && panels.layout(Side::Panel).active().is_none());
         assert!(panels.is_panel_open);
+    }
+
+    fn page(id: &str, more: &str) -> browser::Tab {
+        let raw = format!(r#"{{"tabId":"{id}","navStatus":{{"_tag":"Idle"}},"runtime":"server"{more}}}"#);
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    fn active(panels: &Panels) -> Option<&str> {
+        panels.panel.active_browser().map(|id| &**id)
+    }
+
+    #[test]
+    fn pages_share_the_panel_with_terminals() {
+        let mut panels = Panels::default();
+        panels.add(Side::Panel);
+        panels.open_browser(&"tab_1".into());
+        assert_eq!(tabs(&panels.panel), ["terminals", "tab_1"]);
+        assert_eq!((panels.shown().count(), panels.shown_browser().map(|id| &**id)), (0, Some("tab_1")));
+        assert!(!panels.panel.can_split(), "only terminals can");
+        assert_eq!(panels.split(Side::Panel, Split::Stacked), None);
+        assert_eq!(&*panels.add(Side::Panel), "term-2");
+        assert!(panels.follow(ids(&["term-1", "term-2"])).is_empty());
+        assert!(panels.panel.browsers().count() == 1, "the list of terminals says nothing about pages");
+        panels.open_browser(&"tab_1".into());
+        assert_eq!(tabs(&panels.panel).len(), 3, "it has its tab already");
+        panels.toggle_panel();
+        assert_eq!(panels.shown_browser(), None);
+    }
+
+    #[test]
+    fn pages_from_elsewhere_only_show_when_someone_wants_it() {
+        let mut panels = Panels::default();
+        let wish = r#","revealRequest":{"id":"1","force":true}"#;
+        panels.follow_browsers(&[page("old", wish), page("agent", r#","reveal":false"#)]);
+        assert_eq!(tabs(&panels.panel), ["old"]);
+        assert!(!panels.is_panel_open, "that wish is from before");
+        panels.follow_browsers(&[page("old", wish), page("new", "")]);
+        assert_eq!((tabs(&panels.panel).len(), active(&panels)), (2, Some("old")));
+        let new = page("new", r#","revealRequest":{"id":"2","force":true}"#);
+        panels.follow_browsers(&[page("old", wish), new.clone()]);
+        assert_eq!((panels.is_panel_open, active(&panels)), (true, Some("new")));
+        panels.toggle_panel();
+        panels.follow_browsers(&[page("old", wish), new]);
+        assert!(!panels.is_panel_open, "each wish counts once");
+        assert_eq!(panels.follow_browsers(&[page("new", "")]), ids(&["old"]));
+    }
+
+    #[test]
+    fn closed_pages_lead_back_to_the_one_that_opened_them() {
+        let mut panels = Panels::default();
+        let listed = [page("a", ""), page("b", ""), page("c", ""), page("d", r#","openerTabId":"a""#)];
+        panels.follow_browsers(&listed);
+        panels.open_browser(&"d".into());
+        panels.add(Side::Panel);
+        panels.open_browser(&"d".into());
+        panels.close_browser(&"d".into());
+        assert_eq!(active(&panels), Some("a"));
+        panels.follow_browsers(&listed);
+        assert!(panels.panel.browsers().all(|tab| &**tab != "d"), "the server does not know yet");
+        panels.open_browser(&"c".into());
+        panels.follow_browsers(&listed[..2]);
+        assert_eq!(active(&panels), Some("a"), "rather than the terminal next to it");
+        panels.close_browser(&"a".into());
+        panels.close_browser(&"b".into());
+        assert_eq!(panels.panel.active(), Some(&Page::Terminal("term-1".into())));
     }
 }
