@@ -6,16 +6,13 @@ use gpui::{
     AnyElement, ClickEvent, Context, Div, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
-use r3code_core::{
-    model::PullRequestState,
-    pull_request::{
-        change::Kind,
-        model::{Action, Detail, Verdict},
-    },
+use r3code_core::pull_request::{
+    change::Kind,
+    model::{Action, Detail, Verdict},
 };
 
 use super::{
-    Popup, PullRequestView,
+    Armed, Popup, PullRequestView,
     fields::Field,
     parts::{self, INSET, Tone},
 };
@@ -152,27 +149,31 @@ impl PullRequestView {
         let is_sending = self.is_changing(|kind| matches!(kind, Kind::Comment(_)));
         let can_send = self.can_submit(&Field::Talk, cx);
         // Closing it can come with a last word.
-        let (action, symbol, word) = match detail.state {
-            PullRequestState::Closed => (Action::Reopen, Icon::PullRequest, "Reopen with comment"),
-            _ => (Action::Close, Icon::PullRequestClosed, "Close with comment"),
-        };
-        let both = detail.can(action).then(|| {
-            let button = parts::button("comment-and-act", Some(symbol), word, Tone::Outline);
-            let act = cx.listener(move |this, _: &ClickEvent, window, cx| {
+        let can_act = can_send && self.running().is_none();
+        let follow = if detail.can(Action::Reopen) {
+            let button = parts::button("reopen", Some(Icon::PullRequest), "Reopen with comment", Tone::Outline);
+            let act = cx.listener(|this, _: &ClickEvent, window, cx| {
                 this.submit(&Field::Talk, window, cx);
-                this.run(action, cx);
+                this.run(Action::Reopen, cx);
             });
-            parts::live(button, can_send && self.running().is_none(), act)
-        });
+            Some(parts::live(button, can_act, act))
+        } else if detail.can(Action::Close) {
+            let word = if self.is_armed(Armed::Close) { "Confirm close?" } else { "Close with comment" };
+            let button = parts::button("close", Some(Icon::PullRequestClosed), word, Tone::Danger);
+            let act = cx.listener(|this, _: &ClickEvent, window, cx| this.press(Armed::Close, window, cx));
+            Some(parts::live(button, can_act, act))
+        } else {
+            None
+        };
         let send = parts::button(
             "comment",
             Some(Icon::Send),
-            if is_sending { "Sending..." } else { "Comment" },
-            Tone::Primary,
+            if is_sending { "Posting..." } else { "Comment" },
+            Tone::Outline,
         );
         let send =
             parts::live(send, can_send, cx.listener(|this, _, window, cx| this.submit(&Field::Talk, window, cx)));
-        div().flex().justify_end().gap(px(8.)).children(both).child(send)
+        div().flex().justify_end().gap(px(8.)).children(follow).child(send)
     }
 
     fn review_buttons(&self, cx: &mut Context<Self>) -> Div {
@@ -189,12 +190,11 @@ impl PullRequestView {
             .border_1()
             .border_color(theme().button_edge)
             .bg(theme().button)
-            .cursor_pointer()
             .hover(|style| style.bg(theme().button_hover))
             .child(icon(symbol, 12., theme().muted))
             .child(SharedString::from(word))
-            .child(icon(Icon::ChevronDown, 12., theme().muted))
-            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| this.open_verdicts(event.position(), cx)));
+            .child(icon(Icon::ChevronDown, 12., theme().muted));
+        let verdict = parts::opener(verdict, cx.listener(|this, at, _, cx| this.open_verdicts(*at, cx)));
         let is_sending = self.is_changing(|kind| matches!(kind, Kind::Review { .. }));
         let word = if is_sending { "Submitting..." } else { "Submit review" };
         let send = parts::live(

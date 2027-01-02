@@ -1,13 +1,13 @@
 //! What the user does to a pull request, and the requests that do it.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use serde_json::{Value, json};
 
 use super::{
     Reference,
     diff::Line,
-    model::{Action, CommentKind, MergeMethod, Reacted, Side, UpdateMethod, Verdict},
+    model::{Action, CommentKind, MergeMethod, Reacted, ReviewerKind, Side, UpdateMethod, Verdict},
     payload,
 };
 
@@ -59,7 +59,28 @@ pub enum Kind {
         path: Arc<str>,
         is_viewed: bool,
     },
+    /// Asks people for a review, or takes that back.
+    Reviewers {
+        people: Vec<Asked>,
+        is_requested: bool,
+    },
+    /// Puts labels on, or takes them off.
+    Labels {
+        names: Vec<Arc<str>>,
+        is_applied: bool,
+    },
 }
+
+/// Someone who is asked for a review.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Asked {
+    pub id: Arc<str>,
+    pub kind: ReviewerKind,
+    pub login: Arc<str>,
+}
+
+/// The most labels or people that one request may change.
+pub const MOST_AT_ONCE: usize = 25;
 
 /// A comment about a line, which waits for the review it belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -136,11 +157,19 @@ impl Kind {
             Self::Viewed { path, is_viewed } => {
                 ("pullRequests.setFilesViewed", json!({ "files": [{ "path": path, "viewed": is_viewed }] }))
             }
+            Self::Reviewers { people, is_requested } => {
+                let people: Vec<Value> =
+                    people.iter().map(|person| json!({ "id": person.id, "kind": person.kind })).collect();
+                ("pullRequests.requestReviewers", json!({ "reviewers": people, "requested": is_requested }))
+            }
+            Self::Labels { names, is_applied } => {
+                ("pullRequests.setLabels", json!({ "labels": names, "applied": is_applied }))
+            }
         }
     }
 
     /// What to say when the host did not take it, and what may help.
-    pub fn failure(&self) -> (&'static str, &'static str) {
+    pub fn failure(&self) -> (Cow<'static, str>, &'static str) {
         const AGAIN: &str = "Check your connection and your access to the repository, then try again.";
         let title = match self {
             Self::Run { action, .. } => match action {
@@ -167,6 +196,24 @@ impl Kind {
             Self::React { .. } => "Could not change the reaction",
             Self::Review { .. } => "Could not submit the review",
             Self::Viewed { .. } => "Could not change whether the file is viewed",
+            Self::Reviewers { people, is_requested } => {
+                let who = listed(people.iter().map(|person| &person.login));
+                let title = if *is_requested {
+                    format!("Could not ask {who} for a review")
+                } else {
+                    format!("Could not take back the review request to {who}")
+                };
+                return (title.into(), AGAIN);
+            }
+            Self::Labels { names, is_applied } => {
+                let which = listed(names);
+                let title = if *is_applied {
+                    format!("Could not put {which} on")
+                } else {
+                    format!("Could not take {which} off")
+                };
+                return (title.into(), AGAIN);
+            }
         };
         let hint = match self {
             Self::Run { action: Action::Merge, .. } => {
@@ -174,7 +221,12 @@ impl Kind {
             }
             _ => AGAIN,
         };
-        (title, hint)
+        (title.into(), hint)
+    }
+
+    /// Whether it changes who is asked or which labels there are.
+    pub fn is_choice(&self) -> bool {
+        matches!(self, Self::Reviewers { .. } | Self::Labels { .. })
     }
 
     /// Whether the conversation is different afterwards, rather than the pull request itself.
@@ -183,6 +235,16 @@ impl Kind {
             self,
             Self::Comment(_) | Self::Rewrite { .. } | Self::Reply { .. } | Self::Resolve { .. } | Self::React { .. }
         )
+    }
+}
+
+/// "a", "a and b" or "a, b and c".
+fn listed<'a>(names: impl IntoIterator<Item = &'a Arc<str>>) -> String {
+    let names: Vec<&str> = names.into_iter().map(|name| &**name).collect();
+    match &names[..] {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -248,6 +310,13 @@ mod tests {
         assert_eq!(request(react), ("pullRequests.setReaction", json!({ "content": "heart", "reacted": true })));
         let viewed = Kind::Viewed { path: "a".into(), is_viewed: true };
         assert_eq!(request(viewed).1, json!({ "files": [{ "path": "a", "viewed": true }] }));
+        let asked = Asked { id: "7".into(), kind: ReviewerKind::User, login: "grace".into() };
+        let ask = Kind::Reviewers { people: vec![asked], is_requested: true };
+        assert_eq!(ask.failure().0, "Could not ask grace for a review");
+        assert_eq!(request(ask).1, json!({ "reviewers": [{ "id": "7", "kind": "user" }], "requested": true }));
+        let label = Kind::Labels { names: vec!["bug".into(), "ui".into()], is_applied: false };
+        assert_eq!(label.failure().0, "Could not take bug and ui off");
+        assert_eq!(request(label), ("pullRequests.setLabels", json!({ "labels": ["bug", "ui"], "applied": false })));
         assert_eq!(request(Kind::Description("".into())).1, json!({ "body": "" }), "an empty one is a change, too");
     }
 }

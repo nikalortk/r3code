@@ -50,7 +50,12 @@ wire_enum!(
     /// Whether the user read a file, and whether it changed since.
     Viewed { No = "unviewed", Yes = "viewed", Outdated = "dismissed" }
 );
-written!(Action, MergeMethod, UpdateMethod, Verdict, CommentKind, Side, Reacted);
+wire_enum!(
+    /// What all reviews together mean for the pull request.
+    Decision { Approved = "approved", ChangesRequested = "changes-requested", Required = "review-required" }
+);
+wire_enum!(ReviewerKind { User = "user", Team = "team" });
+written!(Action, ReviewerKind, MergeMethod, UpdateMethod, Verdict, CommentKind, Side, Reacted);
 
 impl Reacted {
     /// In the order the hosts offer them.
@@ -105,6 +110,11 @@ fn known<'de, D: Deserializer<'de>, T: Default + PartialEq + Deserialize<'de>>(
 #[serde(rename_all = "camelCase")]
 pub struct Actor {
     pub login: Arc<str>,
+    #[serde(default)]
+    pub name: Option<Arc<str>>,
+    /// Where their picture is.
+    #[serde(default)]
+    pub avatar_url: Option<Arc<str>>,
     #[serde(default, deserialize_with = "nullable")]
     pub is_bot: bool,
 }
@@ -122,6 +132,84 @@ pub struct Label {
     /// Six hexadecimal digits.
     #[serde(default, deserialize_with = "nullable")]
     pub color: Arc<str>,
+    #[serde(default)]
+    pub description: Option<Arc<str>>,
+}
+
+/// Someone who can be asked for a review.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewerCandidate {
+    #[serde(flatten)]
+    pub actor: Actor,
+    pub id: Arc<str>,
+    #[serde(default)]
+    pub kind: ReviewerKind,
+    #[serde(default, deserialize_with = "nullable")]
+    pub is_requested: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabelCandidate {
+    #[serde(flatten)]
+    pub label: Label,
+    #[serde(default, deserialize_with = "nullable")]
+    pub is_applied: bool,
+}
+
+/// What the user can choose from, which may not be all that the host has.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Candidates<T> {
+    pub candidates: Vec<T>,
+    #[serde(default, rename = "truncated", deserialize_with = "nullable")]
+    pub is_truncated: bool,
+}
+
+/// Something that was made for a pull request, such as a report.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Artifact {
+    pub number: u64,
+    #[serde(default, deserialize_with = "nullable")]
+    pub name: Arc<str>,
+    #[serde(default)]
+    pub author: Option<Arc<str>>,
+    #[serde(default)]
+    pub commit_sha: Option<Arc<str>>,
+    #[serde(default)]
+    pub markdown: Option<Arc<str>>,
+    /// Only there for those that are a web page.
+    #[serde(default)]
+    pub html_updated_at: Option<Arc<str>>,
+}
+
+/// A page of them, and the one web page that was asked for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Artifacts {
+    pub items: Vec<Artifact>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub has_next_page: bool,
+    #[serde(default)]
+    pub html: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Lines {
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+/// The changed lines by what their files are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct Breakdown {
+    pub code: Lines,
+    pub tests: Lines,
+    pub mocks: Lines,
+    pub generated: Lines,
+    #[serde(default)]
+    pub docs: Lines,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -175,6 +263,23 @@ pub struct Capabilities {
     pub review: ReviewCapabilities,
     #[serde(default, deserialize_with = "nullable")]
     pub edit: EditCapabilities,
+    #[serde(default, deserialize_with = "nullable")]
+    pub reviewers: ReviewerCapabilities,
+    #[serde(default, deserialize_with = "nullable")]
+    pub labels: bool,
+    #[serde(default, deserialize_with = "nullable")]
+    pub artifacts: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewerCapabilities {
+    #[serde(default, deserialize_with = "nullable")]
+    pub request: bool,
+    #[serde(default, deserialize_with = "nullable")]
+    pub list_candidates: bool,
+    #[serde(default, deserialize_with = "nullable")]
+    pub search_candidates: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -215,6 +320,10 @@ pub struct Permissions {
     pub update_methods: Vec<UpdateMethod>,
     #[serde(default)]
     pub edit_change_request: Option<bool>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub request_reviewers: bool,
+    #[serde(default)]
+    pub labels: Option<bool>,
 }
 
 /// The ways to merge that the repository allows.
@@ -306,6 +415,8 @@ pub struct Detail {
     pub auto_merge_enabled: Option<bool>,
     #[serde(default)]
     pub workflow_approvals_required: Option<u64>,
+    #[serde(default)]
+    pub review_decision: Decision,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -407,6 +518,9 @@ pub struct Activity {
     pub current_approvers: Option<Vec<Actor>>,
     #[serde(default, deserialize_with = "nullable")]
     pub comments: Vec<Comment>,
+    /// How many the host has, the replies in conversations included.
+    #[serde(default)]
+    pub comment_count: Option<u64>,
     /// Whether the host has more comments than these.
     #[serde(default, deserialize_with = "nullable")]
     pub comments_truncated: bool,

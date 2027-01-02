@@ -2,15 +2,21 @@
 //! about it, and what it changes.
 
 mod actions;
+mod artifacts;
 mod code;
+mod code_tools;
 mod composer;
 mod fields;
 mod header;
 mod parts;
+mod people;
+mod picker;
+mod scrollbar;
 mod sheet;
 mod summary;
 mod talk;
 mod timeline;
+mod tips;
 
 use std::{
     cell::Cell,
@@ -33,16 +39,24 @@ use r3code_core::{
         Content, Part, Reference, Target,
         change::{Change, Kind},
         conversation::{self, Item, Outcome},
-        model::{Action, Activity, CheckStatus, Detail, Verdict},
+        model::{Action, Activity, Breakdown, CheckStatus, Detail, Verdict},
         review::Review,
         status::readable_failure,
     },
     shell::Shell,
     sidebar::shown_pull_request,
+    time::Clock,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use self::{code::Code, fields::Field, summary::SummaryRow, timeline::TimelineRow};
+use self::{
+    artifacts::Artifacts,
+    code::Code,
+    fields::Field,
+    picker::{Choosing, Picker},
+    summary::SummaryRow,
+    timeline::TimelineRow,
+};
 use crate::{
     assets::Icon,
     editor::Editor,
@@ -50,6 +64,7 @@ use crate::{
     menu,
     theme::{Fonts, theme},
     thread::Layouts,
+    viewer::Gallery,
 };
 
 /// How often to look whether something has to be read again.
@@ -68,11 +83,13 @@ const MOST_DOCUMENTS: usize = 1024;
 /// What the page can't do by itself.
 pub enum Wish {
     Menu {
-        at: Point<Pixels>,
+        at: menu::Anchor,
         groups: Vec<Vec<menu::Item>>,
     },
     /// Hands something over to the thread's agent.
     Prompt(String),
+    /// Shows pictures over everything.
+    Gallery(Gallery),
     Prefer(PullRequestPreferences),
     /// Asks before something happens that is hard to undo.
     Confirm {
@@ -87,6 +104,7 @@ enum Tab {
     Summary,
     Timeline,
     Code,
+    Artifacts,
 }
 
 /// What lies over the page.
@@ -95,6 +113,8 @@ enum Popup {
     Checks,
     Composer,
     Commits,
+    /// The people or the labels to choose from.
+    Picker(Choosing),
     /// The reactions to choose from, for a comment or the pull request itself.
     Reactions {
         subject: Option<Arc<str>>,
@@ -108,6 +128,9 @@ enum Armed {
     Merge,
     AutoMerge,
     Approve,
+    Workflows,
+    /// Closes it, with a comment.
+    Close,
 }
 
 /// A row of a list. Lists keep the height of rows that stay the same.
@@ -170,8 +193,15 @@ pub struct PullRequestView {
     folder: Option<Arc<str>>,
     focus: FocusHandle,
     width: f32,
+    /// How many of the screen's pixels are one of the page's.
+    scale: f32,
+    clock: Clock,
     /// Where the header ends. Popups hang from there.
     header_height: Rc<Cell<f32>>,
+    /// How tall the part of the header is that only shows at the top of the page.
+    fold: Rc<Cell<f32>>,
+    /// The tabs that are scrolled far enough to do without it.
+    condensed: FxHashSet<Tab>,
     tab: Tab,
     preferences: PullRequestPreferences,
 
@@ -195,7 +225,17 @@ pub struct PullRequestView {
     copied: Option<(SharedString, Task<()>)>,
     problem: Option<Problem>,
     popup: Option<Popup>,
+    shows_all_checks: bool,
+    picker: Option<Picker>,
+    /// Changes that wait until the host took the one before them.
+    queue: Vec<Kind>,
+    breakdown: Option<Breakdown>,
+    /// The commit that the breakdown is about.
+    breakdown_of: Option<Option<Arc<str>>>,
+    artifacts: Artifacts,
     fields: FxHashMap<Field, Entity<Editor>>,
+    /// Fields whose text shows as it will look.
+    previewed: FxHashSet<Field>,
     /// What the user writes for the host to see only once they submit it.
     review: Review,
     verdict: Verdict,
@@ -246,7 +286,11 @@ impl PullRequestView {
             folder,
             focus: cx.focus_handle(),
             width: 0.,
+            scale: 1.,
+            clock: Clock::system(),
             header_height: Rc::default(),
+            fold: Rc::default(),
+            condensed: FxHashSet::default(),
             tab: Tab::Summary,
             preferences,
             detail: None,
@@ -265,7 +309,14 @@ impl PullRequestView {
             copied: None,
             problem: None,
             popup: None,
+            shows_all_checks: false,
+            picker: None,
+            queue: Vec::new(),
+            breakdown: None,
+            breakdown_of: None,
+            artifacts: Artifacts::default(),
             fields: FxHashMap::default(),
+            previewed: FxHashSet::default(),
             review: Review::default(),
             verdict: Verdict::Comment,
             is_reviewing: false,
@@ -274,7 +325,7 @@ impl PullRequestView {
             more_items: 0,
             summary: Rows::new(),
             timeline: Rows::new(),
-            code: Code::new(),
+            code: Code::new(preferences.splits_changes),
             documents: FxHashMap::default(),
             layouts: Layouts::default(),
             awaits_images: false,
@@ -392,10 +443,14 @@ impl PullRequestView {
 
     pub fn set_preferences(&mut self, preferences: PullRequestPreferences, cx: &mut Context<Self>) {
         if self.preferences != preferences {
+            let is_arranged = self.preferences.splits_changes == preferences.splits_changes;
+            let file = self.file_at_top().filter(|_| !is_arranged);
             self.preferences = preferences;
+            self.code.split(preferences.splits_changes);
             self.code.forget_lines();
             self.code.rows.list.remeasure();
             self.rebuild(cx);
+            self.scroll_to_file(file.as_ref());
         }
     }
 
@@ -465,6 +520,10 @@ impl PullRequestView {
                     self.set_activity(activity.into());
                 }
             }
+            Content::Reviewers { query, list } => self.set_reviewers(query.as_ref(), &list),
+            Content::Labels(list) => self.set_labels(&list),
+            Content::Artifacts { page, html, list } => self.set_artifacts(page, html, list),
+            Content::Breakdown(breakdown) => self.breakdown = breakdown,
             Content::Viewed(files) => {
                 self.settle(|kind| matches!(kind, Kind::Viewed { .. }));
                 self.code.set_viewed(&files);
@@ -492,8 +551,21 @@ impl PullRequestView {
                 self.code.awaited_replies.remove(thread);
                 self.problem = Some(Problem { title: "Could not load more replies".into(), reason });
             }
-            // Not every host knows who has read what.
-            Part::Detail | Part::Activity | Part::Checks | Part::Viewed => {}
+            Part::Reviewers { query } => self.could_not_list(query.as_ref(), reason),
+            Part::Labels => self.could_not_list(None, reason),
+            Part::Artifacts { html: None, .. } => self.could_not_read_artifacts(reason),
+            // Not every host knows who has read what, or which lines are tests.
+            Part::Detail | Part::Activity | Part::Checks | Part::Viewed | Part::Breakdown | Part::Artifacts { .. } => {}
+        }
+    }
+
+    /// Asks which of the changed lines are code, tests and so on, unless that is known.
+    fn ask_for_breakdown(&mut self) {
+        let Some(detail) = &self.detail else { return };
+        if self.breakdown_of.as_ref() != Some(&detail.head_sha) {
+            self.breakdown_of = Some(detail.head_sha.clone());
+            self.breakdown = None;
+            self.load(Part::Breakdown);
         }
     }
 
@@ -548,12 +620,16 @@ impl PullRequestView {
             Err(reason) => {
                 self.pending.retain(|pending| !Arc::ptr_eq(&pending.change, change));
                 let (title, hint) = change.kind.failure();
-                self.problem = Some(Problem { title: title.into(), reason: readable_failure(&reason, hint).into() });
+                self.problem =
+                    Some(Problem { title: title.into_owned().into(), reason: readable_failure(&reason, hint).into() });
                 // Most often, there is something new that the user has to see first.
                 if matches!(change.kind, Kind::Run { .. } | Kind::Review { .. }) {
                     self.load_detail();
                 }
             }
+        }
+        if change.kind.is_choice() {
+            self.send_next(cx);
         }
         self.rebuild(cx);
     }
@@ -575,14 +651,20 @@ impl PullRequestView {
     }
 
     fn rebuild_code(&mut self, cx: &mut Context<Self>) {
+        self.keep_talks_shown();
+        self.keep_code_surroundings();
         let rows = self.code_rows();
         self.code.rows.set(rows);
+        self.go_to_goal();
         cx.notify();
     }
 
     fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
         self.popup = None;
+        if tab == Tab::Artifacts {
+            self.show_artifacts();
+        }
         if tab == Tab::Code && self.code.is_unasked() {
             self.load_diff(cx);
         }
@@ -606,6 +688,7 @@ impl PullRequestView {
     fn close_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.popup.take().is_some() {
             window.focus(&self.focus, cx);
+            self.finish_picking(cx);
             cx.notify();
         }
     }
@@ -616,6 +699,9 @@ impl PullRequestView {
         if key == "enter" && self.is_writing(&Field::Title, window, cx) {
             cx.stop_propagation();
             return self.submit(&Field::Title, window, cx);
+        }
+        if matches!(self.popup, Some(Popup::Picker(_))) && self.picker_key(event, cx) {
+            return cx.stop_propagation();
         }
         if key != "escape" {
             return;
@@ -630,17 +716,6 @@ impl PullRequestView {
         cx.stop_propagation();
     }
 
-    /// How far the list of the tab has moved up. The header only shows the title then.
-    fn is_scrolled(&self) -> bool {
-        let list = match self.tab {
-            Tab::Summary => &self.summary.list,
-            Tab::Timeline => &self.timeline.list,
-            Tab::Code => &self.code.rows.list,
-        };
-        let top = list.logical_scroll_top();
-        top.item_ix > 0 || top.offset_in_item > px(8.)
-    }
-
     /// Remembers how tall the header is.
     fn measured(&self, header: gpui::Div) -> gpui::Div {
         let height = self.header_height.clone();
@@ -648,7 +723,7 @@ impl PullRequestView {
         header.relative().child(measure.absolute().inset_0())
     }
 
-    fn page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn page(&mut self, detail: &Arc<Detail>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.tab {
             Tab::Summary => {
                 list(self.summary.list.clone(), cx.processor(Self::summary_row)).size_full().into_any_element()
@@ -657,7 +732,19 @@ impl PullRequestView {
                 list(self.timeline.list.clone(), cx.processor(Self::timeline_row)).size_full().into_any_element()
             }
             Tab::Code => self.code_page(window, cx),
+            Tab::Artifacts => self.artifacts_page(detail, window, cx),
         }
+    }
+
+    /// Shows how far the page has scrolled. The changes have their own, below their toolbar.
+    fn scrollbar(&self) -> Option<AnyElement> {
+        let usual = |_| 120.;
+        let list = match self.tab {
+            Tab::Summary => &self.summary.list,
+            Tab::Timeline => &self.timeline.list,
+            Tab::Code | Tab::Artifacts => return None,
+        };
+        Some(scrollbar::scrollbar(list.clone(), scrollbar::heights(list, usual)).into_any_element())
     }
 }
 
@@ -684,21 +771,24 @@ impl Render for PullRequestView {
             .text_size(px(12.))
             .line_height(px(16.))
             .font_family(Fonts::get(cx).text.clone());
+        self.scale = window.scale_factor();
         let Some(detail) = self.detail.clone() else {
             return frame.child(match self.detail_error.clone() {
                 Some(reason) => self.unavailable(&reason, cx).into_any_element(),
                 None => parts::skeleton(self.width).into_any_element(),
             });
         };
+        self.fold_header();
         let header = self.header(&detail, window, cx);
         let problem = self.problem(cx);
-        let page = self.page(window, cx);
+        let page = self.page(&detail, window, cx);
+        let scrollbar = self.scrollbar();
         let composer = self.composer_button(&detail, cx);
         let popup = self.popup(&detail, window, cx);
         frame
             .child(self.measured(header))
             .children(problem)
-            .child(div().relative().flex_1().min_h_0().child(page).children(composer))
+            .child(div().relative().flex_1().min_h_0().child(page).children(scrollbar).children(composer))
             .when_some(popup, |frame, popup| frame.child(popup))
     }
 }

@@ -3,17 +3,18 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Svg, Window, div, prelude::FluentBuilder, px,
 };
 use r3code_core::pull_request::{
-    conversation::{self, Conversation, Event, Judged},
-    model::{Comment, Commit, short},
+    conversation::{self, Conversation, Event, Judged, is_outdated},
+    model::{Actor, Comment, CommentKind, Commit, short},
 };
 
 use super::{
     PullRequestView, Row, Tab, header,
     parts::{self, INSET},
+    people::different,
     talk::judged_look,
 };
 use crate::{
@@ -26,14 +27,21 @@ use crate::{
 const WIDEST: f32 = 768.;
 /// Of the column with the marks.
 const MARKS: f32 = 32.;
-const INDENT: f32 = MARKS + 12.;
+const INDENT: f32 = MARKS + 16.;
 const MARK: f32 = 28.;
 /// Between two events.
 const GAP: f32 = 20.;
+/// Where the line that connects the events stands, and how far it stays away from both ends.
+const LINE: f32 = 15.;
+const LINE_START: f32 = 24.;
+/// Inside of a comment, which has no frame here.
+const PADDING: f32 = 8.;
+/// Between a comment and the replies below it, with the line there.
+const REPLY: f32 = 8. + 1. + 12.;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TimelineRow {
-    Event { event: Event, is_open: bool, is_last: bool },
+    Event { event: Event, is_open: bool },
     Note(SharedString),
     Failed(SharedString),
 }
@@ -58,25 +66,6 @@ fn opens(event: &Event) -> bool {
     }
 }
 
-/// "mona, hubot and 2 others".
-fn authors(comments: &[Arc<Comment>]) -> String {
-    let mut names: Vec<SharedString> = Vec::new();
-    for comment in comments {
-        let name = parts::login(comment.author.as_ref());
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    match &names[..] {
-        [] => String::new(),
-        [one] => one.to_string(),
-        [one, other] => format!("{one} and {other}"),
-        [one, other, rest @ ..] => {
-            format!("{one}, {other} and {}", parts::counted(rest.len(), "other"))
-        }
-    }
-}
-
 impl PullRequestView {
     pub(super) fn timeline_rows(&self) -> Vec<TimelineRow> {
         let Some(detail) = &self.detail else { return Vec::new() };
@@ -90,10 +79,9 @@ impl PullRequestView {
         if events.is_empty() {
             return vec![TimelineRow::Note("No activity yet.".into())];
         }
-        let last = events.len() - 1;
-        let rows = events.into_iter().enumerate().map(|(index, event)| {
+        let rows = events.into_iter().map(|event| {
             let is_open = self.is_toggled(Tab::Timeline, &event.id()) != opens(&event);
-            TimelineRow::Event { event, is_open, is_last: index == last }
+            TimelineRow::Event { event, is_open }
         });
         rows.collect()
     }
@@ -103,42 +91,45 @@ impl PullRequestView {
         let Some(row) = rows.get(index) else { return div().into_any_element() };
         let whole = (self.width - 2. * INSET).min(WIDEST);
         let width = whole - INDENT;
+        let is_last = index + 1 == rows.len();
         let content = match row {
-            TimelineRow::Note(text) => parts::muted(text.clone()),
+            TimelineRow::Note(text) => nothing(text.clone()),
             TimelineRow::Failed(reason) => self.no_activity(reason, cx),
-            TimelineRow::Event { event, is_open, is_last } => {
-                let (mark, content) = self.event(event, *is_open, width, window, cx);
+            TimelineRow::Event { event, is_open } => {
                 let line = div()
                     .absolute()
-                    .left(px(MARKS / 2. - 1.))
-                    .top_0()
+                    .left(px(LINE))
                     .w(px(1.))
-                    .map(|line| if *is_last { line.h(px(MARK / 2.)) } else { line.bottom_0() })
-                    .when(index == 0, |line| line.top(px(MARK / 2.)))
-                    .bg(fade(theme().border, 0.7));
+                    .top(px(if index == 0 { LINE_START - GAP } else { 0. }))
+                    .bottom(px(if is_last { GAP } else { 0. }))
+                    .bg(fade(theme().border, 0.45));
+                let (mark, top, content) = self.event(event, *is_open, width, window, cx);
                 // The line goes on behind marks, which cover it.
                 let mark = div()
                     .absolute()
                     .left_0()
-                    .top_0()
-                    .w(px(MARKS))
+                    .top(px(top - MARKS / 2.))
                     .flex()
+                    .items_center()
                     .justify_center()
-                    .child(div().rounded(px(theme().circle(MARK))).bg(theme().background).child(mark));
-                let content = div().pl(px(INDENT)).pb(px(GAP)).min_h(px(MARK + GAP)).child(content);
+                    .size(px(MARKS))
+                    .bg(theme().background)
+                    .child(mark);
+                let content = div().w_full().min_w_0().pl(px(INDENT)).pb(px(GAP)).child(content);
                 div().relative().child(line).child(mark).child(content)
             }
         };
-        let is_last = index + 1 == rows.len();
         div()
             .px(px(INSET))
-            .when(index == 0, |row| row.pt(px(INSET)))
-            .when(is_last, |row| row.pb(px(40.)))
+            .flex()
+            .justify_center()
+            .when(index == 0, |row| row.pt(px(GAP)))
+            .when(is_last, |row| row.pb(px(56.)))
             .child(div().w(px(whole)).child(content))
             .into_any_element()
     }
 
-    /// The mark of an event, and what it says.
+    /// The mark of an event, where the middle of that is, and what the event says.
     fn event(
         &mut self,
         event: &Event,
@@ -146,71 +137,70 @@ impl PullRequestView {
         width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Div, Div) {
+    ) -> (Div, f32, AnyElement) {
         match event {
-            Event::Opened { .. } | Event::Merged(_) | Event::Closed(_) => self.turn(event),
-            Event::Commit(commit) => (parts::avatar(commit.authors.first(), MARK), self.commit(commit, cx)),
-            Event::Review(comment, judged) => self.verdict(comment, *judged, width, window, cx),
+            Event::Opened { .. } | Event::Merged(_) | Event::Closed(_) => turn(event),
+            Event::Commit(commit) => {
+                let mark = self.face(commit.authors.first(), Icon::GitCommit, false, cx);
+                (mark, 21., self.commit(commit, cx).into_any_element())
+            }
+            Event::Review(comment, judged) => {
+                let mark = self.face(comment.author.as_ref(), Icon::CircleCheck, false, cx);
+                (mark, 24., self.verdict(comment, *judged, width, window, cx).into_any_element())
+            }
             Event::Thread(conversation) => {
-                let content = self.talk(conversation, is_open, width, window, cx);
-                (mark(Icon::FileCode, theme().muted), content)
+                let mark = self.face(conversation.root.author.as_ref(), Icon::MessageSquare, !is_open, cx);
+                (mark, 16., self.talk(conversation, is_open, width, window, cx).into_any_element())
             }
             Event::Comments(comments) => {
-                let content = self.comments(event, comments, is_open, width, window, cx);
-                (mark(Icon::MessageSquare, theme().muted), content)
+                let author = comments.iter().find_map(|comment| comment.author.as_ref());
+                let mark = self.face(author, Icon::MessageSquare, !is_open, cx);
+                (mark, 24., self.comments(event, comments, is_open, width, window, cx).into_any_element())
             }
         }
     }
 
-    /// It was opened, merged or closed.
-    fn turn(&self, event: &Event) -> (Div, Div) {
-        let (symbol, color) = match event {
-            Event::Merged(_) => (Icon::GitMerge, theme().pull_request_merged),
-            Event::Closed(_) => (Icon::PullRequestClosed, theme().pull_request_closed),
-            _ => (Icon::PullRequest, theme().pull_request_open),
-        };
-        let by = if let Event::Opened { by: Some(by), .. } = event { Some(parts::login(Some(by))) } else { None };
-        let content = heading()
-            .child(strong(header::event_name(event)))
-            .children(by.map(|by| parts::muted(format!("by {by}")).flex_none()))
-            .child(time(event.at()));
-        (mark(symbol, color), content)
+    /// Who did it, as the mark of an event.
+    fn face(&self, actor: Option<&Actor>, other: Icon, is_quiet: bool, cx: &mut Context<Self>) -> Div {
+        match actor {
+            Some(actor) => self.avatar(Some(actor), MARK, is_quiet, cx),
+            None => mark(other),
+        }
     }
 
     /// A commit. A click shows what it changed.
-    fn commit(&self, commit: &Commit, cx: &mut Context<Self>) -> Div {
+    fn commit(&self, commit: &Commit, cx: &mut Context<Self>) -> Stateful<Div> {
         let fonts = Fonts::get(cx).clone();
         let oid = commit.oid.clone();
+        let group = SharedString::from(format!("commit-{oid}"));
         let size = commit.additions.zip(commit.deletions);
+        let name = match &*commit.message_headline {
+            "" => "Untitled commit".into(),
+            headline => SharedString::new(headline),
+        };
+        let name = ui::cut_off(name)
+            .font_weight(FontWeight::SEMIBOLD)
+            .group_hover(group.clone(), |style| style.text_color(theme().primary));
         let below = div()
             .flex()
-            .gap(px(4.))
+            .gap(px(8.))
+            .mt(px(4.))
             .text_size(px(10.))
             .line_height(px(14.))
             .text_color(theme().muted)
             .child(div().font_family(fonts.code.clone()).child(SharedString::new(short(&commit.oid))))
-            .child("·")
             .child(parts::ago(commit.committed_date));
-        let row = div()
-            .id(SharedString::from(format!("commit-{}", commit.oid)))
+        div()
+            .id(group.clone())
+            .group(group)
             .flex()
             .items_center()
-            .gap(px(8.))
-            .mx(px(-8.))
-            .px(px(8.))
-            .rounded(px(theme().round(6.)))
+            .gap(px(10.))
+            .py(px(6.))
             .cursor_pointer()
-            .hover(|style| style.bg(fade(theme().accent, 0.6)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(ui::cut_off(ui::shared(&commit.message_headline)).font_weight(FontWeight::SEMIBOLD))
-                    .child(below),
-            )
-            .children(size.map(|(additions, deletions)| parts::lines(additions, deletions, 11., &fonts)))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_commit(Some(oid.clone()), cx)));
-        div().child(row)
+            .child(div().flex_1().min_w_0().child(name).child(below))
+            .children(size.map(|(additions, deletions)| parts::lines(additions, deletions, 10., &fonts)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_commit(Some(oid.clone()), cx)))
     }
 
     /// A review that approved it or asked for changes.
@@ -221,26 +211,122 @@ impl PullRequestView {
         width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (Div, Div) {
-        let (_, color, symbol) = judged_look(judged).unwrap_or(("", theme().muted, Icon::MessageSquare));
-        // Someone may have changed their mind since.
-        let is_current = self
-            .outcomes
-            .iter()
-            .any(|outcome| outcome.actor == comment.author && !outcome.is_outdated && outcome.verdict.is_some());
-        let color = if is_current { color } else { theme().muted };
-        let sentence = judged.sentence().unwrap_or_default();
-        let head = heading()
-            .child(strong(parts::login(comment.author.as_ref())))
-            .child(div().flex_none().text_color(color).child(sentence))
-            .child(time(comment.created_at));
-        let text = self.comment_text(comment, width, window, cx);
-        let tools = text.is_some().then(|| self.comment_tools(comment, None, cx));
-        let content = div()
+    ) -> Div {
+        let (_, color, _) = judged_look(judged).unwrap_or(("", theme().muted, Icon::MessageSquare));
+        let is_historical = judged == Judged::Approved && comment.approval_confirmed == Some(false);
+        let is_outdated = self.activity.as_ref().is_some_and(|activity| is_outdated(comment, activity));
+        let sentence = if is_historical { "previously approved" } else { judged.sentence().unwrap_or_default() };
+        let outcome = div()
+            .id(SharedString::from(format!("outcome-{}", comment.id)))
+            .flex_none()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if is_outdated { fade(theme().muted, 0.7) } else { color })
+            .child(sentence);
+        let outcome = match judged {
+            Judged::Approved if is_outdated => ui::tipped(outcome, "Approved earlier changes"),
+            Judged::ChangesRequested if is_outdated => {
+                ui::tipped(outcome, "Requested changes before the latest commits")
+            }
+            _ => outcome,
+        };
+        let who = div().flex().min_w_0().items_center().gap(px(6.)).child(name(comment.author.as_ref())).child(outcome);
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .py(px(6.))
+            .child(div().flex_1().min_w_0().child(who).child(self.when(comment, true, cx).mt(px(2.))))
+            .children(self.chat_button(comment, None, true, cx))
+            .children(self.reaction_bar(Some(&comment.id), cx))
+            .children(self.open_button(comment));
+        let text = self.whole_text(comment, width, window, cx);
+        div().child(head).children(text.map(|text| div().mt(px(12.)).child(text)))
+    }
+
+    /// When it was written, and about which file.
+    fn when(&self, comment: &Comment, has_path: bool, cx: &mut Context<Self>) -> Div {
+        let path = comment.path.as_ref().filter(|_| has_path).map(|path| {
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(4.))
+                .child(icon(Icon::FileCode, 12., theme().muted).flex_none())
+                .child(ui::cut_off(ui::shared(path)))
+        });
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(theme().muted)
+            .child(self.time(comment, 11., cx))
+            .children(path)
+    }
+
+    fn open_button(&self, comment: &Comment) -> Option<Stateful<Div>> {
+        let url = comment.url.clone()?;
+        let id = SharedString::from(format!("open-{}", comment.id));
+        let button = ui::icon_button(id, Icon::ExternalLink, 24., 12., theme().muted)
+            .mr(px(-4.))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| cx.open_url(&url));
+        Some(ui::tipped(button, "Open activity on host"))
+    }
+
+    /// A comment without a frame: who wrote it, what can be done with it, and what it says.
+    fn said(
+        &mut self,
+        comment: &Comment,
+        conversation: Option<&Arc<Conversation>>,
+        is_reply: bool,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let verb = if comment.kind == CommentKind::Review { "reviewed" } else { "commented" };
+        let state = comment.review_state.as_deref().filter(|state| !state.is_empty()).map(|state| {
+            div()
+                .flex_none()
+                .text_size(px(10.))
+                .line_height(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme().muted)
+                .child(friendly(state))
+        });
+        let who = div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(px(6.))
+            .child(name(comment.author.as_ref()))
+            .child(parts::muted(verb).flex_none())
+            .children(state);
+        let has_path = conversation.is_none() && !is_reply;
+        let group = SharedString::from(format!("said-{}", comment.id));
+        let pencil = self.comment_pencil(comment, cx);
+        let pencil = pencil.map(|pencil| pencil.invisible().group_hover(group.clone(), |style| style.visible()));
+        let chat = if is_reply { None } else { self.chat_button(comment, conversation, true, cx) };
+        let head = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().child(who).child(self.when(comment, has_path, cx).mt(px(4.))))
+            .children(pencil)
+            .children(conversation.and_then(|talk| self.resolve_button(talk, cx)))
+            .children(chat)
+            .children(self.reaction_bar(Some(&comment.id), cx))
+            .children(self.open_button(comment));
+        let text = self.whole_text(comment, width - 2. * PADDING, window, cx);
+        div()
+            .group(group)
+            .px(px(PADDING))
+            .py(px(8.))
             .child(head)
-            .children(text.map(|text| div().mt(px(6.)).child(text)))
-            .children(tools.map(|tools| div().flex().mt(px(6.)).ml(px(-6.)).child(tools)));
-        (mark(symbol, color), content)
+            .children(text.map(|text| div().mt(px(12.)).pb(px(8.)).child(text)))
     }
 
     /// A conversation about a line.
@@ -254,57 +340,63 @@ impl PullRequestView {
     ) -> Div {
         let thread = &conversation.thread;
         let id = thread.id.clone();
-        let is_dismissed = Judged::of(conversation.root.review_state.as_deref()) == Judged::Dismissed;
-        let note = match (thread.is_resolved, is_dismissed) {
-            (true, _) => Some("Resolved"),
-            (_, true) => Some("Review dismissed"),
-            _ => None,
+        let code = Fonts::get(cx).code.clone();
+        let place = match (&thread.path, thread.line) {
+            (None, _) => ui::cut_off("Overview"),
+            (Some(path), Some(line)) => ui::cut_off(format!("{path}:{line}")).font_family(code),
+            (Some(path), None) => ui::cut_off(ui::shared(path)).font_family(code),
         };
+        let is_dismissed = Judged::of(conversation.root.review_state.as_deref()) == Judged::Dismissed;
+        let note = |text: &'static str| div().flex_none().font_weight(FontWeight::MEDIUM).child(text);
+        let resolved = thread.is_resolved.then(|| {
+            let color = theme().success;
+            let mark = icon(Icon::CircleCheck, 12., color);
+            note("Resolved").flex().items_center().gap(px(4.)).text_color(color).flex_row_reverse().child(mark)
+        });
         let summary = (!is_open).then(|| {
-            let replies = conversation.replies.len() + conversation.missing;
-            let replies = match replies {
+            let replies = match conversation.replies.len() + conversation.missing {
                 0 => String::new(),
                 1 => " · 1 reply".into(),
                 count => format!(" · {count} replies"),
             };
-            parts::muted(format!("· {}{replies}", parts::login(conversation.root.author.as_ref()))).flex_none()
+            div()
+                .flex_none()
+                .child(SharedString::from(format!("· {}{replies}", parts::login(conversation.root.author.as_ref()))))
         });
-        let place = self.place_of(conversation, cx).unwrap_or_else(|| parts::muted("Overview"));
-        let head = heading()
+        let head = div()
             .id(SharedString::from(format!("talk-{id}")))
-            .cursor_pointer()
-            .child(place)
-            .children(note.map(|note| parts::muted(note).flex_none()))
-            .children(summary)
-            .child(time(conversation.root.created_at))
-            .child(chevron(is_open))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(Tab::Timeline, &id, cx)));
-        let content = div().child(head);
-        if !is_open {
-            return content.opacity(0.7);
-        }
-        const PADDING: f32 = 12.;
-        let inner = width - 2. * (PADDING + 1.);
-        let text = self.comment_text(&conversation.root, inner, window, cx);
-        let replies = self.replies(conversation, inner, window, cx);
-        let reply = self.reply_tools(conversation, inner, window, cx);
-        let first = div()
             .flex()
-            .flex_wrap()
+            .min_w_0()
             .items_center()
             .gap(px(8.))
-            .child(self.byline(&conversation.root))
-            .child(self.comment_tools(&conversation.root, Some(conversation), cx))
-            .children(self.resolve_button(conversation, cx));
-        let card = card()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .p(px(PADDING))
-            .child(div().flex().flex_col().gap(px(6.)).child(first).children(text))
-            .children(replies)
-            .children(reply);
-        content.child(div().mt(px(6.)).child(card))
+            .p(px(8.))
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(theme().muted)
+            .cursor_pointer()
+            .hover(|style| style.text_color(theme().foreground))
+            .children(thread.path.is_some().then(|| icon(Icon::FileCode, 12., theme().muted).flex_none()))
+            .child(place)
+            .children(resolved)
+            .children(is_dismissed.then(|| note("Review dismissed")))
+            .children(thread.is_outdated.then(|| note("Outdated")))
+            .children(summary)
+            .child(div().flex_1())
+            .child(chevron(is_open))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(Tab::Timeline, &id, cx)));
+        let more = self.more_replies(conversation).map(|more| div().px(px(8.)).child(more));
+        let content = div().child(head);
+        if !is_open {
+            return content.children(more);
+        }
+        let first = self.said(&conversation.root, Some(conversation), false, width, window, cx);
+        let replies: Vec<Div> =
+            conversation.replies.iter().map(|reply| self.said(reply, None, true, width - REPLY, window, cx)).collect();
+        let replies = (!replies.is_empty()).then(|| {
+            let list = div().flex().flex_col().gap(px(4.)).ml(px(8.)).pl(px(12.)).border_l_1();
+            list.border_color(fade(theme().border, 0.6)).children(replies)
+        });
+        content.child(first).children(replies).children(more)
     }
 
     /// Comments that nothing else came between, which only take a line at first.
@@ -318,90 +410,98 @@ impl PullRequestView {
         cx: &mut Context<Self>,
     ) -> Div {
         let id = event.id();
-        let head = heading()
+        let authors = different(comments.iter().map(|comment| comment.author.as_ref())).len();
+        let below = format!("{} · {}", parts::counted(authors, "author"), parts::ago(event.at()));
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(parts::counted(comments.len(), "comment")))
+            .child(ui::cut_off(below).text_size(px(10.)).line_height(px(14.)).text_color(theme().muted));
+        let head = div()
             .id(SharedString::from(format!("comments-{id}")))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .py(px(8.))
             .cursor_pointer()
-            .child(strong(parts::counted(comments.len(), "comment")).flex_none())
-            .child(ui::cut_off(format!("by {}", authors(comments))).text_color(theme().muted))
-            .child(time(event.at()))
+            .text_color(if is_open { theme().foreground } else { theme().muted })
+            .when(!is_open, |head| head.opacity(0.55).hover(|style| style.opacity(1.)))
+            .child(title)
             .child(chevron(is_open))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(Tab::Timeline, &id, cx)));
         let content = div().child(head);
         if !is_open {
-            return content.opacity(0.7);
+            return content;
         }
-        const PADDING: f32 = 12.;
-        let cards = comments.iter().map(|comment| {
-            let text = self.comment_text(comment, width - 2. * (PADDING + 1.), window, cx);
-            let first = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .child(self.byline(comment))
-                .child(self.comment_tools(comment, None, cx));
-            card().flex().flex_col().gap(px(6.)).p(px(PADDING)).child(first).children(text)
-        });
-        content.child(div().flex().flex_col().gap(px(8.)).mt(px(6.)).children(cards.collect::<Vec<_>>()))
+        let cards: Vec<Div> =
+            comments.iter().map(|comment| self.said(comment, None, false, width, window, cx)).collect();
+        content.child(div().flex().flex_col().gap(px(4.)).mt(px(4.)).children(cards))
     }
 }
 
-fn card() -> Div {
-    div().rounded(px(theme().round(8.))).border_1().border_color(fade(theme().border, 0.6))
+/// It was opened, merged or closed.
+fn turn(event: &Event) -> (Div, f32, AnyElement) {
+    let symbol = match event {
+        Event::Merged(_) => Icon::GitMerge,
+        Event::Closed(_) => Icon::PullRequestClosed,
+        _ => Icon::PullRequest,
+    };
+    let by = if let Event::Opened { by: Some(by), .. } = event { Some(name(Some(by))) } else { None };
+    let what = div().flex_none().font_weight(FontWeight::SEMIBOLD).child(header::event_name(event));
+    let when = div()
+        .mt(px(2.))
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(theme().muted)
+        .child(parts::ago(event.at()));
+    let content = div()
+        .py(px(6.))
+        .child(div().flex().items_center().gap(px(6.)).children(by).child(what))
+        .child(when)
+        .into_any_element();
+    (mark(symbol), 23., content)
 }
 
-/// A round mark with an icon in it.
-fn mark(symbol: Icon, color: gpui::Hsla) -> Div {
+fn nothing(text: SharedString) -> Div {
     div()
         .flex()
-        .flex_none()
+        .flex_col()
         .items_center()
-        .justify_center()
-        .size(px(MARK))
-        .rounded(px(theme().circle(MARK)))
-        .border_1()
-        .border_color(fade(theme().border, 0.7))
-        .bg(theme().background)
-        .child(icon(symbol, 14., color))
+        .gap(px(8.))
+        .py(px(64.))
+        .text_color(theme().muted)
+        .child(icon(Icon::PullRequest, 20., theme().muted))
+        .child(text)
 }
 
-fn heading() -> Div {
-    div().flex().items_center().min_w_0().min_h(px(MARK)).gap(px(6.))
+fn mark(symbol: Icon) -> Div {
+    div().flex().items_center().justify_center().size(px(MARK)).child(icon(symbol, 14., theme().muted))
 }
 
-fn strong(text: impl Into<SharedString>) -> Div {
-    ui::cut_off(text).font_weight(FontWeight::MEDIUM)
+fn name(actor: Option<&Actor>) -> Div {
+    ui::cut_off(parts::login(actor)).font_weight(FontWeight::SEMIBOLD).text_color(theme().foreground)
 }
 
-fn time(at: r3code_core::time::Ts) -> Div {
-    parts::muted(parts::ago(at)).flex_none().text_size(px(11.))
+/// A host's word for what a review decided, such as "Changes requested".
+fn friendly(state: &str) -> SharedString {
+    let words = state.to_lowercase().replace(['_', '-'], " ");
+    let mut letters = words.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(letters).collect::<String>().into()
 }
 
-fn chevron(is_open: bool) -> impl IntoElement {
-    icon(if is_open { Icon::ChevronDown } else { Icon::ChevronRight }, 14., theme().muted).flex_none()
+fn chevron(is_open: bool) -> Svg {
+    icon(if is_open { Icon::ChevronUp } else { Icon::ChevronDown }, 14., theme().muted).flex_none()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn by(logins: &[&str]) -> String {
-        let comments: Vec<Arc<Comment>> = logins
-            .iter()
-            .map(|login| {
-                let json = format!(
-                    r#"{{"id":"1","author":{{"login":"{login}"}},"body":"","createdAt":"2026-01-01T00:00:00Z"}}"#
-                );
-                Arc::new(serde_json::from_str(&json).expect("a comment"))
-            })
-            .collect();
-        authors(&comments)
-    }
-
     #[test]
-    fn groups_of_comments_name_who_wrote_them() {
-        assert_eq!(by(&["mona"]), "mona");
-        assert_eq!(by(&["mona", "ana", "mona"]), "mona and ana");
-        assert_eq!(by(&["mona", "ana", "leo"]), "mona, ana and 1 other");
+    fn states_read_like_words() {
+        assert_eq!(friendly("CHANGES_REQUESTED"), "Changes requested");
+        assert_eq!(friendly("commented"), "Commented");
+        assert_eq!(friendly(""), "");
     }
 }

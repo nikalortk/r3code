@@ -8,9 +8,11 @@ R3 Code is [MIT licensed](./LICENSE). It also contains work by others, which kee
 | [`@pierre/highlights`](https://www.npmjs.com/package/@pierre/highlights) 0.5.1: the lexers that color code, as WebAssembly, and how to call them | `crates/core/assets/highlights`, `crates/core/src/highlight.rs` | Apache-2.0, with [notices](./crates/core/assets/highlights/NOTICE.md) |
 | [`@pierre/theme`](https://www.npmjs.com/package/@pierre/theme) 2.0.0: the colors of code | `crates/core/src/theme/syntax.rs` | Apache-2.0; built on [GitHub's VS Code theme](https://github.com/primer/github-vscode-theme): MIT, Copyright (c) 2020 Primer |
 | [`@pierre/trees`](https://www.npmjs.com/package/@pierre/trees) 1.0.0: most file icons | `crates/app/assets/files` | Apache-2.0 |
+| [`@pierre/diffs`](https://www.npmjs.com/package/@pierre/diffs) 1.7.0-beta.4: the icons for added, changed, moved and deleted files | `crates/app/assets/icons/change-*.svg` | Apache-2.0 |
 | Pierre VS Code Icons 0.0.10: some file icons | `crates/app/assets/files` | MIT |
 | [Lucide](https://lucide.dev): icons | `crates/app/assets/icons`, `crates/app/assets/files` | ISC, Copyright (c) 2026 Lucide Icons and Contributors; those that come from [Feather](https://feathericons.com): MIT, Copyright (c) 2013-present Cole Bemis |
 | [Simple Icons](https://simpleicons.org): logos of languages | `crates/app/assets/files` | CC0 1.0 |
+| [`emojibase-data`](https://www.npmjs.com/package/emojibase-data) 18.0.0: the names of emoji on GitHub | `crates/core/assets/emoji` | MIT, Copyright (c) 2017-2019 Miles Johnson |
 | [selfh.st icons](https://github.com/selfhst/icons): the logo of Azure DevOps, in one color | `crates/app/assets/brand/azure-devops.svg` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 The icons were changed: each one is a file of its own, without the size, class and color it had. The app sets those itself.

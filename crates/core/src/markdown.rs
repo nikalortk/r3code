@@ -12,6 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     file_link::{FileRef, decode, folders},
+    forge::Forge,
     highlight::Highlight,
     html::{Attributes, Step, Steps},
     model::Dimensions,
@@ -337,11 +338,11 @@ impl Document {
             return document;
         }
         let mut used = Folders::default();
-        let mut built = Builder::new(source, flavor, &used).document();
+        let mut built = Builder::new(source, flavor, None, &used).document();
         let needed = folders(built.files.iter().map(|path| &**path));
         if !needed.is_empty() {
             used = needed;
-            built = Builder::new(source, flavor, &used).document();
+            built = Builder::new(source, flavor, None, &used).document();
         }
         Self {
             blocks: built.blocks,
@@ -351,6 +352,21 @@ impl Document {
             has_definitions: built.has_definitions,
             files: built.files,
             folders: used,
+        }
+    }
+
+    /// A text from a pull request. Paths in it are not on this computer, so they are no links.
+    pub fn from_forge(source: &Arc<str>, forge: &Forge) -> Self {
+        let folders = Folders::default();
+        let built = Builder::new(source, Flavor::Reply, Some(forge), &folders).document();
+        Self {
+            blocks: built.blocks,
+            source: source.clone(),
+            flavor: Flavor::Reply,
+            open: built.open,
+            has_definitions: built.has_definitions,
+            files: built.files,
+            folders,
         }
     }
 
@@ -377,7 +393,7 @@ impl Document {
     /// Reads only what follows the finished blocks. `None` when that is not enough.
     fn extended(&self, source: &Arc<str>) -> Option<Self> {
         let (offset, kept) = self.open[0];
-        let mut tail = Builder::new(&source[offset..], self.flavor, &self.folders).document();
+        let mut tail = Builder::new(&source[offset..], self.flavor, None, &self.folders).document();
         let mut files = self.files.clone();
         files.extend(tail.files);
         // A new file can need the folder shown of one that was named before.
@@ -429,6 +445,8 @@ struct Builder<'a> {
     /// What HTML says about the event that was read last.
     attributes: Attributes,
     flavor: Flavor,
+    /// The host of a pull request, for its texts.
+    forge: Option<&'a Forge>,
     folders: &'a Folders,
     files: FxHashSet<Box<str>>,
     has_definitions: bool,
@@ -437,7 +455,7 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(source: &'a str, flavor: Flavor, folders: &'a Folders) -> Self {
+    fn new(source: &'a str, flavor: Flavor, forge: Option<&'a Forge>, folders: &'a Folders) -> Self {
         let parser = Parser::new_ext(source, EXTENSIONS);
         let has_definitions = parser.reference_definitions().iter().next().is_some();
         Self {
@@ -445,6 +463,7 @@ impl<'a> Builder<'a> {
             steps: Steps::new(parser, flavor == Flavor::Prompt).peekable(),
             attributes: Attributes::default(),
             flavor,
+            forge,
             folders,
             files: FxHashSet::default(),
             has_definitions,
@@ -684,13 +703,13 @@ impl<'a> Builder<'a> {
             match event {
                 // What follows an image starts a line.
                 Event::Text(content) if text.text.is_empty() && !out.is_empty() => {
-                    text.push_linked(content.trim_start(), style);
+                    self.words(content.trim_start(), style, &mut text);
                 }
                 Event::HardBreak if text.text.is_empty() && !out.is_empty() => out.push(Inline::Break),
                 Event::SoftBreak if text.text.is_empty() && !out.is_empty() => {}
-                Event::Text(content) => text.push_linked(&content, style),
+                Event::Text(content) => self.words(&content, style, &mut text),
                 Event::Code(code) => self.inline_code(&code, style, &mut text),
-                Event::SoftBreak if self.flavor == Flavor::Reply => text.push(" ", style),
+                Event::SoftBreak if !self.keeps_lines() => text.push(" ", style),
                 Event::SoftBreak | Event::HardBreak => text.push("\n", style),
                 // Only prompts still have tags.
                 Event::InlineHtml(html) | Event::Html(html) => {
@@ -744,6 +763,23 @@ impl<'a> Builder<'a> {
         out
     }
 
+    fn keeps_lines(&self) -> bool {
+        self.forge.map_or(self.flavor != Flavor::Reply, |forge| forge.keeps_lines)
+    }
+
+    /// Reads plain text that may have links in it.
+    fn words(&mut self, first: &str, style: Style, text: &mut TextBuilder) {
+        let Some(forge) = self.forge else { return text.push_linked(first, style) };
+        // The parser cuts text where a sign could have meant something.
+        let mut whole = first.to_owned();
+        while let Some(Step { event: Event::Text(more), .. }) =
+            self.steps.next_if(|step| matches!(step.event, Event::Text(_)))
+        {
+            whole.push_str(&more);
+        }
+        text.push_referenced(&forge.with_emoji(&whole), style, forge);
+    }
+
     fn image_label(&mut self) -> String {
         let mut label = String::new();
         let mut depth = 1;
@@ -765,7 +801,7 @@ impl<'a> Builder<'a> {
     }
 
     fn inline_code(&mut self, code: &str, style: Style, text: &mut TextBuilder) {
-        match FileRef::in_code(code) {
+        match FileRef::in_code(code).filter(|_| self.forge.is_none()) {
             Some(file) => self.file_chip(&file, code, style, text),
             None => text.push(code, Style { kind: SpanKind::Code, ..style }),
         }
@@ -787,7 +823,10 @@ impl<'a> Builder<'a> {
         let mut styles = Vec::new();
         while let Some(event) = self.next() {
             match event {
-                Event::Text(content) => label.push(&content, style),
+                Event::Text(content) => match self.forge {
+                    Some(forge) => label.push(&forge.with_emoji(&content), style),
+                    None => label.push(&content, style),
+                },
                 Event::Code(code) => label.push(&code, Style { kind: SpanKind::Code, ..style }),
                 Event::SoftBreak | Event::HardBreak => label.push(" ", style),
                 Event::Start(Tag::Image { dest_url, .. }) => {
@@ -823,22 +862,23 @@ impl<'a> Builder<'a> {
             return images;
         }
         let file = FileRef::in_link(url);
-        if let Some(file) = file.as_ref().filter(|file| file.is_named_by(&label.text)) {
+        if let Some(file) = file.as_ref().filter(|file| self.forge.is_none() && file.is_named_by(&label.text)) {
             self.file_chip(file, url, outer, text);
             return images;
         }
         if label.text.trim().is_empty() {
             return images;
         }
-        let link = text.add_link(url, is_web(url));
+        let link = (self.forge.is_none() || file.is_none()).then(|| text.add_link(url, is_web(url)));
         let mut icon = link_icon(url).filter(|_| file.is_none());
         let mut start = 0;
         for span in &label.spans {
             let style = match span.style.kind {
                 SpanKind::Code => span.style,
+                _ if link.is_none() => span.style,
                 _ => Style { kind: SpanKind::Link, ..span.style },
             };
-            text.push_span(&label.text[start..span.end], style, icon.take(), Some(link));
+            text.push_span(&label.text[start..span.end], style, icon.take(), link);
             start = span.end;
         }
         images
@@ -980,16 +1020,35 @@ impl TextBuilder {
 
     /// Adds text, with the web addresses in it as links.
     fn push_linked(&mut self, text: &str, style: Style) {
+        self.push_with_addresses(text, style, |this, words| this.push(words, style));
+    }
+
+    /// Adds text, with the web addresses in it and what the host knows as links.
+    fn push_referenced(&mut self, text: &str, style: Style, forge: &Forge) {
+        self.push_with_addresses(text, style, |this, words| {
+            let mut rest = 0;
+            for found in forge.references(words) {
+                this.push(&words[rest..found.range.start], style);
+                let link = this.add_link(&found.url, true);
+                this.push_span(&found.label, Style { kind: SpanKind::Link, ..style }, None, Some(link));
+                rest = found.range.end;
+            }
+            this.push(&words[rest..], style);
+        });
+    }
+
+    /// Adds web addresses as links, and lets `push` add what is between them.
+    fn push_with_addresses(&mut self, text: &str, style: Style, push: impl Fn(&mut Self, &str)) {
         let mut rest = 0;
         while let Some(address) = find_address(text, rest) {
-            self.push(&text[rest..address.start], style);
+            push(self, &text[rest..address.start]);
             let label = &text[address.clone()];
             let url = if is_web(label) { label.to_owned() } else { format!("https://{label}") };
             let link = self.add_link(&url, true);
             self.push_span(label, Style { kind: SpanKind::Link, ..style }, link_icon(&url), Some(link));
             rest = address.end;
         }
-        self.push(&text[rest..], style);
+        push(self, &text[rest..]);
     }
 }
 
@@ -1148,6 +1207,16 @@ mod tests {
         assert_eq!(code_title("ts subtitle=a"), None);
         assert_eq!(code_title("ts title=\"\" twoslash"), None);
         assert_eq!(code_title(""), None);
+    }
+
+    #[test]
+    fn a_text_from_a_host_reads_as_it_does_there() {
+        let forge = Forge::new("github", Some("https://github.com/acme/app"));
+        let source: Arc<str> = "Fixes #12 :tada:\nsee [this](src/main.rs)".into();
+        let there = outline(&Document::from_forge(&source, &forge).blocks);
+        assert_eq!(there, "p(Fixes [#12] 🎉\nsee this)");
+        let here = outline(&Document::parse(&source, Flavor::Reply, None).blocks);
+        assert!(!here.contains("[#12]") && here.contains(":tada:"), "{here}");
     }
 
     /// Writes blocks down in a short form that shows their structure.

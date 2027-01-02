@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     editor::{EDGE, Editor, EditorEvent},
-    theme::theme,
+    theme::{fade, theme},
     ui,
 };
 
@@ -35,6 +35,8 @@ pub enum Field {
     Talk,
     /// What a review says besides its comments on lines.
     Review,
+    /// What the user looks for in a list of people or labels.
+    Search,
 }
 
 /// Between a field's edge and its text.
@@ -46,10 +48,12 @@ impl PullRequestView {
         if !self.fields.contains_key(&field) {
             let editor = cx.new(|cx| match field {
                 Field::Title => Editor::line_with(text, window, cx),
+                Field::Search => Editor::line(window, cx),
                 _ => Editor::note(text, window, cx),
             });
             let of = field.clone();
             cx.subscribe_in(&editor, window, move |this, _, event, window, cx| match event {
+                EditorEvent::Used if of == Field::Search => this.searched(cx),
                 // It may have another height now.
                 EditorEvent::Used => {
                     this.remeasure();
@@ -78,6 +82,7 @@ impl PullRequestView {
     /// Gives up what is written in a field.
     pub(super) fn drop_field(&mut self, field: &Field, window: &mut Window, cx: &mut Context<Self>) {
         if self.fields.remove(field).is_some() {
+            self.previewed.remove(field);
             if *field == Field::Line {
                 self.code.draft = None;
             }
@@ -115,7 +120,12 @@ impl PullRequestView {
                 }
                 Field::Review
             }
-            Kind::Run { .. } | Kind::Resolve { .. } | Kind::React { .. } | Kind::Viewed { .. } => return,
+            Kind::Run { .. }
+            | Kind::Resolve { .. }
+            | Kind::React { .. }
+            | Kind::Viewed { .. }
+            | Kind::Reviewers { .. }
+            | Kind::Labels { .. } => return,
         };
         if matches!(field, Field::Talk | Field::Review) && self.popup == Some(Popup::Composer) {
             self.close_popup(window, cx);
@@ -140,7 +150,7 @@ impl PullRequestView {
             }
             Field::Reply(thread) => Kind::Reply { thread: thread.clone(), body },
             Field::Talk => Kind::Comment(body),
-            Field::Line => return None,
+            Field::Line | Field::Search => return None,
         })
     }
 
@@ -198,7 +208,14 @@ impl PullRequestView {
         }
         let shown = editor.read(cx);
         let is_empty = shown.draft().text().is_empty();
-        let height = if is_line { crate::text::BODY_LINE } else { shown.height() };
+        // Room for a few lines, even before there are any.
+        let fewest = match field {
+            Field::Description | Field::Comment(_) => 6.,
+            Field::Talk | Field::Review | Field::Line | Field::Reply(_) => 3.,
+            Field::Title | Field::Search => 1.,
+        };
+        let height = shown.height().max(fewest * crate::text::BODY_LINE);
+        let height = if is_line { crate::text::BODY_LINE } else { height };
         let edge = if shown.is_focused(window) { theme().focus } else { theme().composer_edge };
         let hint =
             ui::cut_off(placeholder).absolute().top(px(EDGE)).left(px(EDGE)).right(px(EDGE)).text_color(theme().muted);
@@ -219,9 +236,10 @@ impl PullRequestView {
         Some(frame)
     }
 
-    /// A field with the buttons that send it or give it up.
+    /// A field with the buttons that send it or give it up. Longer texts can be read as they will
+    /// look before that.
     pub(super) fn field_with_buttons(
-        &self,
+        &mut self,
         field: &Field,
         placeholder: &'static str,
         send: &'static str,
@@ -229,22 +247,69 @@ impl PullRequestView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let is_changing_text = matches!(field, Field::Title | Field::Description | Field::Comment(_));
+        let is_previewed = self.previewed.contains(field);
         let input = self.field(field, placeholder, width, window, cx)?;
+        let modes = (is_changing_text && *field != Field::Title).then(|| self.modes(field, is_previewed, cx));
+        let input = if is_previewed { self.preview(field, width, window, cx) } else { input };
         let is_sending = self.kind_of(field, cx).is_some_and(|kind| self.is_sending(&kind));
         let (of, other) = (field.clone(), field.clone());
         let id = |name: &str| SharedString::from(format!("{name}-{field:?}"));
         let cancel = parts::live(
-            parts::button(id("cancel"), None, "Cancel", Tone::Quiet),
+            parts::button(id("cancel"), None, "Cancel", Tone::Ghost),
             !is_sending,
             cx.listener(move |this, _, window, cx| this.drop_field(&of, window, cx)),
         );
-        let label = if is_sending { "Sending..." } else { send };
+        let (label, tone) = match is_changing_text {
+            true if is_sending => ("Saving...", Tone::Outline),
+            true => (send, Tone::Outline),
+            false if is_sending => ("Sending...", Tone::Primary),
+            false => (send, Tone::Primary),
+        };
         let send = parts::live(
-            parts::button(id("send"), None, label, Tone::Primary),
+            parts::button(id("send"), None, label, tone),
             self.can_submit(field, cx),
             cx.listener(move |this, _, window, cx| this.submit(&other, window, cx)),
         );
         let buttons = div().flex().justify_end().gap(px(8.)).child(cancel).child(send);
-        Some(div().flex().flex_col().gap(px(8.)).child(input).child(buttons).into_any_element())
+        let modes = modes.map(|modes| div().flex().child(modes));
+        let all = div().flex().flex_col().gap(px(8.)).children(modes).child(input).child(buttons);
+        Some(all.into_any_element())
+    }
+
+    /// Chooses between the field and how its text will look.
+    fn modes(&self, field: &Field, is_previewed: bool, cx: &mut Context<Self>) -> Div {
+        let (view, field) = (cx.entity(), field.clone());
+        let options = [(false, "Write".into()), (true, "Preview".into())];
+        parts::segmented("editor-mode", &options, is_previewed, move |is_on, window, cx| {
+            view.update(cx, |view, cx| {
+                if is_on {
+                    view.previewed.insert(field.clone());
+                } else {
+                    view.previewed.remove(&field);
+                    if let Some(editor) = view.fields.get(&field) {
+                        editor.update(cx, |editor, cx| editor.focus(window, cx));
+                    }
+                }
+                view.remeasure();
+                cx.notify();
+            });
+        })
+    }
+
+    fn preview(&mut self, field: &Field, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        const INSET: f32 = 12.;
+        let body: Arc<str> = self.written(field, cx).into();
+        let canvas = self.text(&body, width - 2. * (INSET + 1.), window, cx);
+        let text = match canvas {
+            Some(canvas) => div().child(self.readable(&body, canvas, cx)),
+            None => parts::muted("Nothing to preview."),
+        };
+        text.w(px(width))
+            .px(px(INSET))
+            .py(px(8.))
+            .rounded(px(theme().round(8.)))
+            .border_1()
+            .border_color(fade(theme().border, 0.6))
     }
 }

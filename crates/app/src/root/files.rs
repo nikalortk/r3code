@@ -10,6 +10,7 @@ use r3code_core::{
     file_link::FileRef,
     files::{self, Answer, Kind, crumbs, folder_of, from_root, is_elsewhere, name_of, whole_path},
     model::Id,
+    pull_request::Target,
     terminal::panels::{Page, Side},
 };
 use rustc_hash::FxHashMap;
@@ -359,10 +360,20 @@ impl Root {
         cx.notify();
     }
 
-    /// Opens a file or a folder in the panel, and what is on the web in the browser. `folder` is where
+    /// Opens a file, a folder or a pull request in the panel, and what else is on the web in the browser. `folder` is where
     /// the link is, for one in a file. Otherwise it starts from the folder of the thread.
     pub(super) fn follow_link(&mut self, url: &str, folder: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(file), Some(root)) = (FileRef::in_link(url), self.files_root()) else {
+            // Pull requests of known repositories open next to the thread, unless a key says otherwise.
+            let held = window.modifiers();
+            let project = self.open.as_ref().and_then(|id| self.shell.thread(id)?.project_id.clone());
+            if !(held.secondary(cx) || held.shift || held.alt)
+                && let Some(target) = Target::in_link(url, &self.shell.projects, project.as_ref())
+                    // That of the open thread is known even if its project does not say where it is from.
+                    .or_else(|| self.pull_request().filter(|own| own.is_at(url)))
+            {
+                return self.open_pull_request(target, window, cx);
+            }
             // A file, or a place in the same one, is nothing for the browser.
             if url.contains("://") {
                 cx.open_url(url);

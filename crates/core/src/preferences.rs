@@ -70,6 +70,12 @@ pub struct PullRequestPreferences {
     pub oldest_first: bool,
     pub filter: conversation::Filter,
     pub wraps_lines: bool,
+    /// Shows the old and the new version of a file next to each other.
+    pub splits_changes: bool,
+    pub hides_tests: bool,
+    pub shows_file_tree: bool,
+    /// How wide the user made it.
+    pub file_tree_width: Option<f32>,
 }
 
 /// As T3 Code's usage page remembers it.
@@ -187,6 +193,10 @@ mod tests {
                     oldest_first: true,
                     filter: conversation::Filter { bots: true, resolved: false },
                     wraps_lines: true,
+                    splits_changes: true,
+                    hides_tests: false,
+                    shows_file_tree: true,
+                    file_tree_width: Some(240.),
                 },
             };
             preferences.write(&file).unwrap();

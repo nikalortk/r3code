@@ -124,6 +124,7 @@ impl Root {
                 };
                 self.open_menu(*at, groups.clone(), choose, window, cx);
             }
+            Wish::Gallery(gallery) => self.view(gallery, window, cx),
             Wish::Prompt(prompt) => self.add_to_prompt(prompt, window, cx),
             Wish::Prefer(preferences) => {
                 self.preferences.pull_requests = *preferences;

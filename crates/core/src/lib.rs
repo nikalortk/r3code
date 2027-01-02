@@ -11,6 +11,7 @@ pub mod edit;
 pub mod excerpt;
 pub mod file_link;
 pub mod files;
+pub mod forge;
 pub mod groups;
 pub mod highlight;
 pub mod history;

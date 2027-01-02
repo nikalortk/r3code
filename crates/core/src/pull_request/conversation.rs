@@ -105,12 +105,12 @@ impl Judged {
         }
     }
 
-    /// "approved these changes", after the name of who did.
+    /// "approved", after the name of who did.
     pub fn sentence(self) -> Option<&'static str> {
         match self {
-            Self::Approved => Some("approved these changes"),
-            Self::ChangesRequested => Some("requested changes"),
-            Self::Dismissed => Some("had a review dismissed"),
+            Self::Approved => Some("approved"),
+            Self::ChangesRequested => Some("changes requested"),
+            Self::Dismissed => Some("review dismissed"),
             Self::Commented | Self::Nothing => None,
         }
     }
@@ -210,7 +210,6 @@ pub struct Outcome {
 pub fn outcomes(activity: &Activity) -> Vec<Outcome> {
     let newest = activity.commits.iter().map(|commit| commit.committed_date).max();
     let mut judged: Vec<(&Comment, Judged)> = Vec::new();
-    let mut commented: Vec<&Comment> = Vec::new();
     let is_same = |one: &Comment, other: &Comment| match (&one.author, &other.author) {
         (Some(one), Some(other)) => one.is(&other.login),
         _ => false,
@@ -220,11 +219,7 @@ pub fn outcomes(activity: &Activity) -> Vec<Outcome> {
     reviews.sort_by_key(|review| review.created_at);
     for review in reviews {
         match Judged::of(review.review_state.as_deref()) {
-            Judged::Nothing => {}
-            Judged::Commented => match commented.iter_mut().find(|known| is_same(known, review)) {
-                Some(known) => *known = review,
-                None => commented.push(review),
-            },
+            Judged::Nothing | Judged::Commented => {}
             verdict => match judged.iter_mut().find(|(known, _)| is_same(known, review)) {
                 Some(known) => *known = (review, verdict),
                 None => judged.push((review, verdict)),
@@ -253,29 +248,26 @@ pub fn outcomes(activity: &Activity) -> Vec<Outcome> {
             None => outcomes.push(outcome),
         }
     }
-    for review in commented {
-        let has_verdict = judged.iter().any(|(known, _)| is_same(known, review))
-            || outcomes.iter().any(|known| match (&known.actor, &review.author) {
-                (Some(one), Some(other)) => one.is(&other.login),
-                _ => false,
-            });
-        if !has_verdict {
-            let verdict = Some(Verdict::Comment);
-            outcomes.push(Outcome { actor: review.author.clone(), verdict, is_outdated: false });
-        }
-    }
     outcomes
 }
 
-/// Everyone who reviewed it or was asked to.
+/// Everyone who reviewed it or was asked to. Those who were asked come first.
 pub fn reviewers(detail: &Detail, outcomes: &[Outcome]) -> Vec<Outcome> {
-    let mut all = outcomes.to_vec();
-    for asked in &detail.reviewers {
-        if !all.iter().any(|known| known.actor.as_ref().is_some_and(|actor| actor.is(&asked.login))) {
-            all.push(Outcome { actor: Some(asked.clone()), verdict: None, is_outdated: false });
-        }
+    let is_by = |outcome: &Outcome, login: &str| outcome.actor.as_ref().is_some_and(|actor| actor.is(login));
+    let asked = detail.reviewers.iter().map(|asked| {
+        let known = outcomes.iter().find(|outcome| is_by(outcome, &asked.login)).cloned();
+        known.unwrap_or_else(|| Outcome { actor: Some(asked.clone()), verdict: None, is_outdated: false })
+    });
+    let was_asked = |outcome: &&Outcome| detail.reviewers.iter().any(|asked| is_by(outcome, &asked.login));
+    asked.chain(outcomes.iter().filter(|outcome| !was_asked(outcome)).cloned()).collect()
+}
+
+/// Whether there are commits that a review did not see, or the host does not count it any more.
+pub fn is_outdated(review: &Comment, activity: &Activity) -> bool {
+    match review.approval_confirmed {
+        Some(is_confirmed) => !is_confirmed,
+        None => activity.commits.iter().any(|commit| commit.committed_date > review.created_at),
     }
-    all
 }
 
 /// Something that happened to the pull request.
@@ -448,13 +440,11 @@ mod tests {
             .iter()
             .map(|outcome| (&*outcome.actor.as_ref().unwrap().login, outcome.verdict.unwrap(), outcome.is_outdated))
             .collect();
-        assert_eq!(
-            all,
-            [("Ada", Verdict::Approve, false), ("grace", Verdict::Approve, true), ("alan", Verdict::Comment, false)]
-        );
-        let detail = detail(json!({ "reviewers": [{ "login": "ADA" }, { "login": "barbara" }] }));
+        assert_eq!(all, [("Ada", Verdict::Approve, false), ("grace", Verdict::Approve, true)]);
+        let detail = detail(json!({ "reviewers": [{ "login": "barbara" }, { "login": "GRACE" }] }));
         let reviewers = reviewers(&detail, &outcomes);
-        assert_eq!((reviewers.len(), reviewers[3].verdict), (4, None));
+        let verdicts: Vec<_> = reviewers.iter().map(|reviewer| reviewer.verdict).collect();
+        assert_eq!(verdicts, [None, Some(Verdict::Approve), Some(Verdict::Approve)], "those who were asked come first");
     }
 
     #[test]

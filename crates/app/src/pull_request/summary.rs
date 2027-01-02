@@ -7,18 +7,19 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use r3code_core::pull_request::{
-    conversation::{self, Conversation, Item, Outcome},
-    model::{Check, Comment, Detail, Verdict},
+    conversation::{self, Conversation, Item, Judged, visible_body},
+    model::{Check, Comment, Detail},
 };
 
 use super::{
     Popup, PullRequestView, Row, Tab,
     fields::Field,
     parts::{self, INSET, Tone},
+    picker::Choosing,
+    talk::with_pencil,
 };
 use crate::{
     assets::{Icon, icon},
-    canvas::CanvasElement,
     theme::{fade, theme},
     ui::{self, grouped},
 };
@@ -57,7 +58,6 @@ pub enum SummaryRow {
     Title {
         section: Section,
         is_open: bool,
-        count: Option<usize>,
     },
     Description,
     Check {
@@ -67,14 +67,15 @@ pub enum SummaryRow {
     /// Says why there is nothing.
     Note(SharedString),
     Failed(SharedString),
-    /// There are more comments than the host sent.
-    Truncated,
+    /// The host has more comments than these.
+    Truncated(usize),
     Said {
         item: Item,
         is_open: bool,
     },
     More {
         older: usize,
+        /// How many there are that do not show.
         hidden: usize,
     },
     Fewer,
@@ -91,15 +92,17 @@ impl Row for SummaryRow {
     }
 }
 
-/// What someone's review came to.
-fn outcome_look(outcome: &Outcome) -> (Icon, gpui::Hsla) {
-    match outcome.verdict {
-        Some(Verdict::Approve) if outcome.is_outdated => (Icon::CircleCheck, theme().muted),
-        Some(Verdict::Approve) => (Icon::CircleCheck, theme().success),
-        Some(Verdict::RequestChanges) => (Icon::CircleX, theme().warning),
-        Some(_) => (Icon::MessageSquare, theme().muted),
-        None => (Icon::CircleDot, theme().warning),
+/// Whether it only takes a line until the user wants to read it.
+fn is_settled(item: &Item) -> bool {
+    let is_dismissed = |comment: &Comment| Judged::of(comment.review_state.as_deref()) == Judged::Dismissed;
+    match item {
+        Item::Comment(comment) => is_dismissed(comment),
+        Item::Thread(conversation) => conversation.thread.is_resolved || is_dismissed(&conversation.root),
     }
+}
+
+fn count_of<'a>(items: impl IntoIterator<Item = &'a Item>) -> usize {
+    items.into_iter().map(|item| item.comments().count()).sum()
 }
 
 impl PullRequestView {
@@ -110,12 +113,12 @@ impl PullRequestView {
 
     pub(super) fn summary_rows(&self) -> Vec<SummaryRow> {
         let Some(detail) = &self.detail else { return Vec::new() };
-        let title = |section, count| SummaryRow::Title { section, is_open: self.is_section_open(section), count };
-        let mut rows = vec![SummaryRow::People, title(Section::Description, None)];
+        let title = |section| SummaryRow::Title { section, is_open: self.is_section_open(section) };
+        let mut rows = vec![SummaryRow::People, title(Section::Description)];
         if self.is_section_open(Section::Description) {
             rows.push(SummaryRow::Description);
         }
-        rows.push(title(Section::Checks, None));
+        rows.push(title(Section::Checks));
         if self.is_section_open(Section::Checks) {
             if detail.checks.is_empty() {
                 rows.push(SummaryRow::Note("No checks reported.".into()));
@@ -123,7 +126,7 @@ impl PullRequestView {
             let checks = detail.checks.iter().cloned().enumerate();
             rows.extend(checks.map(|(index, check)| SummaryRow::Check { index, check }));
         }
-        rows.push(title(Section::Comments, self.activity.as_ref().map(|_| self.items.len())));
+        rows.push(title(Section::Comments));
         if self.is_section_open(Section::Comments) {
             self.add_comments(&mut rows);
         }
@@ -139,29 +142,28 @@ impl PullRequestView {
             return;
         };
         if activity.comments_truncated {
-            rows.push(SummaryRow::Truncated);
+            rows.push(SummaryRow::Truncated(count_of(&self.items)));
         }
         let shown = conversation::filtered(&self.items, self.preferences.filter);
         if shown.is_empty() {
-            rows.push(SummaryRow::Note(match self.items.len() {
+            rows.push(SummaryRow::Note(match count_of(&self.items) {
                 0 => "No comments yet.".into(),
-                count => format!("All {} are hidden by the filter.", parts::counted(count, "comment")).into(),
+                1 => "The only comment is hidden by the filter.".into(),
+                count => format!("All {} comments are hidden by the filter.", grouped(count as u64)).into(),
             }));
             return;
         }
-        let hidden = self.items.len() - shown.len();
         // The newest ones always show, whichever comes first.
         let most = SHOWN + self.more_items;
         let older = shown.len().saturating_sub(most);
         let mut said: Vec<SummaryRow> = shown[older..]
             .iter()
             .map(|item| {
-                let is_settled = matches!(item, Item::Thread(conversation) if conversation.thread.is_resolved);
-                let is_open = self.is_toggled(Tab::Summary, item.id()) == is_settled;
+                let is_open = self.is_toggled(Tab::Summary, item.id()) == is_settled(item);
                 SummaryRow::Said { item: item.clone(), is_open }
             })
             .collect();
-        let more = (older > 0).then_some(SummaryRow::More { older, hidden });
+        let more = (older > 0).then_some(SummaryRow::More { older, hidden: older });
         let fewer = (older == 0 && shown.len() > SHOWN && self.more_items > 0).then_some(SummaryRow::Fewer);
         if self.preferences.oldest_first {
             rows.extend(more.into_iter().chain(fewer));
@@ -178,56 +180,61 @@ impl PullRequestView {
         let (Some(row), Some(detail)) = (rows.get(index), self.detail.clone()) else { return div().into_any_element() };
         let width = self.width - 2. * INSET;
         let content = match row {
-            SummaryRow::People => self.people(&detail).pt(px(10.)).pb(px(4.)).into_any_element(),
-            SummaryRow::Title { section, is_open, count } => {
-                self.section(*section, *is_open, *count, cx).into_any_element()
+            SummaryRow::People => self.people(&detail, cx).pt(px(10.)).pb(px(4.)),
+            SummaryRow::Title { section, is_open } => self.section(*section, *is_open, cx),
+            SummaryRow::Description => self.description(&detail, width, window, cx).pb(px(INSET)),
+            SummaryRow::Check { index: check_index, check } => {
+                let is_last = !matches!(rows.get(index + 1), Some(SummaryRow::Check { .. }));
+                let row = self.check(("check", *check_index), check, cx);
+                div().when(is_last, |line| line.pb(px(INSET))).child(div().mx(px(-8.)).child(row))
             }
-            SummaryRow::Description => self.description(&detail, width, window, cx).pb(px(INSET)).into_any_element(),
-            SummaryRow::Check { index, check } => {
-                let is_last = matches!(rows.get(index_after(index, &rows)), Some(SummaryRow::Check { .. }));
-                let row = self.check(("check", *index), check, cx);
-                div().mx(px(-8.)).when(!is_last, |line| line.pb(px(8.))).child(row).into_any_element()
-            }
-            SummaryRow::Note(text) => parts::muted(text.clone()).pb(px(INSET)).into_any_element(),
-            SummaryRow::Failed(reason) => self.no_activity(reason, cx).pb(px(INSET)).into_any_element(),
-            SummaryRow::Truncated => {
-                let text = format!("Only some of the comments are here. The rest is on {}.", detail.host_name());
-                div().pb(px(8.)).child(parts::alert(false, None, text.into(), Vec::new())).into_any_element()
+            SummaryRow::Note(text) => parts::muted(text.clone()).pb(px(INSET)),
+            SummaryRow::Failed(reason) => self.no_activity(reason, cx).pb(px(INSET)),
+            SummaryRow::Truncated(count) => {
+                let loaded = if *count == 1 { "1 comment is".into() } else { format!("{count} comments are") };
+                let text = format!(
+                    "This conversation is only partially loaded. {loaded} loaded; open it on the host to read the rest."
+                );
+                div().pb(px(12.)).child(parts::alert(false, None, text.into(), Vec::new()))
             }
             SummaryRow::Said { item, is_open } => {
                 let content = match item {
-                    Item::Comment(comment) => self.remark(comment, width, window, cx),
-                    Item::Thread(conversation) if *is_open => self.conversation(conversation, width, window, cx),
-                    Item::Thread(conversation) => self.closed_conversation(conversation, cx),
+                    _ if is_settled(item) => self.settled(item, *is_open, width, window, cx),
+                    Item::Comment(comment) => self.card(comment, None, false, width, window, cx),
+                    Item::Thread(conversation) => self.conversation(conversation, width, window, cx),
                 };
-                content.pb(px(12.)).into_any_element()
+                div().pb(px(12.)).child(content)
             }
             SummaryRow::More { older, hidden } => {
-                let hidden = if *hidden > 0 { format!(" ({hidden} hidden)") } else { String::new() };
-                let word = format!("Show {}{hidden}", parts::counted((*older).min(SHOWN), "older conversation"));
-                self.wide_button("more-comments", word, |this| this.more_items += SHOWN, cx)
+                let count = (*older).min(SHOWN);
+                let word = format!("Show {} ({hidden} hidden)", parts::counted(count, "older conversation"));
+                let more = |this: &mut Self| this.more_items += SHOWN;
+                self.wide_button("more-comments", word, Tone::Outline, more, cx)
             }
-            SummaryRow::Fewer => self.wide_button(
-                "fewer-comments",
-                format!("Show only {SHOWN} recent conversations"),
-                |this| {
-                    this.more_items = 0;
-                },
-                cx,
-            ),
+            SummaryRow::Fewer => {
+                let word = format!("Show only {SHOWN} recent conversations");
+                self.wide_button("fewer-comments", word, Tone::Ghost, |this| this.more_items = 0, cx)
+            }
         };
         let is_last = index + 1 == rows.len();
         // The round button must not lie over what is last.
-        div().px(px(INSET)).when(is_last, |row| row.pb(px(48.))).child(content).into_any_element()
+        div().px(px(INSET)).when(is_last, |row| row.pb(px(64.))).child(content).into_any_element()
     }
 
-    fn wide_button(&self, id: &'static str, word: String, act: fn(&mut Self), cx: &mut Context<Self>) -> AnyElement {
-        let button = parts::button(id, None, word, Tone::Outline).w_full();
+    fn wide_button(
+        &self,
+        id: &'static str,
+        word: String,
+        tone: Tone,
+        act: fn(&mut Self),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let button = parts::button(id, None, word, tone).w_full();
         let press = cx.listener(move |this, _: &ClickEvent, _, cx| {
             act(this);
             this.rebuild(cx);
         });
-        div().pb(px(12.)).child(parts::live(button, true, press)).into_any_element()
+        div().pb(px(12.)).child(parts::live(button, true, press))
     }
 
     pub(super) fn no_activity(&self, reason: &SharedString, cx: &mut Context<Self>) -> Div {
@@ -244,7 +251,8 @@ impl PullRequestView {
         div().child(parts::alert(true, title, reason.clone(), vec![retry.into_any_element()]))
     }
 
-    fn people(&self, detail: &Detail) -> Div {
+    /// Who reviews it, and its labels.
+    fn people(&self, detail: &Detail, cx: &mut Context<Self>) -> Div {
         let row = |symbol, name: &'static str, content: Div| {
             let name = div()
                 .flex()
@@ -252,46 +260,47 @@ impl PullRequestView {
                 .items_center()
                 .gap(px(6.))
                 .w(px(NAME))
+                .h(px(24.))
                 .text_color(theme().muted)
                 .child(icon(symbol, 14., theme().muted))
                 .child(name);
-            div().flex().items_center().min_h(px(24.)).gap(px(8.)).child(name).child(content.flex_1().min_w_0())
+            let content = content.flex().flex_1().min_w_0().flex_wrap().items_center().min_h(px(24.));
+            div().flex().items_start().min_h(px(24.)).gap(px(8.)).child(name).child(content)
         };
         let reviewers = conversation::reviewers(detail, &self.outcomes);
-        let who = if reviewers.is_empty() {
-            parts::muted("None")
+        let decision = self.decision(detail);
+        let who = if reviewers.is_empty() && decision.is_none() {
+            let is_waiting = self.activity.is_none() && self.activity_error.is_none();
+            div().child(parts::muted(if is_waiting { "…" } else { "None" }))
         } else {
-            let people = reviewers.iter().map(|outcome| {
-                let (symbol, color) = outcome_look(outcome);
-                div()
-                    .flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(parts::person(outcome.actor.as_ref()))
-                    .child(icon(symbol, 12., color).flex_none())
-            });
-            div().flex().flex_wrap().gap_x(px(12.)).gap_y(px(4.)).children(people)
+            let pictures = (!reviewers.is_empty()).then(|| self.reviewer_pictures(&reviewers, cx));
+            div().children(pictures).children(decision)
         };
-        let labels = if detail.labels.is_empty() {
-            parts::muted("None")
-        } else {
-            div().flex().flex_wrap().gap(px(4.)).children(detail.labels.iter().map(parts::label))
-        };
-        div().flex().flex_col().gap(px(8.)).child(row(Icon::Users, "Reviewers", who)).child(row(
-            Icon::Tag,
-            "Labels",
-            labels,
-        ))
+        let can_ask = detail.viewer_permissions.request_reviewers;
+        let ask = detail.lists_reviewers().then(|| self.picker_button(Choosing::Reviewers, can_ask, cx));
+        let reviewers = row(Icon::Users, "Reviewers", who.gap(px(6.)).children(ask));
+        let labels = (!detail.labels.is_empty() || detail.capabilities.labels).then(|| {
+            let chips = detail.labels.iter().enumerate().map(|(index, label)| parts::label(("label", index), label));
+            let none = detail.labels.is_empty().then(|| parts::muted("None"));
+            let can_change = detail.can_change_labels();
+            let change = detail.capabilities.labels.then(|| self.picker_button(Choosing::Labels, can_change, cx));
+            row(Icon::Tag, "Labels", div().gap(px(4.)).children(chips).children(none).children(change))
+        });
+        div().flex().flex_col().gap(px(8.)).child(reviewers).children(labels)
     }
 
     /// The name of a section, which opens and closes it, and what can be done with all of it.
-    fn section(&self, section: Section, is_open: bool, count: Option<usize>, cx: &mut Context<Self>) -> Div {
+    fn section(&self, section: Section, is_open: bool, cx: &mut Context<Self>) -> Div {
+        let count = self
+            .activity
+            .as_ref()
+            .map(|activity| activity.comment_count.unwrap_or_else(|| count_of(&self.items) as u64));
         let name = match (section, count) {
             (Section::Description, _) => "Description".into(),
             (Section::Checks, _) => "Checks".into(),
-            (Section::Comments, None) => "Comments".into(),
-            (Section::Comments, Some(count)) => SharedString::from(format!("Comments ({})", grouped(count as u64))),
+            (Section::Comments, None) if self.activity_error.is_some() => "Comments".into(),
+            (Section::Comments, None) => "Comments (…)".into(),
+            (Section::Comments, Some(count)) => SharedString::from(format!("Comments ({})", grouped(count))),
         };
         let id = section.id();
         let chevron = if is_open { Icon::ChevronDown } else { Icon::ChevronRight };
@@ -300,44 +309,33 @@ impl PullRequestView {
             .flex()
             .flex_1()
             .items_center()
-            .gap(px(6.))
+            .gap(px(4.))
             .py(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme().muted)
             .cursor_pointer()
             .hover(|style| style.text_color(theme().foreground))
-            .child(icon(chevron, 14., theme().muted))
             .child(name)
+            .child(icon(chevron, 14., fade(theme().muted, 0.6)))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(Tab::Summary, &id, cx)));
-        let tools = match section {
-            Section::Description => self.edit_description(cx),
-            Section::Comments if count.is_some_and(|count| count > 0) => Some(self.comment_order(cx)),
-            Section::Checks | Section::Comments => None,
-        };
+        let tools = (section == Section::Comments && !self.items.is_empty()).then(|| self.comment_order(cx));
         div().flex().items_center().child(title).children(tools)
     }
 
-    fn edit_description(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let detail = self.detail.clone().filter(|detail| detail.can_edit() && !self.has_field(&Field::Description))?;
-        let edit = ui::icon_button("edit-description", Icon::Pencil, 24., 12., theme().muted)
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggled.remove(&(Tab::Summary, Section::Description.id()));
-                this.open_field(Field::Description, &detail.body, window, cx);
-            }));
-        Some(div().child(edit))
-    }
-
     fn comment_order(&self, cx: &mut Context<Self>) -> Div {
-        let filter = parts::live(
-            parts::button("filter-comments", Some(Icon::ListFilter), "Filter", Tone::Quiet),
-            true,
-            cx.listener(|this, event: &ClickEvent, _, cx| this.open_filter(event.position(), cx)),
+        let shown = conversation::filtered(&self.items, self.preferences.filter);
+        let word = match count_of(&self.items) - count_of(&shown) {
+            0 => "Filter".into(),
+            hidden => SharedString::from(format!("{} hidden", grouped(hidden as u64))),
+        };
+        let filter = parts::opener(
+            parts::small_button("filter-comments", Some(Icon::ListFilter), word, Tone::Quiet, 12.),
+            cx.listener(|this, at, _, cx| this.open_filter(*at, cx)),
         );
         let is_oldest_first = self.preferences.oldest_first;
         let word = if is_oldest_first { "Oldest first" } else { "Newest first" };
         let order = parts::live(
-            parts::button("comment-order", Some(Icon::ArrowDownUp), word, Tone::Quiet),
+            parts::small_button("comment-order", Some(Icon::ArrowDownUp), word, Tone::Quiet, 12.),
             true,
             cx.listener(move |this, _, _, cx| {
                 this.prefer(|preferences| preferences.oldest_first = !is_oldest_first, cx);
@@ -351,12 +349,17 @@ impl PullRequestView {
         if let Some(field) = self.field_with_buttons(&field, "Describe the changes", "Save", width, window, cx) {
             return div().child(field);
         }
-        let text = match self.text(&detail.body, width, window, cx) {
-            Some(canvas) => div().child(CanvasElement::new(canvas)),
-            None => parts::muted("No description provided.").italic(),
+        const PENCIL: f32 = 24. + 4.;
+        let text = match self.text(&detail.body, width - PENCIL, window, cx) {
+            Some(canvas) => div().child(self.readable(&detail.body, canvas, cx)),
+            None => parts::muted("No description provided.").text_size(px(14.)).line_height(px(22.)).italic(),
         };
-        let reactions = self.reaction_bar(None, cx).map(|bar| bar.mt(px(12.)));
-        div().child(text).children(reactions)
+        let text = text.flex_1().min_w_0();
+        if !detail.can_edit() {
+            return div().child(text);
+        }
+        let pencil = self.pencil("edit-description", "Edit description", Field::Description, detail.body.clone(), cx);
+        with_pencil("description-text", text, pencil)
     }
 
     /// What lies around a comment or a conversation.
@@ -364,27 +367,61 @@ impl PullRequestView {
         div().rounded(px(theme().round(8.))).border_1().border_color(fade(theme().border, 0.6)).overflow_hidden()
     }
 
-    fn remark(&mut self, comment: &Arc<Comment>, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let text = self.comment_text(comment, width - 2. * (PADDING + 1.), window, cx);
-        let head = self.card_head(comment, None, cx);
-        let body = text.map(|text| div().p(px(PADDING)).child(text));
-        div().child(self.frame().child(head).children(body))
-    }
-
-    /// Who wrote it, what they decided, and what the user can do.
-    fn card_head(&self, comment: &Comment, thread: Option<&Arc<Conversation>>, cx: &mut Context<Self>) -> Div {
-        let path = comment.path.as_ref().filter(|_| thread.is_none());
-        div()
+    /// A comment: who wrote it and what can be done with it, and below that what it says.
+    fn card(
+        &mut self,
+        comment: &Comment,
+        conversation: Option<&Arc<Conversation>>,
+        is_reply: bool,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let text = self.comment_text(comment, true, width - 2. * (PADDING + 1.), window, cx);
+        let place = match conversation {
+            Some(conversation) => self.place_of(conversation, cx),
+            None => comment.path.as_ref().filter(|_| !is_reply).map(|path| parts::muted(ui::shared(path)).truncate()),
+        };
+        let fix = if is_reply { None } else { self.fix_button(comment, conversation, cx) };
+        let chat = if is_reply { None } else { self.chat_button(comment, conversation, false, cx) };
+        let tools = div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(8.))
+            .justify_end()
+            .gap(px(4.))
+            .children(fix)
+            .children(conversation.and_then(|conversation| self.resolve_button(conversation, cx)))
+            .children(chat)
+            .children(self.reaction_bar(Some(&comment.id), cx));
+        let head = div()
             .px(px(PADDING))
-            .py(px(8.))
+            .py(px(10.))
             .bg(theme().well)
-            .child(self.byline(comment).children(self.judged_badge(comment)))
-            .child(self.comment_tools(comment, thread, cx))
-            .children(path.map(|path| div().w_full().min_w_0().child(parts::muted(ui::shared(path)).truncate())))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.byline(comment, cx).flex_1())
+                    .child(tools),
+            )
+            .children(place.map(|place| div().mt(px(8.)).child(place)));
+        let body = text.map(|text| div().p(px(PADDING)).child(text));
+        self.frame().child(head).children(body)
+    }
+
+    /// Who wrote it, when, and what they decided.
+    fn byline(&self, comment: &Comment, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(px(8.))
+            .child(self.person(format!("author-{}", comment.id), comment.author.as_ref(), cx))
+            .child(self.time(comment, 12., cx))
+            .children(self.judged_badge(comment))
     }
 
     fn conversation(
@@ -394,67 +431,95 @@ impl PullRequestView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let root = &conversation.root;
-        let text = self.comment_text(root, width - 2. * (PADDING + 1.), window, cx);
-        let close = conversation.thread.is_resolved.then(|| self.fold_button(conversation, true, cx));
-        let place = self.place_of(conversation, cx).unwrap_or_else(|| parts::muted("Overview"));
-        let place = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(PADDING))
-            .pb(px(6.))
-            .bg(theme().well)
-            .child(place.flex_1())
-            .children(conversation.thread.is_resolved.then(resolved))
-            .children(self.resolve_button(conversation, cx))
-            .children(close);
-        let card = self
-            .frame()
-            .child(self.card_head(root, Some(conversation), cx))
-            .child(place)
-            .children(text.map(|text| div().p(px(PADDING)).child(text)));
-        let replies = self.replies(conversation, width - INDENT, window, cx);
-        let tools = self.reply_tools(conversation, width - INDENT, window, cx);
-        let has_more = !replies.is_empty() || tools.is_some();
-        let below = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .ml(px(16.))
-            .mt(px(8.))
-            .pl(px(12.))
-            .border_l_2()
-            .border_color(fade(theme().border, 0.6))
-            .children(replies)
-            .children(tools);
-        div().child(card).when(has_more, |talk| talk.child(below))
+        let card = self.card(&conversation.root, Some(conversation), false, width, window, cx);
+        div().child(card).children(self.replies(conversation, width, window, cx).map(|replies| replies.mt(px(8.))))
     }
 
-    fn fold_button(&self, conversation: &Arc<Conversation>, is_open: bool, cx: &mut Context<Self>) -> AnyElement {
-        let id = conversation.thread.id.clone();
-        let (symbol, word) = if is_open { (Icon::ChevronUp, "Hide") } else { (Icon::ChevronDown, "Show") };
-        let button = parts::button(SharedString::from(format!("fold-{id}")), Some(symbol), word, Tone::Quiet);
-        parts::live(button, true, cx.listener(move |this, _, _, cx| this.toggle(Tab::Summary, &id, cx)))
-            .into_any_element()
+    /// The replies below a comment, each in its own frame.
+    fn replies(
+        &mut self,
+        conversation: &Conversation,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let replies = conversation.replies.iter();
+        let mut cards: Vec<Div> =
+            replies.map(|reply| self.card(reply, None, true, width - INDENT, window, cx)).collect();
+        cards.extend(self.more_replies(conversation));
+        let list = div().flex().flex_col().gap(px(8.)).ml(px(16.)).pl(px(12.)).border_l_2();
+        (!cards.is_empty()).then(|| list.border_color(fade(theme().border, 0.6)).children(cards))
     }
 
     /// One that is settled only takes a line, and the beginning of what it was about.
-    fn closed_conversation(&self, conversation: &Arc<Conversation>, cx: &mut Context<Self>) -> Div {
-        let root = &conversation.root;
-        let start = conversation::visible_body(&root.body).and_then(|body| body.lines().find(|line| !line.is_empty()));
-        let head = div()
+    fn settled(&mut self, item: &Item, is_open: bool, width: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let Some(first) = item.comments().next() else { return div() };
+        let conversation = if let Item::Thread(conversation) = item { Some(conversation) } else { None };
+        let replies = conversation.map_or(0, |talk| talk.replies.len() + talk.missing);
+        let replies = (replies > 0).then(|| {
+            let word = if replies == 1 { "1 reply".into() } else { format!("{replies} replies") };
+            parts::muted(word).flex_none()
+        });
+        let by = div()
             .flex()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap(px(8.))
-            .child(self.byline(root).child(resolved()))
-            .child(self.fold_button(conversation, false, cx));
-        let card = self
-            .frame()
-            .p(px(PADDING))
-            .child(head)
-            .children(start.map(|start| ui::cut_off(start.to_owned()).mt(px(6.)).text_color(theme().muted)));
-        div().child(card)
+            .child(self.person(format!("author-{}", first.id), first.author.as_ref(), cx))
+            .child(self.time(first, 12., cx))
+            .children(replies);
+        let is_resolved = conversation.is_some_and(|talk| talk.thread.is_resolved);
+        let id = item.id().clone();
+        let status = div()
+            .id(SharedString::from(format!("fold-{id}")))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(theme().round(6.)))
+            .text_color(theme().muted)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme().accent).text_color(theme().foreground))
+            .child(if is_resolved { "Resolved" } else { "Review dismissed" })
+            .child(icon(if is_open { Icon::ChevronUp } else { Icon::ChevronDown }, 14., theme().muted))
+            .on_click({
+                let id = id.clone();
+                cx.listener(move |this, _, _, cx| this.toggle(Tab::Summary, &id, cx))
+            });
+        let tools = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(4.))
+            .children(conversation.and_then(|talk| self.resolve_button(talk, cx)))
+            .child(status)
+            .children(self.chat_button(first, conversation, false, cx))
+            .children(self.reaction_bar(Some(&first.id), cx));
+        let place = conversation.and_then(|talk| self.place_of(talk, cx)).map(|place| div().mt(px(8.)).child(place));
+        let head = div().flex().flex_wrap().items_center().gap(px(8.)).child(by).child(tools);
+        let card = self.frame().p(px(PADDING)).child(head).children(place);
+        if is_open {
+            let inner = width - 2. * (PADDING + 1.);
+            let text = self.comment_text(first, true, inner, window, cx).map(|text| div().mt(px(12.)).child(text));
+            let replies = conversation.and_then(|talk| self.replies(talk, inner, window, cx));
+            return card.children(text).children(replies.map(|replies| replies.mt(px(12.))));
+        }
+        let start = visible_body(&first.body).and_then(|body| body.lines().find(|line| !line.trim().is_empty()));
+        let start = start.map(|start| {
+            div()
+                .id(SharedString::from(format!("start-{id}")))
+                .mt(px(8.))
+                .text_color(theme().muted)
+                .cursor_pointer()
+                .hover(|style| style.text_color(theme().foreground))
+                .child(ui::cut_off(start.trim().to_owned()))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(Tab::Summary, &id, cx)))
+        });
+        card.children(start)
     }
 
     pub(super) fn open_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -463,35 +528,25 @@ impl PullRequestView {
     }
 }
 
-fn resolved() -> Div {
-    let color = theme().success;
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(4.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
-        .child(icon(Icon::CircleCheck, 12., color))
-        .child("Resolved")
-}
-
-/// Where the row after a check is, if that is one, too.
-fn index_after(check: &usize, rows: &[SummaryRow]) -> usize {
-    let first = rows.iter().position(|row| matches!(row, SummaryRow::Check { .. })).unwrap_or(rows.len());
-    first + check + 1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn rows_are_the_same_while_they_are_about_the_same() {
-        let title = |section, is_open| SummaryRow::Title { section, is_open, count: None };
+        let title = |section, is_open| SummaryRow::Title { section, is_open };
         assert!(title(Section::Checks, true).is_same(&title(Section::Checks, false)));
         assert!(!title(Section::Checks, true).is_same(&title(Section::Comments, true)));
         assert!(SummaryRow::Note("a".into()).is_same(&SummaryRow::Note("b".into())));
         assert!(!SummaryRow::Fewer.is_same(&SummaryRow::People));
+    }
+
+    #[test]
+    fn dismissed_reviews_are_settled() {
+        let item = |state: &str| {
+            let json = format!(r#"{{"id":"1","body":"","createdAt":"2026-01-01T00:00:00Z","reviewState":"{state}"}}"#);
+            Item::Comment(Arc::new(serde_json::from_str(&json).expect("a comment")))
+        };
+        assert!(is_settled(&item("DISMISSED")) && !is_settled(&item("APPROVED")));
     }
 }

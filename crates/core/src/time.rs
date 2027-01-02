@@ -181,6 +181,19 @@ impl Clock {
         self.twelve_hour
     }
 
+    /// The day and the time to the second, such as "1/2/2027, 3:04:05 PM".
+    pub fn full(&self, at: Ts) -> String {
+        let Ok(at) = Timestamp::from_millisecond(at.0) else { return String::new() };
+        let at = at.to_zoned(self.zone.clone());
+        let (minute, second) = (at.minute(), at.second());
+        if !self.twelve_hour {
+            return format!("{}, {:02}:{minute:02}:{second:02}", at.date(), at.hour());
+        }
+        let hour = if at.hour() % 12 == 0 { 12 } else { at.hour() % 12 };
+        let half = if at.hour() < 12 { "AM" } else { "PM" };
+        format!("{}/{}/{}, {hour}:{minute:02}:{second:02} {half}", at.month(), at.day(), at.year())
+    }
+
     /// The time alone today, "yesterday at 3:06 PM" the day before, and with the date earlier.
     pub fn day_aware(&self, at: Ts, now: Ts) -> String {
         let (Ok(at), Ok(now)) = (Timestamp::from_millisecond(at.0), Timestamp::from_millisecond(now.0)) else {
@@ -290,5 +303,13 @@ mod tests {
         let clock = Clock::new(TimeZone::UTC, false);
         assert_eq!(clock.day_aware(ts("2026-12-31T00:06:00.000Z"), now), "00:06");
         assert_eq!(clock.day_aware(ts("2026-12-01T12:06:00.000Z"), now), "2026-12-01 12:06");
+    }
+
+    #[test]
+    fn a_full_time_has_its_day_and_seconds() {
+        let full = |twelve_hour, at| Clock::new(TimeZone::UTC, twelve_hour).full(ts(at));
+        assert_eq!(full(true, "2027-01-02T15:04:05.000Z"), "1/2/2027, 3:04:05 PM");
+        assert_eq!(full(true, "2027-01-02T00:04:05.000Z"), "1/2/2027, 12:04:05 AM");
+        assert_eq!(full(false, "2027-01-02T05:04:05.000Z"), "2027-01-02, 05:04:05");
     }
 }

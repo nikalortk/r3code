@@ -72,6 +72,30 @@ pub struct File {
     pub rows: Vec<Row>,
 }
 
+/// What stands next to each other when the two versions of a file do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    /// A row over the whole width.
+    Whole(usize),
+    /// A row of the old version and one of the new.
+    Halves(Option<usize>, Option<usize>),
+}
+
+impl Shown {
+    /// The rows in it. What did not change is in both versions, but only once in here.
+    pub fn rows(self) -> impl Iterator<Item = usize> {
+        let (first, second) = match self {
+            Self::Whole(row) => (Some(row), None),
+            Self::Halves(old, new) => (old, new.filter(|_| new != old)),
+        };
+        first.into_iter().chain(second)
+    }
+}
+
+/// The longest run of changes in which lines are compared with each other. It takes time and room
+/// that grow with the square of it.
+const MOST_COMPARED: usize = 1000;
+
 /// The colours of a file: for each row, the kinds of its parts.
 pub type Colors = Vec<Box<[Token]>>;
 
@@ -83,6 +107,82 @@ impl File {
     /// The row that a conversation is about, if the changes show it.
     pub fn row_at(&self, place: Place) -> Option<usize> {
         self.rows.iter().position(|row| row.line.is_at(place))
+    }
+
+    /// How the rows stand on the page. A file that is new or gone has nothing to stand next to.
+    pub fn shown(&self, is_split: bool) -> Vec<Shown> {
+        if !is_split || matches!(self.status, Status::Added | Status::Deleted) {
+            return (0..self.rows.len()).map(Shown::Whole).collect();
+        }
+        let mut shown = Vec::with_capacity(self.rows.len());
+        let mut at = 0;
+        while at < self.rows.len() {
+            let (old, new) = self.run(at);
+            if old.is_empty() && new.is_empty() {
+                let is_gap = matches!(self.rows[at].kind, RowKind::Gap(_));
+                shown.push(if is_gap { Shown::Whole(at) } else { Shown::Halves(Some(at), Some(at)) });
+                at += 1;
+                continue;
+            }
+            at = new.end;
+            let (mut old, mut new) = (old, new);
+            loop {
+                match (old.next(), new.next()) {
+                    (None, None) => break,
+                    (old, new) => shown.push(Shown::Halves(old, new)),
+                }
+            }
+        }
+        shown
+    }
+
+    /// The lines that are gone from here on, and those that took their place.
+    fn run(&self, from: usize) -> (Range<usize>, Range<usize>) {
+        let count = |from: usize, kind| self.rows[from..].iter().take_while(|row| row.kind == kind).count();
+        let middle = from + count(from, RowKind::Deleted);
+        (from..middle, middle..middle + count(middle, RowKind::Added))
+    }
+
+    /// The same changes without those that only moved spaces around, and for each row the one it
+    /// was before.
+    pub fn without_spaces(&self) -> (Self, Vec<usize>) {
+        let bare = |row: usize| self.text(&self.rows[row]).split_whitespace().collect::<String>();
+        let mut file = Self { rows: Vec::with_capacity(self.rows.len()), ..self.clone() };
+        let mut from = Vec::with_capacity(self.rows.len());
+        let mut at = 0;
+        while at < self.rows.len() {
+            let (old, new) = self.run(at);
+            if old.is_empty() && new.is_empty() {
+                from.push(at);
+                file.rows.push(self.rows[at].clone());
+                at += 1;
+                continue;
+            }
+            at = new.end;
+            let (left, right): (Vec<_>, Vec<_>) = (old.clone().map(bare).collect(), new.clone().map(bare).collect());
+            let (mut old, mut new) = (old, new);
+            for (left, right) in same(&left, &right) {
+                let (left, right) = (old.end - left, new.end - right);
+                for row in old.by_ref().take_while(|&row| row < left).chain(new.by_ref().take_while(|&row| row < right))
+                {
+                    from.push(row);
+                    file.rows.push(self.rows[row].clone());
+                }
+                let line = Line { old: self.rows[left].line.old, new: self.rows[right].line.new };
+                from.push(right);
+                file.rows.push(Row { kind: RowKind::Context, line, text: self.rows[right].text.clone() });
+            }
+            for row in old.chain(new) {
+                from.push(row);
+                file.rows.push(self.rows[row].clone());
+            }
+        }
+        let count = |kind| file.rows.iter().filter(|row| row.kind == kind).count() as u64;
+        // What the host left out has no lines to count.
+        if !self.rows.is_empty() {
+            (file.additions, file.deletions) = (count(RowKind::Added), count(RowKind::Deleted));
+        }
+        (file, from)
     }
 
     /// How many digits the longest line number has.
@@ -129,6 +229,38 @@ impl File {
             }
         }
     }
+}
+
+/// The lines that are in both versions, in their order. Each is given by how many lines are left
+/// from there on.
+fn same(old: &[String], new: &[String]) -> Vec<(usize, usize)> {
+    if old.is_empty() || new.is_empty() || old.len().max(new.len()) > MOST_COMPARED {
+        return Vec::new();
+    }
+    // How many lines are in both from each place on.
+    let width = new.len() + 1;
+    let mut common = vec![0u16; (old.len() + 1) * width];
+    for (left, line) in old.iter().enumerate().rev() {
+        for (right, other) in new.iter().enumerate().rev() {
+            let at = left * width + right;
+            common[at] =
+                if line == other { common[at + width + 1] + 1 } else { common[at + width].max(common[at + 1]) };
+        }
+    }
+    let (mut left, mut right) = (0, 0);
+    let mut same = Vec::new();
+    while left < old.len() && right < new.len() {
+        let at = left * width + right;
+        if old[left] == new[right] {
+            same.push((old.len() - left, new.len() - right));
+            (left, right) = (left + 1, right + 1);
+        } else if common[at + width] >= common[at + 1] {
+            left += 1;
+        } else {
+            right += 1;
+        }
+    }
+    same
 }
 
 /// Cuts the colours of a text into those of its lines.
@@ -487,5 +619,51 @@ Binary files a/logo.png and /dev/null differ
         assert_eq!(language("docker/Dockerfile"), "dockerfile");
         assert_eq!(language(".gitignore"), "ini");
         assert_eq!(language("LICENSE"), "");
+    }
+
+    fn changed(lines: &str) -> File {
+        let old = lines.lines().filter(|line| !line.starts_with('+')).count();
+        let new = lines.lines().filter(|line| !line.starts_with('-')).count();
+        files(&format!("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,{old} +1,{new} @@\n{lines}")).remove(0)
+    }
+
+    #[test]
+    fn both_versions_stand_next_to_each_other() {
+        let file = changed(" a\n-b\n-c\n+d\n e\n+f\n");
+        let halves = |old, new| Shown::Halves(old, new);
+        let expected = [
+            halves(Some(0), Some(0)),
+            halves(Some(1), Some(3)),
+            halves(Some(2), None),
+            halves(Some(4), Some(4)),
+            halves(None, Some(5)),
+        ];
+        assert_eq!(file.shown(true), expected);
+        assert_eq!(file.shown(false), (0..6).map(Shown::Whole).collect::<Vec<_>>());
+        assert_eq!(halves(Some(1), Some(1)).rows().collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn new_files_have_no_other_half() {
+        let file = File { status: Status::Added, ..changed("+a\n+b\n") };
+        assert_eq!(file.shown(true), [Shown::Whole(0), Shown::Whole(1)]);
+    }
+
+    #[test]
+    fn moved_spaces_are_no_change() {
+        let file = changed(" a\n-b(c)\n-  d\n-e\n+f\n+if b( c )\n+b( c )\n+d\n");
+        let (bare, from) = file.without_spaces();
+        let rows: Vec<_> = bare.rows.iter().map(|row| (row.kind, bare.text(row), row.line.old, row.line.new)).collect();
+        let expected = [
+            (RowKind::Context, "a", Some(1), Some(1)),
+            (RowKind::Added, "f", None, Some(2)),
+            (RowKind::Added, "if b( c )", None, Some(3)),
+            (RowKind::Context, "b( c )", Some(2), Some(4)),
+            (RowKind::Context, "d", Some(3), Some(5)),
+            (RowKind::Deleted, "e", Some(4), None),
+        ];
+        assert_eq!(rows, expected);
+        assert_eq!(from, [0, 4, 5, 6, 7, 3]);
+        assert_eq!((bare.additions, bare.deletions), (2, 1));
     }
 }

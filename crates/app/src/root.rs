@@ -13,8 +13,8 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 use gpui::{
     AnyElement, AnyView, App, AppContext, BoxShadow, ClipboardItem, Context, DismissEvent, Div, DragMoveEvent, Entity,
     ExternalPaths, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    NavigationDirection, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, Task, Window, actions, div, point, prelude::FluentBuilder, px,
+    NavigationDirection, ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
+    Task, Window, actions, div, point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     add_project::{Cloning, Setup, Sites},
@@ -53,7 +53,7 @@ use crate::{
     images::{Images, Picture},
     landing::{Place, landing},
     look::Look,
-    menu::{Choice, Item, Menu},
+    menu::{Anchor, Choice, Item, Menu},
     model_picker::{self, Chosen, ModelPicker},
     panes::OnAct,
     project_picker::{Picked, ProjectPicker},
@@ -921,16 +921,18 @@ impl Root {
 
     fn open_menu(
         &mut self,
-        at: Point<Pixels>,
+        at: impl Into<Anchor>,
         groups: Vec<Vec<Item>>,
         choose: impl Fn(&mut Self, &Choice, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let menu = cx.new(|cx| Menu::new(at, groups, window, cx));
+        let menu = cx.new(|cx| Menu::new(at.into(), groups, window, cx));
         cx.subscribe_in(&menu, window, Self::dismiss::<Menu>).detach();
         cx.subscribe_in(&menu, window, move |this, _, choice: &Choice, window, cx| {
-            this.close_overlay(window, cx);
+            if !choice.stays() {
+                this.close_overlay(window, cx);
+            }
             choose(this, choice, window, cx);
         })
         .detach();

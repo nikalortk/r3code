@@ -4,9 +4,9 @@ use std::{sync::Arc, time::Duration};
 
 use gpui::{
     AnyElement, App, AppContext, BoxShadow, ClickEvent, Context, Div, ElementId, Entity, EventEmitter, FontWeight,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
-    img, point, prelude::FluentBuilder, px, transparent_black,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Point, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, img, point, prelude::FluentBuilder, px, transparent_black,
 };
 use r3code_core::{
     groups::{Group, Listed},
@@ -560,9 +560,10 @@ impl SidebarView {
                         url.iter().for_each(|url| cx.open_url(url));
                     }
                 })
-                .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
                     cx.stop_propagation();
-                    let held = event.modifiers();
+                    // Without the keyboard, the window does not hear that a key was let go.
+                    let held = if window.is_window_active() { event.modifiers() } else { Modifiers::default() };
                     match &url {
                         Some(url) if held.secondary(cx) || held.shift || held.alt => cx.open_url(url),
                         _ => cx.emit(SidebarEvent::OpenPullRequest(id.clone())),

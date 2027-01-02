@@ -20,6 +20,13 @@ impl Check {
         matches!(self.status, CheckStatus::Failure | CheckStatus::Cancelled)
     }
 
+    /// Whether a run of GitHub's waits until someone lets it start.
+    pub fn is_workflow_approval(&self) -> bool {
+        let run = self.url.as_deref().and_then(|url| url.split_once("/actions/runs/"));
+        self.status == CheckStatus::ActionRequired
+            && run.is_some_and(|(_, run)| run.starts_with(|c: char| c.is_ascii_digit()))
+    }
+
     pub fn is_pending(&self) -> bool {
         matches!(self.status, CheckStatus::Pending | CheckStatus::ActionRequired)
     }
@@ -33,8 +40,10 @@ impl Overall {
             Self::Failing
         } else if checks.iter().any(Check::is_pending) {
             Self::Pending
-        } else {
+        } else if checks.iter().any(|check| check.status == CheckStatus::Success) {
             Self::Passing
+        } else {
+            Self::None
         }
     }
 }
@@ -42,29 +51,24 @@ impl Overall {
 /// "3 of 7 failing" or "All checks passed".
 pub fn describe(checks: &[Check]) -> String {
     let count = |is: fn(&Check) -> bool| checks.iter().filter(|check| is(check)).count();
+    let counted = |count: usize, one: &str| format!("{count} {one}{}", if count == 1 { "" } else { "s" });
     let total = checks.len();
-    if total == 0 {
-        return "No checks reported".into();
-    }
-    let running = count(|check| check.status == CheckStatus::Pending);
-    let waiting = count(|check| check.status == CheckStatus::ActionRequired);
     let failed = count(Check::is_failed);
-    let mut parts = Vec::new();
-    if running > 0 {
-        parts.push(format!("{running} of {total} running"));
-    }
-    if waiting > 0 {
-        parts.push(format!("{waiting} of {total} awaiting action"));
-    }
-    if failed > 0 {
-        parts.push(if parts.is_empty() { format!("{failed} of {total} failing") } else { format!("{failed} failed") });
-    }
-    if !parts.is_empty() {
-        return parts.join(" · ");
-    }
-    match count(|check| check.status == CheckStatus::Success) {
-        passed if passed == total => "All checks passed".into(),
-        passed => format!("{passed} of {total} passing"),
+    let workflows = count(Check::is_workflow_approval);
+    let others = count(|check| check.status == CheckStatus::ActionRequired) - workflows;
+    let running = count(|check| check.status == CheckStatus::Pending);
+    let passed = count(|check| check.status == CheckStatus::Success);
+    match () {
+        () if total == 0 => "No checks reported".into(),
+        () if failed > 0 => format!("{failed} of {total} failing"),
+        () if workflows > 0 && others > 0 => {
+            format!("{} and {} awaiting action", counted(workflows, "workflow"), counted(others, "check"))
+        }
+        () if workflows > 0 => format!("{} awaiting approval", counted(workflows, "workflow")),
+        () if others > 0 => format!("{} awaiting action", counted(others, "check")),
+        () if running > 0 => format!("{running} of {total} running"),
+        () if passed == total => "All checks passed".into(),
+        () => format!("{passed} of {total} passing"),
     }
 }
 
@@ -207,6 +211,15 @@ impl Detail {
         self.capabilities.review.inline_comment && self.viewer_permissions.comment
     }
 
+    /// Whether there is a list of people to ask for a review.
+    pub fn lists_reviewers(&self) -> bool {
+        self.capabilities.reviewers.request && self.capabilities.reviewers.list_candidates
+    }
+
+    pub fn can_change_labels(&self) -> bool {
+        self.capabilities.labels && self.viewer_permissions.labels.unwrap_or(true)
+    }
+
     /// The verdicts a review can have.
     pub fn verdicts(&self) -> Vec<Verdict> {
         let allowed = &self.viewer_permissions.verdicts;
@@ -305,13 +318,11 @@ mod tests {
             (&[][..], Overall::None, "No checks reported"),
             (&["success", "success"], Overall::Passing, "All checks passed"),
             (&["success", "skipped", "neutral"], Overall::Passing, "1 of 3 passing"),
+            (&["skipped"], Overall::None, "0 of 1 passing"),
             (&["success", "pending"], Overall::Pending, "1 of 2 running"),
+            (&["action-required", "pending"], Overall::Pending, "1 check awaiting action"),
             (&["failure", "success", "cancelled"], Overall::Failing, "2 of 3 failing"),
-            (
-                &["failure", "pending", "action-required"],
-                Overall::Failing,
-                "1 of 3 running · 1 of 3 awaiting action · 1 failed",
-            ),
+            (&["failure", "pending", "action-required"], Overall::Failing, "1 of 3 failing"),
         ] {
             let checks = checks(statuses);
             assert_eq!((Overall::of(&checks), &*describe(&checks)), (overall, text));
