@@ -611,7 +611,13 @@ impl PullRequestView {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key != "escape" {
+        let key = event.keystroke.key.as_str();
+        // Fields of one line leave this key to whoever shows them.
+        if key == "enter" && self.is_writing(&Field::Title, window, cx) {
+            cx.stop_propagation();
+            return self.submit(&Field::Title, window, cx);
+        }
+        if key != "escape" {
             return;
         }
         if self.armed.take().is_some() {

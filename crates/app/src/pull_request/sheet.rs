@@ -1,6 +1,6 @@
 //! Paints the lines of a file's changes. Elements for each of them would take too long.
 
-use std::ops::Range;
+use std::{iter, ops::Range};
 
 use gpui::{App, Bounds, Hsla, Pixels, Point, ShapedLine, SharedString, TextRun, Window, fill, point, px, size};
 use r3code_core::{
@@ -66,7 +66,7 @@ fn expand(line: &str, tokens: &[Token]) -> (String, Vec<Token>) {
         }
         if letter == '\t' {
             let width = TAB - column % TAB;
-            text.extend(std::iter::repeat_n(' ', width));
+            text.extend(iter::repeat_n(' ', width));
             column += width;
         } else {
             text.push(letter);
@@ -119,7 +119,7 @@ impl Sheet {
             let (text, tokens) = expand(file.text(row), tokens);
             let parts = match wrap {
                 Some(width) => code_lines(&text, (width - gutter - SPACE).max(80.), SIZE, window, fonts),
-                None => Vec::from_iter([0..text.len()]),
+                None => iter::once(0..text.len()).collect(),
             };
             let mut parts: Vec<_> = parts.into_iter().map(|part| shape(&text, part, &tokens, window, fonts)).collect();
             if parts.is_empty() {

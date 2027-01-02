@@ -3,9 +3,9 @@
 use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, MouseMoveEvent,
-    ParentElement, Pixels, Point, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    canvas, div, list, prelude::FluentBuilder, px,
+    AnyElement, Bounds, ClickEvent, Context, Div, FontWeight, HitboxBehavior, InteractiveElement, IntoElement,
+    MouseMoveEvent, ParentElement, Pixels, Point, ScrollEvent, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window, canvas, div, list, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     client::{Command, DiffEvent, DiffRequest},
@@ -147,7 +147,7 @@ pub struct Code {
     sheets: FxHashMap<(usize, usize), Rc<Sheet>>,
     /// How far the code of a file is scrolled to the side, and how wide it is.
     moved: FxHashMap<usize, (f32, f32)>,
-    /// The line that the pointer is on.
+    /// The line that the pointer moved to last.
     hovered: Option<(usize, usize)>,
 }
 
@@ -562,7 +562,8 @@ impl PullRequestView {
             }
         };
         let is_last = index + 1 == rows.len();
-        content.when(is_last, |row| row.pb(px(56.))).into_any_element()
+        // The list does not count the margins of a row itself.
+        div().when(is_last, |row| row.pb(px(56.))).child(content).into_any_element()
     }
 
     /// The name of a file, which opens and closes it, and whether the user has read it.
@@ -616,6 +617,7 @@ impl PullRequestView {
                     this.change(Kind::Viewed { path, is_viewed: !is_viewed }, cx);
                 }))
         });
+        let has_lines = file.additions + file.deletions > 0;
         let path_to_fold = file.path.clone();
         let chevron = if is_open { Icon::ChevronDown } else { Icon::ChevronRight };
         let header = div()
@@ -631,7 +633,7 @@ impl PullRequestView {
             .child(icon(chevron, 14., theme().muted).flex_none())
             .child(icon(symbol, 14., color).flex_none())
             .child(path)
-            .child(parts::lines(file.additions, file.deletions, 11., &fonts))
+            .children(has_lines.then(|| parts::lines(file.additions, file.deletions, 11., &fonts)))
             .children(viewed)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.code.folded.insert(path_to_fold.clone(), is_open);
@@ -653,7 +655,6 @@ impl PullRequestView {
         let can_comment =
             self.code.commit.is_none() && self.detail.as_ref().is_some_and(|detail| detail.can_comment_on_lines());
         let moved = self.code.moved.get(&file).map_or(0., |(moved, _)| *moved);
-        let marked = self.code.hovered.filter(|(of, _)| *of == file && can_comment).map(|(_, row)| row);
         let place = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let row_at = {
             let (place, sheet) = (place.clone(), sheet.clone());
@@ -665,8 +666,17 @@ impl PullRequestView {
         let hover = row_at.clone();
         let height = sheet.height();
         let painted = canvas(
-            move |bounds, _, _| place.set(bounds),
-            move |bounds, (), window, cx| sheet.paint(bounds, moved, marked, window, cx),
+            move |bounds, window, _| {
+                place.set(bounds);
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+            },
+            move |bounds, hitbox, window, cx| {
+                // The lines may have moved below the pointer, so this asks where it is now.
+                let inside = window.mouse_position() - bounds.origin;
+                let marked = sheet.row_at((f32::from(inside.x), f32::from(inside.y))).map(|(row, _)| row);
+                let marked = marked.filter(|_| can_comment && hitbox.is_hovered(window));
+                sheet.paint(bounds, moved, marked, window, cx);
+            },
         );
         let lines = div()
             .id(SharedString::from(format!("lines-{file}-{}", rows.start)))

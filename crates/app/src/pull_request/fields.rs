@@ -86,10 +86,14 @@ impl PullRequestView {
         }
     }
 
+    /// Whether a field has the keys.
+    pub(super) fn is_writing(&self, field: &Field, window: &Window, cx: &Context<Self>) -> bool {
+        self.fields.get(field).is_some_and(|editor| editor.read(cx).focus_handle().is_focused(window))
+    }
+
     /// Leaves the field that has the keys. Returns whether there was one.
     pub(super) fn leave_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let has_keys = |editor: &gpui::Entity<Editor>| editor.read(cx).focus_handle().is_focused(window);
-        let field = self.fields.iter().find(|(_, editor)| has_keys(editor)).map(|(field, _)| field.clone());
+        let field = self.fields.keys().find(|field| self.is_writing(field, window, cx)).cloned();
         let Some(field) = field else { return false };
         self.drop_field(&field, window, cx);
         true
@@ -103,8 +107,12 @@ impl PullRequestView {
             Kind::Rewrite { comment, .. } => Field::Comment(comment.clone()),
             Kind::Reply { thread, .. } => Field::Reply(thread.clone()),
             Kind::Comment(_) => Field::Talk,
-            Kind::Review { .. } => {
-                self.review.comments.clear();
+            Kind::Review { body, comments, .. } => {
+                // An approval with the button leaves alone what the user is still writing.
+                self.review.comments.retain(|comment| !comments.contains(comment));
+                if !self.review.comments.is_empty() || self.written(&Field::Review, cx).trim_end() != &**body {
+                    return;
+                }
                 Field::Review
             }
             Kind::Run { .. } | Kind::Resolve { .. } | Kind::React { .. } | Kind::Viewed { .. } => return,

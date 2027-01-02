@@ -214,8 +214,7 @@ impl PullRequestView {
         }
     }
 
-    /// Whether the user can approve it with one button, or already did. What they are writing for
-    /// a review would be lost that way.
+    /// Whether the user can approve it with one button, or already did.
     pub(super) fn own_review(&self) -> Option<OwnReview> {
         self.activity.as_ref()?;
         self.detail.as_ref()?.own_review(&self.outcomes)
