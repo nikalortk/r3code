@@ -23,6 +23,9 @@ pub enum Error {
     TimedOut,
     #[error("The server answered with {0}")]
     Status(StatusCode),
+    /// The server said why.
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Requests `path` from `host`, such as "127.0.0.1:3773".
@@ -34,9 +37,18 @@ pub async fn get(host: &str, path: &str, token: Option<&str>) -> Result<Bytes, E
     timeout(TIMEOUT, send(host, request, Bytes::new())).await.map_err(|_| Error::TimedOut)?
 }
 
-/// Hands a file over to `host`.
-pub async fn post(host: &str, path: &str, content_type: &str, body: Bytes) -> Result<Bytes, Error> {
-    let request = Request::post(path).header(header::CONTENT_TYPE, content_type);
+/// Hands something over to `host`, such as a file.
+pub async fn post(
+    host: &str,
+    path: &str,
+    content_type: &str,
+    body: Bytes,
+    token: Option<&str>,
+) -> Result<Bytes, Error> {
+    let mut request = Request::post(path).header(header::CONTENT_TYPE, content_type);
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
     timeout(UPLOAD_TIMEOUT, send(host, request, body)).await.map_err(|_| Error::TimedOut)?
 }
 
@@ -51,9 +63,34 @@ async fn send(host: &str, request: request::Builder, body: Bytes) -> Result<Byte
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(unreachable)?;
     tokio::spawn(connection);
     let response = sender.send_request(request).await.map_err(unreachable)?;
-    if !response.status().is_success() {
-        return Err(Error::Status(response.status()));
+    let status = response.status();
+    let body = Limited::new(response.into_body(), MAX_BODY).collect().await;
+    if !status.is_success() {
+        let reason = body.ok().and_then(|body| reason(&body.to_bytes()));
+        return Err(reason.map_or(Error::Status(status), Error::Refused));
     }
-    let body = Limited::new(response.into_body(), MAX_BODY).collect().await.map_err(|_| Error::Unreachable)?;
-    Ok(body.to_bytes())
+    Ok(body.map_err(|_| Error::Unreachable)?.to_bytes())
+}
+
+/// What an error says, if it says anything.
+fn reason(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Refusal {
+        message: String,
+    }
+    let refusal: Refusal = serde_json::from_slice(body).ok()?;
+    Some(refusal.message).filter(|message| !message.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_say_why_if_the_server_does() {
+        assert_eq!(reason(br#"{"_tag":"PullRequestError","message":"Rate limited"}"#).as_deref(), Some("Rate limited"));
+        for body in [&br#"{"message":" "}"#[..], b"{}", b"<html>", b""] {
+            assert_eq!(reason(body), None);
+        }
+    }
 }

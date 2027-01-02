@@ -10,6 +10,7 @@ use r3code_core::{
     file_link::FileRef,
     files::{self, Answer, Kind, crumbs, folder_of, from_root, is_elsewhere, name_of, whole_path},
     model::Id,
+    pull_request::Target,
     terminal::panels::{Page, Side},
 };
 use rustc_hash::FxHashMap;
@@ -101,7 +102,7 @@ impl Root {
     }
 
     /// The part of the panel's tab that shows, if the panel is open.
-    fn panel_page(&self) -> Option<&Page> {
+    pub(super) fn panel_page(&self) -> Option<&Page> {
         self.panels().filter(|panels| panels.is_panel_open)?.layout(Side::Panel).active()
     }
 
@@ -136,7 +137,7 @@ impl Root {
 
     pub(super) fn focus_file_page(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) {
         match page {
-            Page::Terminal(_) => {}
+            Page::Terminal(_) | Page::PullRequest(_) => {}
             Page::Explorer => {
                 if let Some(explorer) = self.explorer() {
                     explorer.update(cx, |explorer, cx| explorer.focus(window, cx));
@@ -359,10 +360,20 @@ impl Root {
         cx.notify();
     }
 
-    /// Opens a file or a folder in the panel, and what is on the web in the browser. `folder` is where
+    /// Opens a file, a folder or a pull request in the panel, and what else is on the web in the browser. `folder` is where
     /// the link is, for one in a file. Otherwise it starts from the folder of the thread.
     pub(super) fn follow_link(&mut self, url: &str, folder: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(file), Some(root)) = (FileRef::in_link(url), self.files_root()) else {
+            // Pull requests of known repositories open next to the thread, unless a key says otherwise.
+            let held = window.modifiers();
+            let project = self.open.as_ref().and_then(|id| self.shell.thread(id)?.project_id.clone());
+            if !(held.secondary(cx) || held.shift || held.alt)
+                && let Some(target) = Target::in_link(url, &self.shell.projects, project.as_ref())
+                    // That of the open thread is known even if its project does not say where it is from.
+                    .or_else(|| self.pull_request().filter(|own| own.is_at(url)))
+            {
+                return self.open_pull_request(target, window, cx);
+            }
             // A file, or a place in the same one, is nothing for the browser.
             if url.contains("://") {
                 cx.open_url(url);
@@ -624,7 +635,7 @@ impl Root {
         let content = div().flex().flex_col();
         let project = self.folder_name();
         let path = match self.panel_page()? {
-            Page::Terminal(_) => return None,
+            Page::Terminal(_) | Page::PullRequest(_) => return None,
             Page::Explorer => {
                 let explorer = self.explorer().map(kept);
                 return Some(

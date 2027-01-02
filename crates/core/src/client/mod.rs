@@ -5,9 +5,11 @@ mod backend;
 #[cfg(debug_assertions)]
 mod dev;
 mod http;
+mod pull_requests;
 mod session;
 mod socket;
 mod terminals;
+mod web;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -16,6 +18,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 pub use self::backend::{Changes, Checkout, Command, Connection, ThreadUpdate, Update};
+pub use self::pull_requests::{DiffEvent, DiffRequest};
 pub use self::terminals::{TerminalCommand, TerminalEvent};
 pub(crate) use self::{backend::percent_encode, session::t3_home};
 use crate::{model::Id, raster::Space};
@@ -49,7 +52,52 @@ pub enum Asset {
     GithubMedia {
         cwd: Arc<str>,
         url: Arc<str>,
+        /// The repository of the text that shows it, such as "owner/name".
+        #[serde(skip_serializing_if = "Option::is_none")]
+        repository: Option<Arc<str>>,
     },
+    /// An image on the web. This app loads it, not the server.
+    #[serde(skip)]
+    Web(Arc<str>),
+}
+
+impl Asset {
+    /// An image that a text about a repository on GitHub shows.
+    pub fn in_text(url: &str, folder: Option<&Arc<str>>, repository: Option<&Arc<str>>) -> Self {
+        match (folder, github_media(url)) {
+            (Some(folder), Some(url)) => {
+                Self::GithubMedia { cwd: folder.clone(), url: url.into(), repository: repository.cloned() }
+            }
+            _ => Self::Web(if url.starts_with("//") { format!("https:{url}").into() } else { url.into() }),
+        }
+    }
+}
+
+/// Where the bytes of an image on GitHub are, if it is one that may only show to those who are
+/// signed in. Links that are signed already work for everyone.
+fn github_media(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?.split('#').next()?;
+    let (host, path) = rest.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    match &*host {
+        "raw.githubusercontent.com" | "media.githubusercontent.com" => return Some(format!("https://{host}/{path}")),
+        "github.com" | "www.github.com" => {}
+        _ => return None,
+    }
+    let path = path.split('?').next()?;
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    match parts[..] {
+        ["user-attachments", "assets", _] | [_, _, "assets", _, _] | [_, _, "releases", "download", _, _] => {
+            Some(format!("https://github.com/{path}"))
+        }
+        [owner, name, "raw" | "blob", ref file @ ..] if !file.is_empty() => {
+            Some(format!("https://raw.githubusercontent.com/{owner}/{name}/{}", file.join("/")))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -126,5 +174,38 @@ impl Updates {
     /// The next update, if it is already there.
     pub fn ready(&mut self) -> Option<Update> {
         self.0.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images_on_github_need_the_users_access() {
+        let folder: Arc<str> = "/p".into();
+        let place = |url: &str| match Asset::in_text(url, Some(&folder), None) {
+            Asset::GithubMedia { url, .. } => format!("server {url}"),
+            Asset::Web(url) => format!("web {url}"),
+            other => panic!("{other:?}"),
+        };
+        let attachment = "https://github.com/user-attachments/assets/12-ab";
+        assert_eq!(place(attachment), format!("server {attachment}"));
+        let raw = "https://raw.githubusercontent.com/o/r/main/a b.png";
+        assert_eq!(place(raw), format!("server {raw}"));
+        for form in ["blob", "raw"] {
+            let file = format!("https://github.com/o/r/{form}/main/a b.png?raw=true");
+            assert_eq!(place(&file), format!("server {raw}"));
+        }
+        for url in [
+            "https://github.com/o/r",
+            "https://github.com/o/r/raw/",
+            "https://private-user-images.githubusercontent.com/1/2.png?jwt=x",
+            "https://img.shields.io/badge/a-b",
+        ] {
+            assert_eq!(place(url), format!("web {url}"), "it needs nothing, or is signed already");
+        }
+        assert_eq!(place("//a.b/c.png"), "web https://a.b/c.png");
+        assert!(matches!(Asset::in_text(attachment, None, None), Asset::Web(_)));
     }
 }

@@ -4,7 +4,7 @@ use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 use gpui::{FontWeight, Window, px};
 use r3code_core::{
-    markdown::{Block, CodeBlock, Image, List, ListItem, RichText, Table, TableAlignment},
+    markdown::{Block, CodeBlock, Grid, Image, List, ListItem, RichText, Table, TableAlignment},
     theme::css::Part,
 };
 
@@ -118,6 +118,8 @@ impl Layouter<'_> {
                 };
                 self.blocks(blocks, at, Context { align, ..context }, canvas)
             }
+            Block::Row(blocks) => self.row(blocks, at, context, canvas),
+            Block::Grid(grid) => self.grid(grid, at, context, canvas),
         }
     }
 
@@ -359,6 +361,65 @@ impl Layouter<'_> {
         canvas.push(Item::Symbol { rect: button.center(12.), symbol: Symbol::Icon(Icon::Copy), color: theme().muted });
         canvas.widen(at.x + at.width);
         y + 2. + COPY
+    }
+
+    /// Places images next to each other, standing on the same line.
+    fn row(&mut self, blocks: &[Arc<Block>], at: Place, context: Context, canvas: &mut Canvas) -> f32 {
+        /// The space between two words.
+        const GAP: f32 = 4.;
+        let alone = Context { align: Align::Start, ..context };
+        let mut pictures = blocks.iter().map(|block| {
+            let mut picture = Canvas::default();
+            picture.height = self.block(block, Place { x: 0., y: 0., width: at.width }, alone, &mut picture);
+            picture
+        });
+        let mut next = pictures.next();
+        let mut y = 0.;
+        while let Some(first) = next.take() {
+            let (mut width, mut height) = (first.width, first.height);
+            let mut line = vec![(0., first)];
+            for picture in pictures.by_ref() {
+                if width + GAP + picture.width > at.width {
+                    next = Some(picture);
+                    break;
+                }
+                let x = width + GAP;
+                width = x + picture.width;
+                height = height.max(picture.height);
+                line.push((x, picture));
+            }
+            let left = match context.align {
+                Align::Start => 0.,
+                Align::Center => (at.width - width) / 2.,
+                Align::End => at.width - width,
+            };
+            for (x, picture) in line {
+                let above = height - picture.height;
+                canvas.append(picture, at.x + left + x, at.y + y + above);
+            }
+            canvas.widen(at.x + left + width);
+            y += height;
+        }
+        y
+    }
+
+    /// Places the cells of a table in columns that share the room equally.
+    fn grid(&mut self, grid: &Grid, at: Place, context: Context, canvas: &mut Canvas) -> f32 {
+        const GAP: f32 = 12.;
+        let mut y = 0.;
+        for (index, row) in grid.rows.iter().enumerate() {
+            let width = (at.width - GAP * (row.len().max(1) - 1) as f32) / row.len().max(1) as f32;
+            let weight = if index == 0 { FontWeight::MEDIUM } else { context.base.weight };
+            let context = Context { base: Type { weight, ..context.base }, align: Align::Start, ..context };
+            let mut height = 0f32;
+            for (column, cell) in row.iter().enumerate() {
+                let x = at.x + column as f32 * (width + GAP);
+                height = height.max(self.blocks(cell, Place { x, y: at.y + y, width }, context, canvas));
+            }
+            y += height + if index + 1 < grid.rows.len() { GAP } else { 0. };
+        }
+        canvas.widen(at.x + at.width);
+        y
     }
 
     fn image(&mut self, image: &Image, at: Place, context: Context, canvas: &mut Canvas) -> f32 {

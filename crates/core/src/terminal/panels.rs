@@ -1,12 +1,15 @@
 //! How a thread arranges its terminals, in the drawer below it and in the panel next to it, and the
-//! files that the panel has, too.
+//! files and pull requests that the panel has, too.
 
 use std::{mem, sync::Arc};
 
 use rustc_hash::FxHashSet;
 
 use super::free_id;
-use crate::model::Id;
+use crate::{
+    model::Id,
+    pull_request::{Reference, Target},
+};
 
 /// More don't fit next to each other.
 pub const MOST_IN_GROUP: usize = 4;
@@ -33,6 +36,7 @@ pub enum Page {
     Explorer,
     /// One of these files, or one from elsewhere with its whole path.
     File(Arc<str>),
+    PullRequest(Arc<Reference>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +48,7 @@ pub enum Tab {
         /// Otherwise the next file that the user looks at takes its place.
         is_kept: bool,
     },
+    PullRequest(Target),
 }
 
 impl Tab {
@@ -52,6 +57,7 @@ impl Tab {
             (Self::Terminals(group), Page::Terminal(terminal)) => group.terminals.contains(terminal),
             (Self::Explorer, Page::Explorer) => true,
             (Self::File { path, .. }, Page::File(file)) => path == file,
+            (Self::PullRequest(target), Page::PullRequest(reference)) => target.reference == *reference,
             _ => false,
         }
     }
@@ -62,6 +68,7 @@ impl Tab {
             Self::Terminals(group) => group.terminals.first().cloned().map(Page::Terminal),
             Self::Explorer => Some(Page::Explorer),
             Self::File { path, .. } => Some(Page::File(path.clone())),
+            Self::PullRequest(target) => Some(Page::PullRequest(target.reference.clone())),
         }
     }
 
@@ -130,6 +137,20 @@ impl Layout {
         })
     }
 
+    /// The pull requests that have a tab.
+    pub fn pull_requests(&self) -> impl Iterator<Item = &Target> {
+        self.tabs.iter().filter_map(|tab| match tab {
+            Tab::PullRequest(target) => Some(target),
+            _ => None,
+        })
+    }
+
+    /// The pull request that shows.
+    pub fn active_pull_request(&self) -> Option<&Target> {
+        let Some(Page::PullRequest(active)) = &self.active else { return None };
+        self.pull_requests().find(|target| target.reference == *active)
+    }
+
     pub fn has(&self, terminal: &str) -> bool {
         self.terminals().any(|known| &**known == terminal)
     }
@@ -194,6 +215,15 @@ impl Layout {
         self.active = Some(page);
     }
 
+    /// Shows a pull request. It gets a tab if it has none yet.
+    pub fn open_pull_request(&mut self, target: Target) {
+        let page = Page::PullRequest(target.reference.clone());
+        if self.tab_of(&page).is_none() {
+            self.tabs.push(Tab::PullRequest(target));
+        }
+        self.active = Some(page);
+    }
+
     /// Keeps the tab of a file when the next one opens.
     pub fn keep(&mut self, path: &str) {
         for tab in &mut self.tabs {
@@ -245,7 +275,7 @@ impl Layout {
         }
     }
 
-    /// Takes the tab of a file away, or the explorer's.
+    /// Takes the tab of a file, a pull request or the explorer away.
     pub fn close(&mut self, page: &Page) {
         if let Some(index) = self.tab_of(page).filter(|index| !matches!(self.tabs[*index], Tab::Terminals(_))) {
             self.remove_tab(index);
@@ -477,6 +507,7 @@ mod tests {
             Tab::Terminals(_) => "terminals".to_owned(),
             Tab::Explorer => "explorer".to_owned(),
             Tab::File { path, is_kept } => format!("{path}{}", if *is_kept { "" } else { "?" }),
+            Tab::PullRequest(target) => format!("#{}", target.reference.number),
         };
         layout.tabs().iter().map(name).collect()
     }
@@ -529,5 +560,28 @@ mod tests {
         panels.layout_mut(Side::Panel).close(&file("a"));
         assert!(panels.layout(Side::Panel).is_empty() && panels.layout(Side::Panel).active().is_none());
         assert!(panels.is_panel_open);
+    }
+
+    fn pull_request(number: u64) -> Target {
+        let reference = Reference { project_id: "p".into(), host: None, repository: "o/r".into(), number };
+        Target { reference: Arc::new(reference), url: None }
+    }
+
+    #[test]
+    fn a_pull_request_has_one_tab_among_the_others() {
+        let mut panels = Panels::default();
+        let terminal = Page::Terminal(panels.add(Side::Panel));
+        let layout = panels.layout_mut(Side::Panel);
+        for number in [1, 2, 1] {
+            layout.open_pull_request(pull_request(number));
+        }
+        assert_eq!(files(layout), ["terminals", "#1", "#2"]);
+        assert_eq!(layout.active_pull_request(), Some(&pull_request(1)));
+        assert_eq!(panels.shown().count(), 0, "the pull request covers the terminal");
+        let layout = panels.layout_mut(Side::Panel);
+        layout.close(&Page::PullRequest(pull_request(1).reference));
+        assert_eq!(layout.active_pull_request(), Some(&pull_request(2)), "what is next to it");
+        layout.close(&Page::PullRequest(pull_request(2).reference));
+        assert_eq!((layout.active(), layout.active_pull_request()), (Some(&terminal), None));
     }
 }

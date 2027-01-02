@@ -1,5 +1,5 @@
-//! What is around a thread: the drawer below it and the panel next to it, with their terminals and
-//! files.
+//! What is around a thread: the drawer below it and the panel next to it, with their terminals,
+//! files and pull requests.
 
 use std::{rc::Rc, sync::Arc};
 
@@ -11,6 +11,7 @@ use gpui::{
 use r3code_core::{
     client::{Command, TerminalCommand, TerminalEvent},
     model::Id,
+    pull_request::Reference,
     terminal::{
         self, Key, Launch, Summary,
         panels::{Page, Panels, Side, Split, Tab},
@@ -19,7 +20,7 @@ use r3code_core::{
 use rustc_hash::FxHashMap;
 
 use super::{
-    CloseTab, MaximizePanel, OfferSurfaces, Overlay, Root, SearchFiles, ToggleDrawer, TogglePanel, files::Files,
+    CloseTab, MaximizePanel, OfferSurfaces, Overlay, Root, SearchFiles, ToggleDrawer, TogglePanel, files::Files, kept,
     resize::marked,
 };
 use crate::{
@@ -27,6 +28,7 @@ use crate::{
     header::{self, Toggles},
     menu::{Choice, Item},
     panes::{Act, OnAct, Panes},
+    pull_request::PullRequestView,
     right_panel::{Panel, Surface},
     sidebar,
     terminal::{
@@ -58,7 +60,7 @@ pub(super) const MOST_HIDDEN: usize = 12;
 
 /// Where the panel is, and how wide.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum PanelPlace {
+pub(super) enum PanelPlace {
     /// Next to the thread.
     Beside(f32),
     /// Instead of the thread.
@@ -94,13 +96,15 @@ pub(super) struct Around {
     views: FxHashMap<Key, Entity<TerminalView>>,
     /// The views, with the one that was shown last at the end.
     recent: Vec<Key>,
+    /// The pages of the pull requests that have a tab somewhere.
+    pub pull_requests: FxHashMap<Arc<Reference>, Entity<PullRequestView>>,
     /// What the server knows.
     listed: Arc<[Summary]>,
     /// What gets the keys back once nothing is on top of it.
     pub typing_in: Option<Page>,
     /// Gets the keys while the panel offers what it could show.
     focus: FocusHandle,
-    chosen: Option<Surface>,
+    pub chosen: Option<Surface>,
     hold: Option<Hold>,
 }
 
@@ -111,6 +115,7 @@ impl Around {
             files: Files::default(),
             views: FxHashMap::default(),
             recent: Vec::new(),
+            pull_requests: FxHashMap::default(),
             listed: Arc::default(),
             typing_in: None,
             focus: cx.focus_handle(),
@@ -214,7 +219,7 @@ impl Root {
         if self.is_panel_docked(window) { Vec::new() } else { self.toggles().show(on_act).into() }
     }
 
-    fn panel_place(&self, window: &Window) -> Option<PanelPlace> {
+    pub(super) fn panel_place(&self, window: &Window) -> Option<PanelPlace> {
         let panels = self.panels().filter(|panels| panels.is_panel_open)?;
         let window_width = f32::from(window.viewport_size().width);
         let available = window_width - self.docked_width();
@@ -313,6 +318,11 @@ impl Root {
                 self.show_terminal(&terminal, window, cx);
             }
             Act::Open(Surface::Files) => self.open_files(window, cx),
+            Act::Open(Surface::PullRequest) => {
+                if let Some(target) = self.pull_request() {
+                    self.open_pull_request(target, window, cx);
+                }
+            }
             Act::Show(page) => {
                 let side = match page {
                     Page::Terminal(terminal) => panels.side_of(terminal),
@@ -331,7 +341,9 @@ impl Root {
             Act::Close(page) => self.close_pages(vec![page.clone()], window, cx),
             Act::File(act) => self.act_on_file(act, window, cx),
             Act::Offer(at) => {
-                let offered = Surface::ALL.map(|surface| Item::new(Choice::Open(surface), surface.is_ready()));
+                let has_pull_request = self.pull_request().is_some();
+                let offer = |surface: Surface| Item::new(Choice::Open(surface), surface.is_ready(has_pull_request));
+                let offered = Surface::ALL.map(offer);
                 let choose = |this: &mut Self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>| {
                     if let Choice::Open(surface) = choice {
                         this.act(&Act::Open(*surface), window, cx);
@@ -359,6 +371,11 @@ impl Root {
     fn focus_page(&self, page: &Page, window: &mut Window, cx: &mut Context<Self>) {
         match page {
             Page::Terminal(terminal) => self.focus_terminal(terminal, window, cx),
+            Page::PullRequest(reference) => {
+                if let Some(view) = self.pull_request_view(reference) {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
             page => self.focus_file_page(page, window, cx),
         }
     }
@@ -438,6 +455,7 @@ impl Root {
             }
         }
         self.arrange_files(window, cx);
+        self.arrange_pull_requests(window, cx);
         self.fit_column(window, cx);
         // Nobody should write what they can't see.
         if self.covers_prompt(window) && self.draft().editor.read(cx).is_focused(window) {
@@ -542,17 +560,21 @@ impl Root {
         }
     }
 
-    /// Files close at once. Terminals ask before, because their programs end then.
+    /// Files and pull requests close at once. Terminals ask before, because their programs end then.
     fn close_pages(&mut self, pages: Vec<Page>, window: &mut Window, cx: &mut Context<Self>) {
-        let (mut terminals, mut others) = (Vec::new(), Vec::new());
+        let (mut terminals, mut pull_requests, mut others) = (Vec::new(), Vec::new(), Vec::new());
         for page in pages {
             match page {
                 Page::Terminal(terminal) => terminals.push(terminal),
+                page @ Page::PullRequest(_) => pull_requests.push(page),
                 page => others.push(page),
             }
         }
         if !others.is_empty() {
             self.close_files(&others, window, cx);
+        }
+        if !pull_requests.is_empty() {
+            self.close_pull_requests(&pull_requests, window, cx);
         }
         self.ask_to_close(terminals, window, cx);
     }
@@ -856,6 +878,9 @@ impl Root {
             is_maximized: (!matches!(place, PanelPlace::Sheet(_))).then_some(is_maximized),
             chosen: self.around.chosen,
             files: self.files(on_act, window, cx),
+            pull_request: self.shown_pull_request().map(|view| kept(view).into_any_element()),
+            look: &|reference| self.pull_request_look(reference, cx),
+            has_pull_request: self.pull_request().is_some(),
             on_act,
         };
         let content = div()
@@ -932,7 +957,7 @@ impl Root {
     }
 
     fn choose_next(&mut self, is_forward: bool, cx: &mut Context<Self>) {
-        self.around.chosen = Surface::next(self.around.chosen, is_forward);
+        self.around.chosen = Surface::next(self.around.chosen, is_forward, self.pull_request().is_some());
         cx.stop_propagation();
         cx.notify();
     }

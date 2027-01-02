@@ -15,7 +15,7 @@ use super::Options;
 use crate::{preferences, time::Ts};
 
 /// What this app may do: read everything, start threads, send prompts, write files, use terminals,
-/// clone and publish repositories, and read what the agents cost.
+/// clone and publish repositories, work with pull requests, and read what the agents cost.
 const SCOPES: [&str; 8] = [
     "orchestration:read",
     "orchestration:operate",

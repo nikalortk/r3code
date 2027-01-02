@@ -2,12 +2,13 @@
 //! open tab, or else a list of what there could be.
 
 use gpui::{
-    Div, Entity, FontWeight, InteractiveElement, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Div, Entity, FontWeight, Hsla, InteractiveElement, MouseButton, MouseDownEvent, ParentElement,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     files::name_of,
     model::Id,
+    pull_request::Reference,
     terminal::panels::{Layout, Page, Side, Tab},
 };
 
@@ -94,19 +95,23 @@ impl Surface {
         }
     }
 
-    /// Whether R3 Code can show it already.
-    pub fn is_ready(self) -> bool {
-        matches!(self, Self::Terminal | Self::Files)
+    /// Whether R3 Code can show it already. A pull request also has to be there.
+    pub fn is_ready(self, has_pull_request: bool) -> bool {
+        match self {
+            Self::Terminal | Self::Files => true,
+            Self::PullRequest => has_pull_request,
+            _ => false,
+        }
     }
 
     /// The one that a key stands for.
     pub fn of_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|surface| surface.is_ready() && surface.key().eq_ignore_ascii_case(key))
+        Self::ALL.into_iter().find(|surface| surface.key().eq_ignore_ascii_case(key))
     }
 
     /// The next one that can be shown, or the one before. After the last one comes the first.
-    pub fn next(from: Option<Self>, is_forward: bool) -> Option<Self> {
-        let ready: Vec<_> = Self::ALL.into_iter().filter(|surface| surface.is_ready()).collect();
+    pub fn next(from: Option<Self>, is_forward: bool, has_pull_request: bool) -> Option<Self> {
+        let ready: Vec<_> = Self::ALL.into_iter().filter(|surface| surface.is_ready(has_pull_request)).collect();
         let place = from.and_then(|from| ready.iter().position(|surface| *surface == from));
         let next = match place {
             Some(place) if is_forward => (place + 1) % ready.len(),
@@ -133,6 +138,12 @@ pub struct Panel<'a> {
     pub chosen: Option<Surface>,
     /// The open file with the explorer next to it, if that is what shows.
     pub files: Option<Div>,
+    /// The page of the pull request that shows.
+    pub pull_request: Option<AnyElement>,
+    /// The icon and the colour that a pull request has in its state.
+    pub look: &'a dyn Fn(&Reference) -> (Icon, Hsla),
+    /// Whether the thread has a pull request that could be opened.
+    pub has_pull_request: bool,
     pub on_act: &'a OnAct,
 }
 
@@ -140,6 +151,8 @@ impl Panel<'_> {
     pub fn show(mut self) -> Div {
         let content = if let Some(files) = self.files.take() {
             files.flex_1().min_h_0()
+        } else if let Some(page) = self.pull_request.take() {
+            div().flex_1().min_h_0().child(page)
         } else if self.layout.is_empty() {
             self.list()
         } else {
@@ -211,6 +224,12 @@ impl Panel<'_> {
                 let name = SharedString::new(name_of(path));
                 (format!("file-{path}"), Label { symbol, color: Some(color), name })
             }
+            Page::PullRequest(reference) => {
+                let (symbol, color) = (self.look)(reference);
+                let name = format!("#{}", reference.number).into();
+                let id = format!("pull-request-{}-{}", reference.repository, reference.number);
+                (id, Label { symbol: Symbol::Icon(symbol), color: Some(color), name })
+            }
         };
         let press = |act: fn(Page, &MouseDownEvent) -> Act| {
             let (on_act, page) = (self.on_act.clone(), page.clone());
@@ -277,7 +296,7 @@ impl Panel<'_> {
             .child(icon(surface.icon(), 16., theme().foreground).flex_none())
             .child(ui::cut_off(surface.label()).flex_1())
             .child(key_hint(surface.key()));
-        if !surface.is_ready() {
+        if !surface.is_ready(self.has_pull_request) {
             return row.opacity(0.5);
         }
         let on_act = self.on_act.clone();
@@ -315,12 +334,14 @@ mod tests {
     #[test]
     fn keys_only_open_what_works() {
         assert_eq!(Surface::of_key("t"), Some(Surface::Terminal));
-        assert_eq!(Surface::of_key("b"), None);
         assert_eq!(Surface::of_key("F"), Some(Surface::Files));
-        let ends = [Surface::next(None, true), Surface::next(None, false)];
-        assert_eq!(ends, [Some(Surface::Terminal), Some(Surface::Files)]);
-        assert_eq!(Surface::next(Some(Surface::Terminal), true), Some(Surface::Files));
-        assert_eq!(Surface::next(Some(Surface::Files), true), Some(Surface::Terminal));
+        assert!(!Surface::Browser.is_ready(true));
+        assert!(!Surface::PullRequest.is_ready(false), "the thread has none");
+        let ends = |has| [Surface::next(None, true, has), Surface::next(None, false, has)];
+        assert_eq!(ends(false), [Some(Surface::Terminal), Some(Surface::Files)]);
+        assert_eq!(ends(true), [Some(Surface::Terminal), Some(Surface::PullRequest)]);
+        assert_eq!(Surface::next(Some(Surface::Terminal), true, false), Some(Surface::Files));
+        assert_eq!(Surface::next(Some(Surface::Files), true, false), Some(Surface::Terminal));
     }
 
     #[test]

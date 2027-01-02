@@ -9,6 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::groups::Filter;
+use crate::pull_request::{conversation, model::MergeMethod};
 use crate::usage::{Metric, Period, Provider};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -34,6 +35,8 @@ pub struct Preferences {
     pub word_wrap: bool,
     /// What the usage page showed last.
     pub usage: UsagePreferences,
+    /// How pull requests show.
+    pub pull_requests: PullRequestPreferences,
 }
 
 /// Searches from longer ago are forgotten.
@@ -53,8 +56,26 @@ impl Default for Preferences {
             markdown_rendered: true,
             word_wrap: true,
             usage: UsagePreferences::default(),
+            pull_requests: PullRequestPreferences::default(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PullRequestPreferences {
+    /// How the user merged last.
+    pub merge_method: MergeMethod,
+    /// The newest comments and events come first, unless this is set.
+    pub oldest_first: bool,
+    pub filter: conversation::Filter,
+    pub wraps_lines: bool,
+    /// Shows the old and the new version of a file next to each other.
+    pub splits_changes: bool,
+    pub hides_tests: bool,
+    pub shows_file_tree: bool,
+    /// How wide the user made it.
+    pub file_tree_width: Option<f32>,
 }
 
 /// As T3 Code's usage page remembers it.
@@ -167,6 +188,16 @@ mod tests {
                 markdown_rendered: sidebar_open,
                 word_wrap: false,
                 usage,
+                pull_requests: PullRequestPreferences {
+                    merge_method: MergeMethod::Squash,
+                    oldest_first: true,
+                    filter: conversation::Filter { bots: true, resolved: false },
+                    wraps_lines: true,
+                    splits_changes: true,
+                    hides_tests: false,
+                    shows_file_tree: true,
+                    file_tree_width: Some(240.),
+                },
             };
             preferences.write(&file).unwrap();
             assert_eq!(Preferences::read(&file), preferences);

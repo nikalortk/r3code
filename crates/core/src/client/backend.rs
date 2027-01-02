@@ -8,14 +8,16 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     runtime,
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    task::AbortHandle,
     task::spawn_blocking,
     time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until},
 };
 
 use super::{
-    Asset, ImageRequest, Options, http, session, socket,
+    Asset, DiffEvent, DiffRequest, ImageRequest, Options, http, pull_requests, session, socket,
     socket::Socket,
     terminals::{Next, TerminalCommand, TerminalEvent, Terminals, close_request},
+    web,
 };
 use crate::{
     PROTOCOL_VERSION,
@@ -26,6 +28,7 @@ use crate::{
     model::{Environment, Id, TurnItem, new_id},
     models::Models,
     prompt::{Prompt, Uploaded},
+    pull_request::{Content, Part, Reference, change::Change},
     raster::{self, Pixels},
     search::{MessageMatch, MessageQuery},
     shell::{Applied, Shell, ShellState},
@@ -116,6 +119,18 @@ pub enum Command {
     LoadLimits {
         fresh: bool,
     },
+    /// Reads something about a pull request.
+    LoadPullRequest {
+        reference: Arc<Reference>,
+        part: Part,
+    },
+    /// Lets the server forget what it knows about a pull request, and then reads it and its
+    /// conversation again.
+    RefreshPullRequest(Arc<Reference>),
+    /// Reads the changes of a pull request. Only the last ones asked for arrive, except for single
+    /// files.
+    LoadDiff(Arc<DiffRequest>),
+    ChangePullRequest(Arc<Change>),
     /// Tries to connect now instead of a little later.
     Reconnect,
 }
@@ -186,6 +201,17 @@ pub enum Update {
     Files(files::Answer),
     /// Why a terminal could not be closed.
     NotClosed(String),
+    PullRequest {
+        reference: Arc<Reference>,
+        part: Part,
+        content: Result<Content, String>,
+    },
+    /// Whether the host took a change to a pull request.
+    PullRequestChanged {
+        change: Arc<Change>,
+        result: Result<(), String>,
+    },
+    Diff(Arc<DiffRequest>, DiffEvent),
     /// Why a project could not be pinned, or its pin not be removed.
     NotPinned {
         is_pinned: bool,
@@ -418,6 +444,13 @@ enum Call {
     RefreshLimits {
         fresh: bool,
     },
+    PullRequest {
+        reference: Arc<Reference>,
+        part: Part,
+    },
+    /// Comes before reading a pull request anew.
+    ForgetPullRequest(Arc<Reference>),
+    ChangePullRequest(Arc<Change>),
 }
 
 /// T3 Code asks for a usage summary in up to three steps, so that something shows at once.
@@ -488,6 +521,8 @@ struct State {
     /// Folders of which only the branches are known so far.
     checkouts: FxHashMap<Arc<str>, Checkout>,
     terminals: Terminals,
+    /// The changes of a pull request on their way.
+    diff: Option<AbortHandle>,
     offline_reason: Option<String>,
 }
 
@@ -511,6 +546,7 @@ impl State {
             prompts: Vec::new(),
             checkouts: FxHashMap::default(),
             terminals: Terminals::default(),
+            diff: None,
             offline_reason: None,
         }
     }
@@ -538,8 +574,13 @@ impl State {
         self.outbox.clear();
         // Nobody knows whether the server still did these, so they are not repeated.
         for (_, call) in std::mem::take(&mut self.calls) {
-            if let Call::Ask(ask) = call {
-                self.answer(ask, Err("The connection was lost.".to_owned()));
+            match call {
+                Call::Ask(ask) => self.answer(ask, Err("The connection was lost.".to_owned())),
+                Call::ChangePullRequest(change) => {
+                    let result = Err("The connection was lost before the server answered.".to_owned());
+                    _ = self.updates.send(Update::PullRequestChanged { change, result });
+                }
+                _ => {}
             }
         }
         self.terminals.disconnected();
@@ -556,8 +597,10 @@ impl State {
             Command::LoadHistory(thread) => self.load_history(&thread),
             Command::LoadImage(request) => match &request.asset {
                 Asset::Upload(id) => self.draw_upload(id.clone(), request),
+                Asset::Web(url) => self.fetch_from_web(url.clone(), request),
                 _ => self.want(Call::Image(request)),
             },
+            Command::LoadFile(Asset::Web(url)) => self.fetch_file_from_web(Asset::Web(url.clone()), url),
             Command::LoadFile(asset) => self.want(Call::File(asset)),
             Command::LoadItem { thread, item } => self.want(Call::Item { thread, item }),
             Command::LoadChanges(folder) => self.want(Call::Changes(folder)),
@@ -604,6 +647,14 @@ impl State {
                 self.want(Call::Usage { window, stage, fresh });
             }
             Command::LoadLimits { fresh } => self.want(Call::RefreshLimits { fresh }),
+            Command::LoadPullRequest { reference, part } => self.want(Call::PullRequest { reference, part }),
+            Command::RefreshPullRequest(reference) => self.want(Call::ForgetPullRequest(reference)),
+            Command::LoadDiff(request) => self.load_diff(request),
+            Command::ChangePullRequest(change) if self.server.is_none() => {
+                let result = Err(NOT_CONNECTED.to_owned());
+                _ = self.updates.send(Update::PullRequestChanged { change, result });
+            }
+            Command::ChangePullRequest(change) => self.call(Call::ChangePullRequest(change)),
             Command::Reconnect => {}
         }
     }
@@ -836,6 +887,11 @@ impl State {
             project_ids: Option<&'a [Id]>,
         }
 
+        #[derive(Serialize)]
+        struct Forget<'a> {
+            reference: &'a Reference,
+        }
+
         if self.server.is_none() {
             return;
         }
@@ -947,6 +1003,15 @@ impl State {
             }
             Call::RefreshLimits { fresh } => {
                 request(&id, "server.refreshProviders", Refresh { limits_only: true, fresh: *fresh })
+            }
+            Call::PullRequest { reference, part } => {
+                let (tag, payload) = part.request(reference);
+                request(&id, tag, payload)
+            }
+            Call::ForgetPullRequest(reference) => request(&id, "pullRequests.invalidate", Forget { reference }),
+            Call::ChangePullRequest(change) => {
+                let (tag, payload) = change.request();
+                request(&id, tag, payload)
             }
         };
         self.last_call = number;
@@ -1161,12 +1226,19 @@ impl State {
                 let url = value.and_then(|value| serde_json::from_str::<Url>(value).ok()).map(|url| url.relative_url);
                 match url.filter(|url| !url.ends_with(NO_FAVICON)) {
                     Some(url) => self.fetch_image(image, url),
-                    None => self.finish(Finished::Image(image, None)),
+                    None => match &image.asset {
+                        // Most of them are public.
+                        Asset::GithubMedia { url, .. } => self.fetch_from_web(url.clone(), image),
+                        _ => self.finish(Finished::Image(image, None)),
+                    },
                 }
             }
             Call::File(asset) => match value.and_then(|value| serde_json::from_str::<Url>(value).ok()) {
                 Some(url) => self.fetch_file(asset, url.relative_url),
-                None => self.file_ended(asset, Err(reason)),
+                None => match &asset {
+                    Asset::GithubMedia { url, .. } => self.fetch_file_from_web(asset.clone(), url.clone()),
+                    _ => self.file_ended(asset, Err(reason)),
+                },
             },
             Call::Item { thread, item } => {
                 let content = value.and_then(|value| serde_json::from_str::<Item>(value).ok()?.item);
@@ -1309,6 +1381,26 @@ impl State {
                     _ => _ = self.updates.send(Update::Limits(Err(reason))),
                 }
             }
+            Call::PullRequest { reference, part } => {
+                self.wanted.remove(&Call::PullRequest { reference: reference.clone(), part: part.clone() });
+                let content = match value.map(|value| part.read(value)) {
+                    Some(Ok(content)) => Ok(content),
+                    Some(Err(_)) => Err("The server's answer was not understood".to_owned()),
+                    None => Err(reason),
+                };
+                _ = self.updates.send(Update::PullRequest { reference, part, content });
+            }
+            // Even if the server could not forget it, it can be read.
+            Call::ForgetPullRequest(reference) => {
+                self.wanted.remove(&Call::ForgetPullRequest(reference.clone()));
+                for part in [Part::Detail, Part::Activity] {
+                    self.want(Call::PullRequest { reference: reference.clone(), part });
+                }
+            }
+            Call::ChangePullRequest(change) => {
+                let result = if matches!(exit, Exit::Success(_)) { Ok(()) } else { Err(reason) };
+                _ = self.updates.send(Update::PullRequestChanged { change, result });
+            }
         }
         Ok(())
     }
@@ -1322,7 +1414,7 @@ impl State {
         let (Some(server), Some(upload)) = (self.server.clone(), self.uploads.get(&id)) else { return };
         let (finished, file) = (self.finished.clone(), upload.file.clone());
         tokio::spawn(async move {
-            let result = http::post(&server.host, &url, file.mime_type, file.bytes.clone()).await;
+            let result = http::post(&server.host, &url, file.mime_type, file.bytes.clone(), None).await;
             let uploaded = result.map(|_| Uploaded {
                 kind: file.kind,
                 id: attachment,
@@ -1360,14 +1452,54 @@ impl State {
         self.send_prompts();
     }
 
+    fn load_diff(&mut self, request: Arc<DiffRequest>) {
+        let Some(server) = self.server.clone() else {
+            _ = self.updates.send(Update::Diff(request, DiffEvent::Failed(NOT_CONNECTED.to_owned())));
+            return;
+        };
+        let is_whole = request.path.is_none();
+        let load = pull_requests::load(server.host.clone(), server.token.clone(), request, self.updates.clone());
+        let task = tokio::spawn(load).abort_handle();
+        if is_whole && let Some(before) = self.diff.replace(task) {
+            before.abort();
+        }
+    }
+
+    /// Loads an image from elsewhere. There is no need to be connected.
+    fn fetch_from_web(&self, url: Arc<str>, request: ImageRequest) {
+        let finished = self.finished.clone();
+        tokio::spawn(async move {
+            let space = request.space;
+            let pixels = match web::get(&url).await {
+                Some(file) => spawn_blocking(move || raster::decode(&file, space).ok()).await.ok().flatten(),
+                None => None,
+            };
+            _ = finished.send(Finished::Image(request, pixels));
+        });
+    }
+
+    fn fetch_file_from_web(&self, asset: Asset, url: Arc<str>) {
+        let finished = self.finished.clone();
+        tokio::spawn(async move {
+            let file = web::get(&url).await.ok_or_else(|| http::Error::Refused("The image can't be loaded".to_owned()));
+            _ = finished.send(Finished::File { asset, file });
+        });
+    }
+
     fn fetch_image(&self, request: ImageRequest, url: String) {
         let Some(server) = self.server.clone() else { return };
         let finished = self.finished.clone();
         tokio::spawn(async move {
             let space = request.space;
-            let pixels = match http::get(&server.host, &url, None).await {
-                Ok(file) => spawn_blocking(move || raster::decode(&file, space).ok()).await.ok().flatten(),
-                Err(_) => None,
+            let file = match (http::get(&server.host, &url, None).await, &request.asset) {
+                (Ok(file), _) => Some(file),
+                // The server may not reach GitHub with the user's access. Most images are public.
+                (Err(_), Asset::GithubMedia { url, .. }) => web::get(url).await,
+                (Err(_), _) => None,
+            };
+            let pixels = match file {
+                Some(file) => spawn_blocking(move || raster::decode(&file, space).ok()).await.ok().flatten(),
+                None => None,
             };
             _ = finished.send(Finished::Image(request, pixels));
         });
@@ -1920,6 +2052,69 @@ mod tests {
         state.receive(&success(&repeated, &json!({ "sequence": 1 }))).unwrap();
         assert_eq!(end(&mut updates), Some(Ok(())));
         assert!(state.uploads.is_empty() && state.prompts.is_empty() && state.wanted.is_empty());
+    }
+
+    #[test]
+    fn pull_requests_are_read_again_after_the_server_forgot_them() {
+        let (mut state, mut updates) = state();
+        connect(&mut state);
+        sent(&mut state);
+        while updates.try_recv().is_ok() {}
+        let reference =
+            Arc::new(Reference { project_id: "p".into(), host: None, repository: "acme/app".into(), number: 7 });
+        state.command(Command::RefreshPullRequest(reference.clone()));
+        let request = sent(&mut state).pop().unwrap();
+        assert_eq!(request["tag"], "pullRequests.invalidate");
+        assert_eq!(request["payload"]["reference"]["number"], 7);
+        state.receive(&failure(&request, "Unknown method")).unwrap();
+        let requests = sent(&mut state);
+        let tags: Vec<_> = requests.iter().map(|request| &request["tag"]).collect();
+        assert_eq!(tags, ["pullRequests.detail", "pullRequests.activity"]);
+
+        let activity = json!({ "comments": [], "commits": [] });
+        state.receive(&success(&requests[1], &activity)).unwrap();
+        let Ok(Update::PullRequest { content: Ok(Content::Activity(_)), .. }) = updates.try_recv() else {
+            panic!("the conversation should be there")
+        };
+        state.receive(&success(&requests[0], &json!({}))).unwrap();
+        let Ok(Update::PullRequest { part: Part::Detail, content: Err(_), .. }) = updates.try_recv() else {
+            panic!("an answer that says nothing is a failure")
+        };
+        assert!(state.wanted.is_empty());
+    }
+
+    #[test]
+    fn changes_to_a_pull_request_are_never_sent_twice() {
+        use crate::pull_request::change::Kind;
+        let (mut state, mut updates) = state();
+        let reference =
+            Arc::new(Reference { project_id: "p".into(), host: None, repository: "acme/app".into(), number: 7 });
+        let change = Arc::new(Change { reference, kind: Kind::Comment("Nice".into()) });
+        let mut result = |state: &mut State| {
+            assert!(!state.outbox.iter().any(|message| message.contains("pullRequests.comment")));
+            loop {
+                if let Update::PullRequestChanged { result, .. } = updates.try_recv().expect("an answer") {
+                    return result;
+                }
+            }
+        };
+        state.command(Command::ChangePullRequest(change.clone()));
+        assert_eq!(result(&mut state), Err(NOT_CONNECTED.into()));
+
+        connect(&mut state);
+        sent(&mut state);
+        state.command(Command::ChangePullRequest(change.clone()));
+        let request = sent(&mut state).pop().unwrap();
+        assert_eq!((&request["tag"], &request["payload"]["body"]), (&"pullRequests.comment".into(), &"Nice".into()));
+        state.disconnected(&socket::Error::Lost.into());
+        connect(&mut state);
+        assert!(result(&mut state).is_err(), "nobody knows whether it arrived");
+
+        sent(&mut state);
+        state.command(Command::ChangePullRequest(change));
+        let request = sent(&mut state).pop().unwrap();
+        state.receive(&success(&request, &json!({}))).unwrap();
+        assert_eq!(result(&mut state), Ok(()));
     }
 
     #[test]

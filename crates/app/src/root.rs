@@ -4,6 +4,7 @@ mod drafts;
 mod files;
 mod panels;
 mod projects;
+mod pull_requests;
 mod resize;
 mod threads;
 
@@ -12,8 +13,8 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 use gpui::{
     AnyElement, AnyView, App, AppContext, BoxShadow, ClipboardItem, Context, DismissEvent, Div, DragMoveEvent, Entity,
     ExternalPaths, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    NavigationDirection, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, Task, Window, actions, div, point, prelude::FluentBuilder, px,
+    NavigationDirection, ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
+    Task, Window, actions, div, point, prelude::FluentBuilder, px,
 };
 use r3code_core::{
     add_project::{Cloning, Setup, Sites},
@@ -52,7 +53,7 @@ use crate::{
     images::{Images, Picture},
     landing::{Place, landing},
     look::Look,
-    menu::{Choice, Item, Menu},
+    menu::{Anchor, Choice, Item, Menu},
     model_picker::{self, Chosen, ModelPicker},
     panes::OnAct,
     project_picker::{Picked, ProjectPicker},
@@ -241,6 +242,7 @@ impl Root {
         let thread = cx.new(|cx| ThreadView::new(client.clone(), images.clone(), cx));
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
             SidebarEvent::Open(id) => this.open(Some(id.clone()), window, cx),
+            SidebarEvent::OpenPullRequest(id) => this.open_pull_request_of(id, window, cx),
             SidebarEvent::OpenDraft => this.open(None, window, cx),
             SidebarEvent::NewThread { is_here } => this.start(*is_here, window, cx),
             SidebarEvent::Filter => this.open_filter(window, cx),
@@ -425,6 +427,9 @@ impl Root {
                 }
                 self.environment = Some(environment);
                 self.list(window, cx);
+                for view in self.pull_request_views() {
+                    view.update(cx, |view, cx| view.reconnected(cx));
+                }
             }
             Update::Connection(Connection::Offline(reason)) => self.set_offline(Some(reason.into()), cx),
             Update::Shell(shell) => {
@@ -435,7 +440,25 @@ impl Root {
                 }
                 self.follow_shell(cx);
                 self.follow_project();
+                for view in self.pull_request_views() {
+                    view.update(cx, |view, cx| view.follow(&self.shell, cx));
+                }
                 self.open_added(window, cx);
+            }
+            Update::PullRequest { reference, part, content } => {
+                if let Some(view) = self.pull_request_view(&reference) {
+                    view.update(cx, |view, cx| view.set_part(&part, content, cx));
+                }
+            }
+            Update::PullRequestChanged { change, result } => {
+                if let Some(view) = self.pull_request_view(&change.reference) {
+                    view.update(cx, |view, cx| view.changed(&change, result, window, cx));
+                }
+            }
+            Update::Diff(request, event) => {
+                if let Some(view) = self.pull_request_view(&request.reference) {
+                    view.update(cx, |view, cx| view.set_diff(&request, event, cx));
+                }
             }
             Update::Setup(setup) => {
                 if let Some(Overlay::AddProject(dialog)) = &self.overlay {
@@ -701,6 +724,7 @@ impl Root {
             self.fit_editor(window, cx);
             cx.notify();
         }
+        self.fit_pull_request(window, cx);
         // A hidden field can't keep the keys.
         if !self.is_sidebar_shown() && self.sidebar.update(cx, |sidebar, cx| sidebar.is_search_focused(window, cx)) {
             self.focus_editor(window, cx);
@@ -897,16 +921,18 @@ impl Root {
 
     fn open_menu(
         &mut self,
-        at: Point<Pixels>,
+        at: impl Into<Anchor>,
         groups: Vec<Vec<Item>>,
         choose: impl Fn(&mut Self, &Choice, &mut Window, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let menu = cx.new(|cx| Menu::new(at, groups, window, cx));
+        let menu = cx.new(|cx| Menu::new(at.into(), groups, window, cx));
         cx.subscribe_in(&menu, window, Self::dismiss::<Menu>).detach();
         cx.subscribe_in(&menu, window, move |this, _, choice: &Choice, window, cx| {
-            this.close_overlay(window, cx);
+            if !choice.stays() {
+                this.close_overlay(window, cx);
+            }
             choose(this, choice, window, cx);
         })
         .detach();
@@ -1070,6 +1096,9 @@ impl Root {
         self.images.update(cx, |images, _| images.forget_monograms(window));
         self.thread.update(cx, |thread, cx| thread.lay_out_again(cx));
         self.lay_out_terminals_again(cx);
+        for view in self.pull_request_views() {
+            view.update(cx, |view, cx| view.lay_out_again(window, cx));
+        }
         self.lay_out_files_again(window, cx);
         for draft in self.drafts.values() {
             draft.editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
@@ -1156,7 +1185,8 @@ impl Root {
             .when_some(shell.filter(|_| self.column.has_card), |page, thread| {
                 let changes = self.shell.folder(id).and_then(|folder| self.changes.get(folder));
                 let environment = self.environment.as_ref();
-                let card = details::thread_card(thread, project, &self.shell, environment, changes, Fonts::get(cx));
+                let card =
+                    details::thread_card(thread, project, &self.shell, environment, changes, on_act, Fonts::get(cx));
                 page.child(card.block_mouse_except_scroll())
             });
         (page, top)

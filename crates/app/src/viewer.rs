@@ -43,8 +43,6 @@ const STILL: f32 = 4.;
 /// Zoomed in, pictures have at most this many pixels on a side. Larger ones would take up
 /// hundreds of megabytes.
 const DETAIL: f32 = 4096.;
-/// How long the pointer rests on a button before it says what it does.
-const TIP_DELAY: Duration = Duration::from_millis(600);
 /// How long a check shows after a picture was added to the prompt.
 const CHECK: Duration = Duration::from_secs(2);
 /// The size of the note that a picture is not there.
@@ -601,7 +599,7 @@ impl Viewer {
             this.tip = Tip::Hidden;
             if *is_hovered {
                 this.tip = Tip::Soon(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(TIP_DELAY).await;
+                    cx.background_executor().timer(ui::TIP_DELAY).await;
                     _ = this.update(cx, |this, cx| {
                         this.tip = Tip::Shown;
                         cx.notify();

@@ -16,6 +16,7 @@ mod selection;
 mod steps;
 
 pub use self::{
+    layouts::Layouts,
     prompt::size,
     scroll::Scroll,
     selection::{MenuRequest, Selecting},
@@ -43,7 +44,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::{
     detail::{Content, Panel},
-    layouts::Layouts,
     motion::Motion,
     prompt::{Copied, Joins},
     selection::Selection,
@@ -587,7 +587,10 @@ pub fn space((width, height): (f32, f32), fit: Fit, window: &Window) -> Space {
 
 /// Where an image in a reply comes from.
 fn media(source: &str, thread: Option<&Id>, folder: Option<&str>) -> Option<Asset> {
-    if source.is_empty() || source.contains("://") || source.starts_with("data:") {
+    if source.contains("://") {
+        return Some(Asset::Web(source.into()));
+    }
+    if source.is_empty() || source.starts_with("data:") {
         return None;
     }
     let path = if source.starts_with('/') {
