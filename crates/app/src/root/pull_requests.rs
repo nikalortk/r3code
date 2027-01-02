@@ -31,7 +31,7 @@ impl Root {
     pub(super) fn open_pull_request(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         self.around.chosen = None;
         let panels = self.panels_mut();
-        panels.is_panel_open = true;
+        panels.open_panel();
         panels.layout_mut(Side::Panel).open_pull_request(target);
         self.arrange(window, cx);
         self.focus_panel(window, cx);

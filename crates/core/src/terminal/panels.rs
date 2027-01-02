@@ -299,6 +299,10 @@ pub struct Panels {
     pub is_panel_open: bool,
     /// Whether the panel takes the place of the thread.
     pub is_maximized: bool,
+    /// Whether the user closed the details card next to the thread.
+    is_card_closed: bool,
+    /// Whether the card lies over the thread, for lack of room next to it.
+    is_card_raised: bool,
     drawer: Layout,
     panel: Layout,
     /// Those the server listed last.
@@ -329,6 +333,32 @@ impl Panels {
         }
     }
 
+    /// Whether the details card shows. Next to the thread it does until the user closes it, and
+    /// over the thread only once the user asks for it.
+    pub fn shows_card(&self, has_room: bool) -> bool {
+        if has_room { !self.is_card_closed } else { self.is_card_raised }
+    }
+
+    pub fn toggle_card(&mut self, has_room: bool) {
+        if has_room {
+            self.is_card_closed = !self.is_card_closed;
+        } else {
+            self.is_card_raised = !self.is_card_raised;
+        }
+    }
+
+    /// Takes the card away if it lies over the thread. Returns whether it did.
+    pub fn lower_card(&mut self) -> bool {
+        mem::take(&mut self.is_card_raised)
+    }
+
+    /// A card that lies over the thread moves next to it as soon as there is room.
+    pub fn settle_card(&mut self, has_room: bool) {
+        if has_room && self.lower_card() {
+            self.is_card_closed = false;
+        }
+    }
+
     pub fn side_of(&self, terminal: &str) -> Option<Side> {
         [Side::Drawer, Side::Panel].into_iter().find(|side| self.layout(*side).has(terminal))
     }
@@ -353,8 +383,18 @@ impl Panels {
     }
 
     pub fn toggle_panel(&mut self) {
-        self.is_panel_open = !self.is_panel_open;
+        if self.is_panel_open {
+            self.is_panel_open = false;
+        } else {
+            self.open_panel();
+        }
         self.is_maximized = false;
+    }
+
+    /// The card would only cover what opens next to it.
+    pub fn open_panel(&mut self) {
+        self.is_panel_open = true;
+        self.is_card_raised = false;
     }
 
     /// Adds a terminal, and opens what it is in.
@@ -363,7 +403,7 @@ impl Panels {
         self.layout_mut(side).add(terminal.clone());
         match side {
             Side::Drawer => self.is_drawer_open = true,
-            Side::Panel => self.is_panel_open = true,
+            Side::Panel => self.open_panel(),
         }
         terminal
     }
@@ -451,6 +491,27 @@ mod tests {
         assert_eq!(panels.panel.active_terminal().map(|id| &**id), Some("term-2"));
         panels.close(&"term-2".into());
         assert!(panels.is_panel_open);
+    }
+
+    #[test]
+    fn the_card_closes_next_to_the_thread_and_opens_over_it() {
+        let mut panels = Panels::default();
+        assert!(panels.shows_card(true) && !panels.shows_card(false));
+        panels.toggle_card(false);
+        assert!(panels.shows_card(false));
+        assert!(panels.lower_card() && !panels.lower_card());
+        assert!(panels.shows_card(true), "that is another choice");
+        panels.toggle_card(true);
+        assert!(!panels.shows_card(true));
+        // What the user just opened stays when the window gets wider.
+        panels.toggle_card(false);
+        panels.settle_card(false);
+        assert!(panels.shows_card(false) && !panels.shows_card(true));
+        panels.settle_card(true);
+        assert!(panels.shows_card(true) && !panels.shows_card(false));
+        panels.toggle_card(false);
+        panels.toggle_panel();
+        assert!(!panels.shows_card(false), "the panel opened instead");
     }
 
     #[test]
