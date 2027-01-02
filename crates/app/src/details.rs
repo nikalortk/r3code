@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use gpui::{Div, FontWeight, Hsla, ParentElement, SharedString, Styled, div, prelude::FluentBuilder, px};
+use gpui::{
+    Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, div, prelude::FluentBuilder, px,
+};
 use r3code_core::{
     client::Changes,
     model::{Environment, Project, PullRequest, RunStatus, ThreadShell},
@@ -15,6 +18,8 @@ use crate::{
     assets::{Icon, icon},
     header,
     landing::Settings,
+    panes::{Act, OnAct, on_click},
+    right_panel::Surface,
     theme::{Fonts, fade, styled, theme},
     ui::{self, grouped},
 };
@@ -110,6 +115,7 @@ pub fn thread_card(
     shell: &Shell,
     environment: Option<&Arc<Environment>>,
     changes: Option<&Changes>,
+    on_act: &OnAct,
     fonts: &Fonts,
 ) -> Div {
     let worktree = thread.worktree_path.as_deref().and_then(|path| path.rsplit('/').find(|part| !part.is_empty()));
@@ -126,7 +132,7 @@ pub fn thread_card(
     let work = has_work.then(|| {
         div()
             .when_some(branch, |work, branch| work.child(menu_row(Icon::GitBranch, ui::shared(branch))))
-            .when_some(pull_request, |work, pull_request| work.child(pull_request_row(pull_request)))
+            .when_some(pull_request, |work, pull_request| work.child(pull_request_row(pull_request, on_act)))
             .when_some(changes, |work, changes| work.child(changes_row(changes, fonts)))
     });
     let mut side_chats = shell
@@ -150,30 +156,36 @@ fn note(text: impl Into<SharedString>) -> Div {
     div().flex_none().text_size(px(11.)).line_height(px(16.)).text_color(theme().muted).child(text.into())
 }
 
-fn pull_request_row(pull_request: &PullRequest) -> Div {
+/// A click opens it next to the thread.
+fn pull_request_row(pull_request: &PullRequest, on_act: &OnAct) -> Stateful<Div> {
     let (symbol, color) = ui::pull_request_look(pull_request);
     let title =
         pull_request.snapshot.as_ref().map(|snapshot| ui::shared(&snapshot.title)).filter(|title| !title.is_empty());
     let number = SharedString::from(format!("#{}", pull_request.number));
-    div().flex().flex_none().pl(px(INSET)).pr(px(18.)).pt(px(8.)).pb(px(6.)).child(icon(symbol, 16., color)).child(
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .ml(px(TEXT - INSET - 16.))
-            .line_height(px(18.))
-            .child(div().line_clamp(2).text_ellipsis().child(title.unwrap_or_else(|| number.clone())))
-            .child(
-                div()
-                    .ml(px(-1.))
-                    .text_size(px(12.))
-                    .line_height(px(20.))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(theme().muted)
-                    .child(number),
-            ),
-    )
+    let row =
+        div().flex().flex_none().pl(px(INSET)).pr(px(18.)).pt(px(8.)).pb(px(6.)).child(icon(symbol, 16., color)).child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .ml(px(TEXT - INSET - 16.))
+                .line_height(px(18.))
+                .child(div().line_clamp(2).text_ellipsis().child(title.unwrap_or_else(|| number.clone())))
+                .child(
+                    div()
+                        .ml(px(-1.))
+                        .text_size(px(12.))
+                        .line_height(px(20.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(theme().muted)
+                        .child(number),
+                ),
+        );
+    row.id("pull-request")
+        .cursor_pointer()
+        .hover(|style| style.bg(theme().accent))
+        .on_click(on_click(on_act, Act::Open(Surface::PullRequest)))
 }
 
 fn changes_row(changes: &Changes, fonts: &Fonts) -> Div {

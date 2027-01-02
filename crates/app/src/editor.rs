@@ -38,7 +38,7 @@ const BLINKS: usize = 30;
 
 const CONTEXT: Option<&str> = Some("Prompt");
 
-actions!(prompt, [Copy, Cut, Paste, Undo, Redo, SelectAll, NewLine, Submit]);
+actions!(prompt, [Copy, Cut, Paste, Undo, Redo, SelectAll, NewLine, Submit, SubmitNote]);
 
 /// Moves the caret, and with it the end of the selection.
 #[derive(Clone, PartialEq, Action)]
@@ -108,6 +108,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", Submit, CONTEXT),
         KeyBinding::new("shift-enter", NewLine, CONTEXT),
+        KeyBinding::new(if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" }, SubmitNote, CONTEXT),
         erase("backspace", Target::Back(Step::Character)),
         erase("shift-backspace", Target::Back(Step::Character)),
         erase("delete", Target::Forth(Step::Character)),
@@ -232,6 +233,8 @@ pub struct Editor {
     _blink: Option<Task<()>>,
     /// Whether there is only one line. Keys that need more go to whatever is around the field.
     is_line: bool,
+    /// Whether Enter begins a new line, as in comments, which are longer than most prompts.
+    is_note: bool,
     /// While a prompt is on its way, its text stays as it is.
     is_locked: bool,
 }
@@ -264,6 +267,16 @@ impl Editor {
         editor
     }
 
+    /// A field for a comment, with what is already written in it. Enter begins a new line there.
+    pub fn note(text: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut editor = Self::new(window, cx);
+        editor.is_note = true;
+        editor.draft = Draft::new(text.to_owned());
+        editor.draft.select(Selection::at(text.len()));
+        editor.lay_out(window, cx);
+        editor
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_activation(window, |this, window, cx| this.wake(window, cx)).detach();
         let mut editor = Self {
@@ -280,6 +293,7 @@ impl Editor {
             has_caret: false,
             _blink: None,
             is_line: false,
+            is_note: false,
             is_locked: false,
         };
         editor.lay_out(window, cx);
@@ -503,11 +517,21 @@ impl Editor {
         self.write(self.draft.selection().range(), "\n", window, cx);
     }
 
-    fn on_submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_line {
             cx.propagate();
+        } else if self.is_note {
+            self.on_new_line(&NewLine, window, cx);
         } else {
             cx.emit(EditorEvent::Submit);
+        }
+    }
+
+    fn on_submit_note(&mut self, _: &SubmitNote, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_note {
+            cx.emit(EditorEvent::Submit);
+        } else {
+            cx.propagate();
         }
     }
 
@@ -721,6 +745,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_submit))
+            .on_action(cx.listener(Self::on_submit_note))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
             .on_scroll(cx.listener(Self::on_wheel))

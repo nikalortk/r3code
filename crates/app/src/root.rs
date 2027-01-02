@@ -225,6 +225,7 @@ impl Root {
         let thread = cx.new(|cx| ThreadView::new(client.clone(), images.clone(), cx));
         cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
             SidebarEvent::Open(id) => this.open(Some(id.clone()), window, cx),
+            SidebarEvent::OpenPullRequest(id) => this.open_pull_request_of(id, window, cx),
             SidebarEvent::OpenDraft => this.open(None, window, cx),
             SidebarEvent::NewThread { is_here } => this.start(*is_here, window, cx),
             SidebarEvent::Filter => this.open_filter(window, cx),
@@ -394,6 +395,9 @@ impl Root {
                 }
                 self.environment = Some(environment);
                 self.list(window, cx);
+                for view in self.pull_request_views() {
+                    view.update(cx, |view, cx| view.reconnected(cx));
+                }
             }
             Update::Connection(Connection::Offline(reason)) => self.set_offline(Some(reason.into()), cx),
             Update::Shell(shell) => {
@@ -404,6 +408,24 @@ impl Root {
                 }
                 self.follow_shell(cx);
                 self.follow_project();
+                for view in self.pull_request_views() {
+                    view.update(cx, |view, cx| view.follow(&self.shell, cx));
+                }
+            }
+            Update::PullRequest { reference, part, content } => {
+                if let Some(view) = self.pull_request_view(&reference) {
+                    view.update(cx, |view, cx| view.set_part(&part, content, cx));
+                }
+            }
+            Update::PullRequestChanged { change, result } => {
+                if let Some(view) = self.pull_request_view(&change.reference) {
+                    view.update(cx, |view, cx| view.changed(&change, result, window, cx));
+                }
+            }
+            Update::Diff(request, event) => {
+                if let Some(view) = self.pull_request_view(&request.reference) {
+                    view.update(cx, |view, cx| view.set_diff(&request, event, cx));
+                }
             }
             Update::Thread(update) => self.thread.update(cx, |thread, cx| thread.update(update, cx)),
             Update::Image(request, pixels) => {
@@ -656,6 +678,7 @@ impl Root {
             self.fit_editor(window, cx);
             cx.notify();
         }
+        self.fit_pull_request(window, cx);
         // A hidden field can't keep the keys.
         if !self.is_sidebar_shown() && self.sidebar.update(cx, |sidebar, cx| sidebar.is_search_focused(window, cx)) {
             self.focus_editor(window, cx);
@@ -1004,6 +1027,9 @@ impl Root {
         self.images.update(cx, |images, _| images.forget_monograms(window));
         self.thread.update(cx, |thread, cx| thread.lay_out_again(cx));
         self.lay_out_terminals_again(cx);
+        for view in self.pull_request_views() {
+            view.update(cx, |view, cx| view.lay_out_again(window, cx));
+        }
         for draft in self.drafts.values() {
             draft.editor.update(cx, |editor, cx| editor.lay_out_again(window, cx));
         }
@@ -1089,7 +1115,8 @@ impl Root {
             .when_some(shell.filter(|_| self.column.has_card), |page, thread| {
                 let changes = self.shell.folder(id).and_then(|folder| self.changes.get(folder));
                 let environment = self.environment.as_ref();
-                let card = details::thread_card(thread, project, &self.shell, environment, changes, Fonts::get(cx));
+                let card =
+                    details::thread_card(thread, project, &self.shell, environment, changes, on_act, Fonts::get(cx));
                 page.child(card.block_mouse_except_scroll())
             });
         (page, top)

@@ -38,14 +38,20 @@ macro_rules! wire_enum {
             pub fn parse(text: &str) -> Self {
                 match text { $($text => Self::$variant,)+ _ => Self::Unknown }
             }
+
+            /// As the server writes it.
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text,)+ Self::Unknown => "unknown" }
+            }
         }
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                Option::<Cow<'de, str>>::deserialize(deserializer).map(|text| text.map_or(Self::Unknown, |text| Self::parse(&text)))
+                Option::<std::borrow::Cow<'de, str>>::deserialize(deserializer).map(|text| text.map_or(Self::Unknown, |text| Self::parse(&text)))
             }
         }
     };
 }
+pub(crate) use wire_enum;
 
 wire_enum!(
     /// A run's or a thread's activity.
@@ -227,6 +233,12 @@ pub struct BackgroundTask {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequest {
+    /// The project that the server reads it through. Without one, that is the thread's own.
+    #[serde(default)]
+    pub project_id: Option<Id>,
+    /// Such as "github.com".
+    #[serde(default)]
+    pub host: Option<Arc<str>>,
     #[serde(default)]
     pub repository: Option<Arc<str>>,
     pub number: u64,
@@ -284,7 +296,7 @@ wire_enum!(
 
 wire_enum!(PullRequestState { Open = "open", Closed = "closed", Merged = "merged" });
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestSnapshot {
     #[serde(default)]

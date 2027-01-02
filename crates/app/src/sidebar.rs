@@ -115,6 +115,8 @@ pub fn filter_place(place: Place) -> (f32, f32) {
 
 pub enum SidebarEvent {
     Open(Id),
+    /// Opens a thread together with its pull request.
+    OpenPullRequest(Id),
     /// Goes back to the thread that was not started yet.
     OpenDraft,
     NewThread {
@@ -544,7 +546,28 @@ impl SidebarView {
         let label = environment.map(|environment| ui::shared(&environment.label)).unwrap_or_default();
         let pull_request = shown_pull_request(thread).map(|pull_request| {
             let (symbol, color) = ui::pull_request_look(pull_request);
+            let (id, url) = (thread.id.clone(), pull_request.url.clone());
             div()
+                .id("pull-request")
+                .cursor_pointer()
+                .hover(|style| style.underline())
+                // The row would open only the thread, or be dragged.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, {
+                    let url = url.clone();
+                    move |_, _, cx| {
+                        cx.stop_propagation();
+                        url.iter().for_each(|url| cx.open_url(url));
+                    }
+                })
+                .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    let held = event.modifiers();
+                    match &url {
+                        Some(url) if held.secondary(cx) || held.shift || held.alt => cx.open_url(url),
+                        _ => cx.emit(SidebarEvent::OpenPullRequest(id.clone())),
+                    }
+                }))
                 .flex()
                 .flex_none()
                 .items_center()

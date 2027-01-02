@@ -1,6 +1,6 @@
 //! Terminals next to each other, with the buttons that they have in common.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui::{
     App, ClickEvent, Div, Entity, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point,
@@ -8,6 +8,7 @@ use gpui::{
 };
 use r3code_core::{
     model::Id,
+    pull_request::Reference,
     terminal::panels::{Group, Layout, Side, Split},
 };
 
@@ -26,6 +27,13 @@ const BUTTON_ROW: f32 = 22.;
 const TAB: f32 = 24.;
 const TAB_ICON: f32 = 12.;
 
+/// Something that has a tab in the panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Terminal(Id),
+    PullRequest(Arc<Reference>),
+}
+
 /// What the user does with the drawer and the panel.
 #[derive(Clone, Debug)]
 pub enum Act {
@@ -37,10 +45,12 @@ pub enum Act {
     Add(Side),
     Close(Id),
     Show(Id),
+    ShowPullRequest(Arc<Reference>),
+    ClosePullRequest(Arc<Reference>),
     /// Offers what the panel could show, at this place in the window.
     Offer(Point<Pixels>),
     /// Asks for the menu of a tab.
-    TabMenu(Id, Point<Pixels>),
+    TabMenu(Tab, Point<Pixels>),
     /// The pointer is on one of the things that the panel could show, or on none.
     PointAt(Option<Surface>),
     Open(Surface),
@@ -206,7 +216,8 @@ impl Panes<'_> {
 
     fn tab(&self, terminal: &Id) -> Stateful<Div> {
         let is_active = self.layout.active() == Some(terminal);
-        tab(("terminal", terminal), (self.name)(terminal), is_active, Act::Close(terminal.clone()), self.on_act)
+        let face = (Icon::SquareTerminal, None, (self.name)(terminal));
+        tab(("terminal", terminal), face, is_active, Act::Close(terminal.clone()), self.on_act)
             .gap(px(4.))
             .hover(|style| style.bg(fade(theme().accent, if is_active { 1. } else { 0.7 })))
             .on_click(on_click(self.on_act, Act::Show(terminal.clone())))
@@ -233,15 +244,16 @@ fn group_header(group: &Group) -> Div {
         .child(SharedString::from(group.terminals.len().to_string()))
 }
 
-/// A terminal's name. Under the pointer, its icon becomes a button that closes it.
+/// The name of what is open. Under the pointer, its icon becomes a button that closes it. An icon
+/// without a colour of its own has that of the name.
 pub fn tab(
-    (place, terminal): (&'static str, &Id),
-    name: SharedString,
+    (place, id): (&'static str, &str),
+    (face, face_color, name): (Icon, Option<Hsla>, SharedString),
     is_active: bool,
     close: Act,
     on_act: &OnAct,
 ) -> Stateful<Div> {
-    let group = SharedString::from(format!("{place}-{terminal}"));
+    let group = SharedString::from(format!("{place}-{id}"));
     let color = if is_active { theme().foreground } else { theme().muted };
     let symbol = |symbol, color: Hsla| icon(symbol, TAB_ICON, color);
     let button = div()
@@ -254,7 +266,11 @@ pub fn tab(
         .size(px(16.))
         .rounded(px(theme().round(4.)))
         .hover(|style| style.bg(theme().accent))
-        .child(div().group_hover(group.clone(), |style| style.invisible()).child(symbol(Icon::SquareTerminal, color)))
+        .child(
+            div()
+                .group_hover(group.clone(), |style| style.invisible())
+                .child(symbol(face, face_color.unwrap_or(color))),
+        )
         .child(
             div()
                 .absolute()

@@ -18,6 +18,7 @@ pub mod models;
 pub mod preferences;
 pub mod prompt;
 pub mod prompt_link;
+pub mod pull_request;
 pub mod raster;
 pub mod search;
 pub mod shell;

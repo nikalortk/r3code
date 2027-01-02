@@ -3,8 +3,9 @@
 use gpui::{
     BoxShadow, Context, DismissEvent, Div, EventEmitter, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseMoveEvent, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, point, prelude::FluentBuilder, px,
+    Styled, Window, div, point, prelude::FluentBuilder, px, transparent_black,
 };
+use r3code_core::pull_request::model::{Action, MergeMethod, Verdict};
 
 use crate::{
     assets::{Icon, icon},
@@ -74,6 +75,98 @@ pub enum Choice {
     CloseOtherTabs,
     CloseTabsToTheRight,
     CloseAllTabs,
+
+    PullRequest(Pick),
+}
+
+/// What the user can choose about a pull request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Refresh,
+    Ask,
+    Explain,
+    FixFindings,
+    Run(Action),
+    /// How to merge, and whether it is done so now.
+    Method(MergeMethod, bool),
+    /// What the button says, which names the host.
+    OpenOnHost(&'static str),
+    CopyLink,
+    CopyNumber,
+    /// Whether comments of bots show now.
+    Bots(bool),
+    /// The same for conversations that are resolved, and reviews that were dismissed.
+    Resolved(bool),
+    Verdict(Verdict, bool),
+}
+
+impl Pick {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Refresh => "Refresh",
+            Self::Ask => "Ask a question",
+            Self::Explain => "Explain this PR",
+            Self::FixFindings => "Fix findings in this thread",
+            Self::Run(action) => match action {
+                Action::Merge => "Merge now",
+                Action::Ready => "Ready for review",
+                Action::Draft => "Convert to draft",
+                Action::Close => "Close",
+                Action::Reopen => "Reopen",
+                Action::EnableAutoMerge => "Enable auto-merge",
+                Action::DisableAutoMerge => "Disable auto-merge",
+                Action::UpdateBranch => "Update branch",
+                Action::Revert => "Revert changes",
+                Action::DeleteBranch => "Delete branch",
+                Action::ApproveWorkflows => "Approve workflows to run",
+                Action::Unknown => "",
+            },
+            Self::Method(method, _) => method.label(),
+            Self::OpenOnHost(label) => label,
+            Self::CopyLink => "Copy link",
+            Self::CopyNumber => "Copy PR number",
+            Self::Bots(_) => "Bot comments",
+            Self::Resolved(_) => "Resolved or dismissed",
+            Self::Verdict(verdict, _) => match verdict {
+                Verdict::Comment | Verdict::Unknown => "Comment",
+                Verdict::Approve => "Approve",
+                Verdict::RequestChanges => "Request changes",
+            },
+        }
+    }
+
+    /// Choices that are on have a check mark. Those that are off leave room for it.
+    fn icon(self) -> Icon {
+        match self {
+            Self::Refresh => Icon::RefreshCw,
+            Self::Ask => Icon::MessageSquarePlus,
+            Self::Explain => Icon::Info,
+            Self::FixFindings => Icon::Hammer,
+            Self::Run(action) => match action {
+                Action::Merge | Action::EnableAutoMerge => Icon::GitMerge,
+                Action::Ready | Action::Reopen => Icon::PullRequest,
+                Action::Draft => Icon::PullRequestDraft,
+                Action::Close => Icon::PullRequestClosed,
+                Action::DisableAutoMerge => Icon::X,
+                Action::UpdateBranch => Icon::GitBranch,
+                Action::Revert => Icon::Undo,
+                Action::DeleteBranch => Icon::Trash,
+                Action::ApproveWorkflows | Action::Unknown => Icon::CirclePlay,
+            },
+            Self::OpenOnHost(_) => Icon::ExternalLink,
+            Self::CopyLink | Self::CopyNumber => Icon::Copy,
+            Self::Method(..) | Self::Bots(_) | Self::Resolved(_) | Self::Verdict(..) => Icon::Check,
+        }
+    }
+
+    /// Whether it is something that can be on, but is not.
+    fn is_off(self) -> bool {
+        matches!(self, Self::Method(_, false) | Self::Bots(false) | Self::Resolved(false) | Self::Verdict(_, false))
+    }
+
+    fn is_destructive(self) -> bool {
+        matches!(self, Self::Run(Action::Close | Action::DeleteBranch))
+    }
 }
 
 impl Choice {
@@ -110,16 +203,26 @@ impl Choice {
             Self::CloseOtherTabs => ("Close others", None),
             Self::CloseTabsToTheRight => ("Close to the right", None),
             Self::CloseAllTabs => ("Close all", None),
+            Self::PullRequest(pick) => (pick.label(), None),
         }
     }
 
     fn icon(&self) -> Option<Icon> {
-        if let Self::Open(surface) = self { Some(surface.icon()) } else { None }
+        match self {
+            Self::Open(surface) => Some(surface.icon()),
+            Self::PullRequest(pick) => Some(pick.icon()),
+            _ => None,
+        }
+    }
+
+    /// Whether the icon only leaves room for the check mark that others have.
+    fn is_off(&self) -> bool {
+        matches!(self, Self::PullRequest(pick) if pick.is_off())
     }
 
     /// Whether something is lost for good.
     fn is_destructive(&self) -> bool {
-        *self == Self::Delete
+        *self == Self::Delete || matches!(self, Self::PullRequest(pick) if pick.is_destructive())
     }
 }
 
@@ -367,6 +470,7 @@ impl Menu {
             true => theme().foreground,
             false => fade(theme().muted, 0.64),
         };
+        let symbol_color = if item.choice.is_off() { transparent_black() } else { color };
         let quiet = fade(theme().muted, if is_enabled { 1. } else { 0.64 });
         let id = match spot {
             Spot::Main(index) => ("choice", index),
@@ -388,7 +492,7 @@ impl Menu {
                 this.point_at(spot, event.position, window, cx);
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.choose(spot, cx)))
-            .children(item.choice.icon().map(|symbol| div().mr(px(ICON_GAP)).child(icon(symbol, ICON, color))))
+            .children(item.choice.icon().map(|symbol| div().mr(px(ICON_GAP)).child(icon(symbol, ICON, symbol_color))))
             .child(div().flex_1().whitespace_nowrap().child(item.choice.label().0))
             .children(item.key().map(|key| div().text_size(px(KEY_TEXT)).text_color(quiet).child(key)))
             .when(item.has_more, |row| {

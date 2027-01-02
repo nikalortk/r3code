@@ -5,6 +5,7 @@ mod backend;
 #[cfg(debug_assertions)]
 mod dev;
 mod http;
+mod pull_requests;
 mod session;
 mod socket;
 mod terminals;
@@ -16,6 +17,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 pub use self::backend::{Changes, Checkout, Command, Connection, ThreadUpdate, Update};
+pub use self::pull_requests::{DiffEvent, DiffRequest};
 pub use self::terminals::{TerminalCommand, TerminalEvent};
 pub(crate) use self::{backend::percent_encode, session::t3_home};
 use crate::{model::Id, raster::Space};

@@ -16,6 +16,7 @@ mod selection;
 mod steps;
 
 pub use self::{
+    layouts::Layouts,
     prompt::size,
     scroll::Scroll,
     selection::{MenuRequest, Selecting},
@@ -43,7 +44,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::{
     detail::{Content, Panel},
-    layouts::Layouts,
     motion::Motion,
     prompt::{Copied, Joins},
     selection::Selection,

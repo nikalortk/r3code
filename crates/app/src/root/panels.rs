@@ -1,15 +1,18 @@
-//! What is around a thread: the drawer below it and the panel next to it, with their terminals.
+//! What is around a thread: the drawer below it and the panel next to it, with their terminals and
+//! pull requests.
 
 use std::{rc::Rc, sync::Arc};
 
 use gpui::{
-    Action, AnyElement, AppContext, Context, CursorStyle, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Action, AnyElement, AppContext, Context, CursorStyle, Div, Entity, FocusHandle, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
     SharedString, Styled, Window, div, point, px,
 };
 use r3code_core::{
     client::{Command, TerminalCommand, TerminalEvent},
     model::Id,
+    pull_request::{Reference, Target},
+    sidebar::shown_pull_request,
     terminal::{
         self, Key, Launch, Summary,
         panels::{Panels, Side, Split},
@@ -17,12 +20,14 @@ use r3code_core::{
 };
 use rustc_hash::FxHashMap;
 
-use super::{CloseTab, MaximizePanel, OfferSurfaces, Overlay, Root, ToggleDrawer, TogglePanel, resize::marked};
+use super::{CloseTab, MaximizePanel, OfferSurfaces, Overlay, Root, ToggleDrawer, TogglePanel, kept, resize::marked};
 use crate::{
+    assets::Icon,
     confirm::{Confirm, Confirmed},
     header::{self, Toggles},
     menu::{Choice, Item},
-    panes::{Act, OnAct, Panes},
+    panes::{Act, OnAct, Panes, Tab},
+    pull_request::{PullRequestView, Wish},
     right_panel::{Panel, Surface},
     sidebar,
     terminal::{
@@ -30,6 +35,7 @@ use crate::{
     },
     theme::{fade, theme},
     thread::COMPOSER_MARGIN,
+    ui,
 };
 
 const USUAL_HEIGHT: f32 = 280.;
@@ -80,6 +86,8 @@ pub(super) struct Around {
     views: FxHashMap<Key, Entity<TerminalView>>,
     /// The views, with the one that was shown last at the end.
     recent: Vec<Key>,
+    /// The pages of the pull requests that have a tab somewhere.
+    pull_requests: FxHashMap<Arc<Reference>, Entity<PullRequestView>>,
     /// What the server knows.
     listed: Arc<[Summary]>,
     /// The terminal that gets the keys back once nothing is on top of it.
@@ -96,6 +104,7 @@ impl Around {
             panels: FxHashMap::default(),
             views: FxHashMap::default(),
             recent: Vec::new(),
+            pull_requests: FxHashMap::default(),
             listed: Arc::default(),
             typing_in: None,
             focus: cx.focus_handle(),
@@ -261,10 +270,10 @@ impl Root {
                 let (is_open, active) = (panels.is_open(*side), panels.layout(*side).active().cloned());
                 self.around.chosen = None;
                 self.arrange(window, cx);
-                match active.filter(|_| is_open) {
-                    Some(terminal) => self.focus_terminal(&terminal, window, cx),
-                    None if is_open => window.focus(&self.around.focus, cx),
-                    None => self.focus_editor(window, cx),
+                match active {
+                    _ if !is_open => self.focus_editor(window, cx),
+                    Some(terminal) if *side == Side::Drawer => self.focus_terminal(&terminal, window, cx),
+                    _ => self.focus_panel(window, cx),
                 }
             }
             Act::Maximize => {
@@ -281,21 +290,32 @@ impl Root {
                 let terminal = panels.add(*side);
                 self.show_terminal(&terminal, window, cx);
             }
-            // Terminals are all that it can show so far.
-            Act::Open(surface) if surface.is_ready() => {
+            Act::Open(Surface::Terminal) => {
                 let terminal = panels.add(Side::Panel);
                 self.show_terminal(&terminal, window, cx);
             }
-            Act::Show(terminal) => {
-                let terminal = terminal.clone();
-                if let Some(side) = panels.side_of(&terminal) {
-                    panels.layout_mut(side).activate(&terminal);
-                    self.show_terminal(&terminal, window, cx);
+            Act::Open(Surface::PullRequest) => {
+                if let Some(target) = self.pull_request() {
+                    self.open_pull_request(target, window, cx);
                 }
             }
+            Act::Show(terminal) => {
+                if panels.show(terminal) {
+                    self.show_terminal(terminal, window, cx);
+                }
+            }
+            Act::ShowPullRequest(reference) => {
+                let target = panels.pull_requests().iter().find(|target| target.reference == *reference).cloned();
+                if let Some(target) = target {
+                    self.open_pull_request(target, window, cx);
+                }
+            }
+            Act::ClosePullRequest(reference) => self.close_pull_requests(std::slice::from_ref(reference), window, cx),
             Act::Close(terminal) => self.ask_to_close(vec![terminal.clone()], window, cx),
             Act::Offer(at) => {
-                let offered = Surface::ALL.map(|surface| Item::new(Choice::Open(surface), surface.is_ready()));
+                let has_pull_request = self.pull_request().is_some();
+                let offer = |surface: Surface| Item::new(Choice::Open(surface), surface.is_ready(has_pull_request));
+                let offered = Surface::ALL.map(offer);
                 let choose = |this: &mut Self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>| {
                     if let Choice::Open(surface) = choice {
                         this.act(&Act::Open(*surface), window, cx);
@@ -303,7 +323,7 @@ impl Root {
                 };
                 self.open_menu(*at, vec![offered.into()], choose, window, cx);
             }
-            Act::TabMenu(terminal, at) => self.open_tab_menu(terminal.clone(), *at, window, cx),
+            Act::TabMenu(tab, at) => self.open_tab_menu(tab, *at, window, cx),
             Act::Open(_) | Act::PointAt(_) => {}
         }
     }
@@ -320,7 +340,150 @@ impl Root {
         }
     }
 
+    /// The pull request that the panel offers for the open thread.
+    fn pull_request(&self) -> Option<Target> {
+        Target::of(self.shell.thread(self.open.as_ref()?)?)
+    }
+
+    fn open_pull_request(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        self.around.chosen = None;
+        self.panels_mut().open_pull_request(target);
+        self.arrange(window, cx);
+        self.focus_panel(window, cx);
+    }
+
+    /// Opens the pull request that a row in the sidebar names, next to its thread.
+    pub(super) fn open_pull_request_of(&mut self, thread: &Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(Some(thread.clone()), window, cx);
+        self.act(&Act::Open(Surface::PullRequest), window, cx);
+    }
+
+    fn close_pull_requests(&mut self, all: &[Arc<Reference>], window: &mut Window, cx: &mut Context<Self>) {
+        let panels = self.panels_mut();
+        let had_shown = panels.active_pull_request().is_some_and(|shown| all.contains(&shown.reference));
+        for reference in all {
+            panels.close_pull_request(reference);
+        }
+        self.arrange(window, cx);
+        if had_shown {
+            self.focus_panel(window, cx);
+        }
+    }
+
+    /// The page that the user can see.
+    fn shown_pull_request(&self) -> Option<&Entity<PullRequestView>> {
+        let panels = self.panels().filter(|panels| panels.is_panel_open)?;
+        self.around.pull_requests.get(&panels.active_pull_request()?.reference)
+    }
+
+    pub(super) fn pull_request_view(&self, reference: &Arc<Reference>) -> Option<Entity<PullRequestView>> {
+        self.around.pull_requests.get(reference).cloned()
+    }
+
+    pub(super) fn pull_request_views(&self) -> Vec<Entity<PullRequestView>> {
+        self.around.pull_requests.values().cloned().collect()
+    }
+
+    /// Makes sure that the pull request that shows has a page that stays current, and that the
+    /// others don't ask the server for anything.
+    fn arrange_pull_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_known = |reference: &Arc<Reference>| {
+            let mut tabs = self.around.panels.values().flat_map(Panels::pull_requests);
+            tabs.any(|target| target.reference == *reference)
+        };
+        let gone: Vec<_> = self.around.pull_requests.keys().filter(|known| !is_known(known)).cloned().collect();
+        for reference in &gone {
+            self.around.pull_requests.remove(reference);
+        }
+        let panels = self.panels().filter(|panels| panels.is_panel_open);
+        let shown = panels.and_then(Panels::active_pull_request).cloned();
+        if let Some(target) = &shown
+            && !self.around.pull_requests.contains_key(&target.reference)
+        {
+            let folder = self.shell.project(&target.reference.project_id).map(|project| project.workspace_root.clone());
+            let (client, images, preferences) =
+                (self.client.clone(), self.images.clone(), self.preferences.pull_requests);
+            let view = cx.new(|cx| PullRequestView::new(client, images, target.clone(), folder, preferences, cx));
+            cx.subscribe_in(&view, window, Self::grant).detach();
+            self.around.pull_requests.insert(target.reference.clone(), view);
+        }
+        for (reference, view) in &self.around.pull_requests {
+            let is_shown = shown.as_ref().is_some_and(|target| target.reference == *reference);
+            view.update(cx, |view, cx| view.set_shown(is_shown, cx));
+        }
+    }
+
+    /// Tells the page how much room it has.
+    pub(super) fn fit_pull_request(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.shown_pull_request() else { return };
+        /// The line between the panel and the thread.
+        const EDGE: f32 = 1.;
+        let width = match self.panel_place(window) {
+            Some(PanelPlace::Beside(width) | PanelPlace::Sheet(width)) => width - EDGE,
+            Some(PanelPlace::Maximized) => f32::from(window.viewport_size().width) - self.docked_width(),
+            None => return,
+        };
+        view.update(cx, |view, cx| view.set_width(width, window, cx));
+    }
+
+    /// Does what a pull request's page can't do by itself.
+    fn grant(&mut self, view: &Entity<PullRequestView>, wish: &Wish, window: &mut Window, cx: &mut Context<Self>) {
+        match wish {
+            Wish::Menu { at, groups } => {
+                let view = view.clone();
+                let choose = move |_: &mut Self, choice: &Choice, window: &mut Window, cx: &mut Context<Self>| {
+                    if let Choice::PullRequest(pick) = choice {
+                        view.update(cx, |view, cx| view.pick(*pick, window, cx));
+                    }
+                };
+                self.open_menu(*at, groups.clone(), choose, window, cx);
+            }
+            Wish::Prompt(prompt) => self.add_to_prompt(prompt, window, cx),
+            Wish::Prefer(preferences) => {
+                self.preferences.pull_requests = *preferences;
+                // If that fails, only the next start has those from before.
+                _ = self.preferences.store();
+                for other in self.pull_request_views() {
+                    other.update(cx, |other, cx| other.set_preferences(*preferences, cx));
+                }
+            }
+            Wish::Confirm { question, note, then } => {
+                let confirm = cx.new(|cx| Confirm::new(question.clone(), note.clone(), window, cx));
+                cx.subscribe_in(&confirm, window, Self::dismiss).detach();
+                let (view, then) = (view.clone(), then.clone());
+                cx.subscribe_in(&confirm, window, move |this, _, _: &Confirmed, window, cx| {
+                    this.close_overlay(window, cx);
+                    view.update(cx, |view, cx| view.change(then.clone(), cx));
+                })
+                .detach();
+                self.show_overlay(Overlay::Confirm(confirm), cx);
+            }
+        }
+    }
+
+    /// Hands something over to the thread's agent, below what is written already.
+    fn add_to_prompt(&mut self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.covers_prompt(window) {
+            // The user has to see what they are about to send.
+            let panels = self.panels_mut();
+            if panels.is_maximized {
+                panels.is_maximized = false
+            } else {
+                panels.is_panel_open = false
+            }
+            self.arrange(window, cx);
+        }
+        self.draft().editor.clone().update(cx, |editor, cx| {
+            let text = r3code_core::pull_request::handoff::appended(editor.draft().text(), prompt);
+            editor.set_text(&text, window, cx);
+            editor.focus(window, cx);
+        });
+    }
+
     fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.shown_pull_request() {
+            return view.update(cx, |view, cx| view.focus(window, cx));
+        }
         match self.panels().and_then(|panels| panels.layout(Side::Panel).active()).cloned() {
             Some(terminal) => self.focus_terminal(&terminal, window, cx),
             None => window.focus(&self.around.focus, cx),
@@ -394,6 +557,7 @@ impl Root {
                 view.update(cx, |view, cx| view.leave(cx));
             }
         }
+        self.arrange_pull_requests(window, cx);
         self.fit_column(window, cx);
         // Nobody should write what they can't see.
         if self.covers_prompt(window) && self.draft().editor.read(cx).is_focused(window) {
@@ -404,10 +568,7 @@ impl Root {
 
     fn typing_in(&mut self, terminal: &Id, cx: &mut Context<Self>) {
         self.around.typing_in = Some(terminal.clone());
-        let panels = self.panels_mut();
-        if let Some(side) = panels.side_of(terminal) {
-            panels.layout_mut(side).activate(terminal);
-        }
+        self.panels_mut().show(terminal);
         cx.notify();
     }
 
@@ -520,10 +681,15 @@ impl Root {
         self.show_overlay(Overlay::Confirm(confirm), cx);
     }
 
-    fn open_tab_menu(&mut self, terminal: Id, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_tab_menu(&mut self, tab: &Tab, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panels) = self.panels() else { return };
-        let tabs: Vec<Vec<Id>> = panels.layout(Side::Panel).groups().iter().map(|tab| tab.terminals.clone()).collect();
-        let Some(index) = tabs.iter().position(|tab| tab.contains(&terminal)) else { return };
+        // Terminals next to each other share a tab.
+        let groups = panels.layout(Side::Panel).groups().iter();
+        let terminals = groups.map(|group| group.terminals.iter().cloned().map(Tab::Terminal).collect());
+        let pull_requests = panels.pull_requests().iter();
+        let pull_requests = pull_requests.map(|target| vec![Tab::PullRequest(target.reference.clone())]);
+        let tabs: Vec<Vec<Tab>> = terminals.chain(pull_requests).collect();
+        let Some(index) = tabs.iter().position(|open| open.contains(tab)) else { return };
         let choices = vec![
             Item::new(Choice::CloseTab, true),
             Item::new(Choice::CloseOtherTabs, tabs.len() > 1),
@@ -538,7 +704,15 @@ impl Root {
                 _ => true,
             };
             let meant = tabs.iter().enumerate().filter(|(tab, _)| is_meant(*tab));
-            this.ask_to_close(meant.flat_map(|(_, terminals)| terminals).cloned().collect(), window, cx);
+            let (mut terminals, mut pull_requests) = (Vec::new(), Vec::new());
+            for tab in meant.flat_map(|(_, tabs)| tabs) {
+                match tab {
+                    Tab::Terminal(terminal) => terminals.push(terminal.clone()),
+                    Tab::PullRequest(reference) => pull_requests.push(reference.clone()),
+                }
+            }
+            this.close_pull_requests(&pull_requests, window, cx);
+            this.ask_to_close(terminals, window, cx);
         };
         self.open_menu(at, vec![choices], choose, window, cx);
     }
@@ -629,7 +803,9 @@ impl Root {
     /// Closes the tab that the panel shows, if it shows any.
     fn close_shown_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panels) = self.panels().filter(|panels| panels.is_panel_open) else { return };
-        if let Some(terminal) = panels.layout(Side::Panel).active().cloned() {
+        if let Some(shown) = panels.active_pull_request() {
+            self.act(&Act::ClosePullRequest(shown.reference.clone()), window, cx);
+        } else if let Some(terminal) = panels.layout(Side::Panel).active().cloned() {
             self.act(&Act::Close(terminal), window, cx);
         }
     }
@@ -776,10 +952,15 @@ impl Root {
         let (place, panels) = (self.panel_place(window)?, self.panels()?);
         let is_maximized = place == PanelPlace::Maximized;
         let left = if is_maximized && self.docked_width() == 0. { sidebar::AFTER_TOGGLE } else { 8. };
+        let page = self.shown_pull_request().map(|view| kept(view).into_any_element());
         let panel = Panel {
             layout: panels.layout(Side::Panel),
             view: &|terminal| self.terminal(terminal),
             name: &|terminal| self.around.name(&thread, terminal),
+            pull_requests: panels.pull_requests(),
+            pull_request: panels.active_pull_request().map(|shown| &shown.reference).zip(page),
+            look: &|reference| self.pull_request_look(reference, cx),
+            has_pull_request: self.pull_request().is_some(),
             left,
             toggles: self.toggles(),
             is_maximized: (!matches!(place, PanelPlace::Sheet(_))).then_some(is_maximized),
@@ -835,13 +1016,28 @@ impl Root {
         })
     }
 
+    /// The icon and the colour of a pull request. Its page knows its state better than the list of
+    /// threads does.
+    fn pull_request_look(&self, reference: &Reference, cx: &gpui::App) -> (Icon, Hsla) {
+        let view = self.around.pull_requests.get(reference);
+        let known = view.and_then(|view| view.read(cx).look());
+        known.unwrap_or_else(|| {
+            let link = |thread: &Arc<r3code_core::model::ThreadShell>| {
+                let target = Target::of(thread).filter(|target| *target.reference == *reference);
+                target.and_then(|_| shown_pull_request(thread)).map(ui::pull_request_look)
+            };
+            let open = self.open.as_ref().and_then(|id| self.shell.thread(id));
+            open.and_then(link).unwrap_or((Icon::PullRequest, theme().muted))
+        })
+    }
+
     /// Chooses what the panel shows, while it shows nothing.
     fn on_panel_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let held = event.keystroke.modifiers;
         if !self.around.focus.is_focused(window) || held.control || held.alt || held.platform {
             return;
         }
-        let is_empty = self.panels().is_some_and(|panels| panels.layout(Side::Panel).is_empty());
+        let is_empty = self.panels().is_some_and(Panels::is_panel_empty);
         let surface = match &*event.keystroke.key {
             _ if !is_empty => return,
             "down" | "right" => return self.choose_next(true, cx),
@@ -860,7 +1056,7 @@ impl Root {
     }
 
     fn choose_next(&mut self, is_forward: bool, cx: &mut Context<Self>) {
-        self.around.chosen = Surface::next(self.around.chosen, is_forward);
+        self.around.chosen = Surface::next(self.around.chosen, is_forward, self.pull_request().is_some());
         cx.stop_propagation();
         cx.notify();
     }

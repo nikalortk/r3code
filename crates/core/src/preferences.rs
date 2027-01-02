@@ -9,6 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::groups::Filter;
+use crate::pull_request::{conversation, model::MergeMethod};
 use crate::usage::{Metric, Period, Provider};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -27,6 +28,8 @@ pub struct Preferences {
     pub panel_width: Option<f32>,
     /// What the usage page showed last.
     pub usage: UsagePreferences,
+    /// How pull requests show.
+    pub pull_requests: PullRequestPreferences,
 }
 
 /// Searches from longer ago are forgotten.
@@ -42,8 +45,20 @@ impl Default for Preferences {
             drawer_height: None,
             panel_width: None,
             usage: UsagePreferences::default(),
+            pull_requests: PullRequestPreferences::default(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PullRequestPreferences {
+    /// How the user merged last.
+    pub merge_method: MergeMethod,
+    /// The newest comments and events come first, unless this is set.
+    pub oldest_first: bool,
+    pub filter: conversation::Filter,
+    pub wraps_lines: bool,
 }
 
 /// As T3 Code's usage page remembers it.
@@ -152,6 +167,12 @@ mod tests {
                 drawer_height: sidebar_width,
                 panel_width: None,
                 usage,
+                pull_requests: PullRequestPreferences {
+                    merge_method: MergeMethod::Squash,
+                    oldest_first: true,
+                    filter: conversation::Filter { bots: true, resolved: false },
+                    wraps_lines: true,
+                },
             };
             preferences.write(&file).unwrap();
             assert_eq!(Preferences::read(&file), preferences);
