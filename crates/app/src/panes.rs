@@ -33,6 +33,8 @@ const DOT: f32 = 6.;
 pub enum Act {
     /// Opens one of them, or closes it.
     Toggle(Side),
+    /// Opens the card with the thread's details, or closes it.
+    Details,
     /// Gives the panel the place of the thread, or gives that back.
     Maximize,
     Split(Side, Split),

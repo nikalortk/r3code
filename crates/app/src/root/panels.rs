@@ -6,7 +6,7 @@ use std::{rc::Rc, sync::Arc};
 use gpui::{
     Action, AnyElement, AppContext, Context, CursorStyle, Div, Entity, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    SharedString, Styled, Window, div, point, px,
+    SharedString, Stateful, Styled, Window, div, point, px,
 };
 use r3code_core::{
     client::{Command, TerminalCommand, TerminalEvent},
@@ -20,11 +20,12 @@ use r3code_core::{
 use rustc_hash::FxHashMap;
 
 use super::{
-    CloseTab, MaximizePanel, OfferSurfaces, Overlay, Root, SearchFiles, ToggleDrawer, TogglePanel, files::Files, kept,
-    resize::marked,
+    CloseTab, MaximizePanel, OfferSurfaces, Overlay, Root, SearchFiles, ToggleDetails, ToggleDrawer, TogglePanel,
+    files::Files, kept, resize::marked,
 };
 use crate::{
     confirm::{Confirm, Confirmed},
+    details,
     header::{self, Toggles},
     menu::{Choice, Item},
     panes::{Act, Label, OnAct, Panes},
@@ -322,6 +323,9 @@ impl Root {
             }
             return;
         }
+        if let Act::Details = act {
+            return self.toggle_card(window, cx);
+        }
         if self.launch().is_none() {
             return;
         }
@@ -395,8 +399,47 @@ impl Root {
                 self.open_menu(*at, vec![offered.into()], choose, window, cx);
             }
             Act::TabMenu(page, at) => self.open_tab_menu(page, *at, window, cx),
-            Act::Open(_) | Act::PointAt(_) => {}
+            Act::Open(_) | Act::PointAt(_) | Act::Details => {}
         }
+    }
+
+    /// Whether the card with the thread's details shows, next to the thread or over it.
+    pub(super) fn is_card_shown(&self) -> bool {
+        let has_room = self.column.has_room;
+        self.panels().map_or(has_room, |panels| panels.shows_card(has_room))
+    }
+
+    fn toggle_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // There is no thread to show it with.
+        if self.is_maximized(window) {
+            return;
+        }
+        let has_room = self.column.has_room;
+        self.panels_mut().toggle_card(has_room);
+        self.fit_column(window, cx);
+        cx.notify();
+    }
+
+    /// Takes the card away if it lies over the thread. Returns whether it did.
+    pub(super) fn lower_card(&mut self, cx: &mut Context<Self>) -> bool {
+        let thread = self.panel_thread();
+        let is_lowered = self.around.panels.get_mut(&thread).is_some_and(Panels::lower_card);
+        if is_lowered {
+            cx.notify();
+        }
+        is_lowered
+    }
+
+    /// Puts the card on the page. Without room next to the thread it lies over it, and a press
+    /// anywhere else closes it.
+    pub(super) fn with_card(&self, page: Div, card: Stateful<Div>, cx: &Context<Self>) -> Div {
+        if self.column.has_room {
+            return page.child(details::place_card(card.block_mouse_except_scroll()));
+        }
+        let lower = || cx.listener(|this, _: &MouseDownEvent, _, cx| _ = this.lower_card(cx));
+        let card = details::place_card(card.occlude().on_any_mouse_down(|_, _, cx| cx.stop_propagation()));
+        let behind = div().absolute().inset_0().block_mouse_except_scroll();
+        page.child(behind.on_any_mouse_down(lower()).on_mouse_down_out(lower()).child(card))
     }
 
     fn show_terminal(&mut self, terminal: &Id, window: &mut Window, cx: &mut Context<Self>) {
@@ -734,6 +777,7 @@ impl Root {
         }
         let root = on::<ToggleDrawer>(root, cx, |this, window, cx| this.act(&Act::Toggle(Side::Drawer), window, cx));
         let root = on::<TogglePanel>(root, cx, |this, window, cx| this.act(&Act::Toggle(Side::Panel), window, cx));
+        let root = on::<ToggleDetails>(root, cx, |this, window, cx| this.act(&Act::Details, window, cx));
         let root = on::<MaximizePanel>(root, cx, |this, window, cx| {
             if this.panels().is_some_and(|panels| panels.is_panel_open) {
                 this.act(&Act::Maximize, window, cx);
