@@ -55,6 +55,11 @@ pub enum Press {
     /// Picks another project for a new thread.
     Project,
     NoProject,
+    AddProject,
+    CancelClone,
+    RetryClone,
+    /// Removes the project whose repository could not be cloned.
+    RemoveProject,
     /// Closes the notice.
     Dismiss,
 }
@@ -227,17 +232,26 @@ fn input(
 /// How serious a notice is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
-    /// The connection is gone, but will come back.
-    Offline,
+    /// Something takes a while.
+    Busy,
+    /// Something has stopped, but can go on.
+    Warning,
     /// Something did not work.
     Problem,
 }
 
 /// A line about what is wrong. Its lower end is behind the box.
-pub fn notice(width: f32, tone: Tone, title: SharedString, reason: SharedString, action: Stateful<Div>) -> Div {
-    let (symbol, color, border, background): (_, _, Hsla, Hsla) = match tone {
-        Tone::Offline => (Icon::WifiOff, theme().muted, theme().notice_edge, theme().notice),
-        Tone::Problem => (Icon::CircleAlert, theme().error, theme().problem_edge, theme().problem),
+pub fn notice(
+    width: f32,
+    (tone, symbol): (Tone, Icon),
+    title: SharedString,
+    reason: SharedString,
+    actions: impl IntoIterator<Item = Stateful<Div>>,
+) -> Div {
+    let (color, border, background): (Hsla, Hsla, Hsla) = match tone {
+        Tone::Busy => (theme().muted, theme().composer_edge, theme().composer),
+        Tone::Warning => (theme().muted, theme().notice_edge, theme().notice),
+        Tone::Problem => (theme().error, theme().problem_edge, theme().problem),
     };
     div()
         .flex()
@@ -256,7 +270,7 @@ pub fn notice(width: f32, tone: Tone, title: SharedString, reason: SharedString,
         .child(div().flex().flex_none().items_center().justify_center().size(px(24.)).child(icon(symbol, 12., color)))
         .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(title))
         .child(ui::cut_off(reason).flex_1().text_color(theme().muted))
-        .child(action)
+        .children(actions)
 }
 
 /// A small button without a border, as notices have them.

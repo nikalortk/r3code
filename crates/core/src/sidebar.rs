@@ -77,6 +77,15 @@ pub fn written_last(shell: &Shell) -> Option<&Arc<ThreadShell>> {
     threads.max_by_key(|thread| thread.latest_user_authored_message_at.unwrap_or(thread.created_at))
 }
 
+/// The thread in a project that the user wrote in last and is not done with.
+pub fn last_open_in<'a>(shell: &'a Shell, project: &str) -> Option<&'a Arc<ThreadShell>> {
+    let fits = |thread: &&Arc<ThreadShell>| {
+        thread.project_id.as_deref() == Some(project) && is_listed(thread) && !thread.is_settled()
+    };
+    let threads = shell.threads.iter().filter(fits);
+    threads.max_by_key(|thread| thread.latest_user_authored_message_at.unwrap_or(thread.created_at))
+}
+
 /// What to show instead of a thread that goes away: the one in the same project that the user wrote
 /// in last, unless it is settled or snoozed.
 pub fn fallback(shell: &Shell, gone: &str, now: Ts) -> Option<Id> {

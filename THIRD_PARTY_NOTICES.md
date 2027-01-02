@@ -11,10 +11,11 @@ R3 Code is [MIT licensed](./LICENSE). It also contains work by others, which kee
 | Pierre VS Code Icons 0.0.10: some file icons | `crates/app/assets/files` | MIT |
 | [Lucide](https://lucide.dev): icons | `crates/app/assets/icons`, `crates/app/assets/files` | ISC, Copyright (c) 2026 Lucide Icons and Contributors; those that come from [Feather](https://feathericons.com): MIT, Copyright (c) 2013-present Cole Bemis |
 | [Simple Icons](https://simpleicons.org): logos of languages | `crates/app/assets/files` | CC0 1.0 |
+| [selfh.st icons](https://github.com/selfhst/icons): the logo of Azure DevOps, in one color | `crates/app/assets/brand/azure-devops.svg` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 The icons were changed: each one is a file of its own, without the size, class and color it had. The app sets those itself.
 
-T3 Code's license doesn't cover its name, wordmark and logos, so R3 Code has its own. The logos of Claude, GitHub, OpenAI, OpenCode and of languages and tools belong to their owners. They only show what something is about.
+T3 Code's license doesn't cover its name, wordmark and logos, so R3 Code has its own. The logos of Azure DevOps, Bitbucket, Claude, Cursor, Forgejo, GitCafe, GitHub, GitLab, OpenAI, OpenCode, TanStack and of languages and tools belong to their owners. They only show what something is about.
 
 ## MIT License
 
