@@ -1,6 +1,7 @@
 //! Everything in R3 Code that does not draw: the T3 Code protocol, client and update rules, the
 //! rules that turn a thread into timeline rows, and Markdown.
 
+pub mod add_project;
 pub mod attachment;
 pub mod client;
 mod color_scheme;

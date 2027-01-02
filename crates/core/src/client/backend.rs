@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     PROTOCOL_VERSION,
+    add_project::{Answer, Ask, Cloning, Setup},
     attachment::{File, Kind},
     edit::Edit,
     files::{self, Listing},
@@ -57,6 +58,7 @@ const LISTED_BRANCHES: u32 = 100;
 const LONGEST_REASON: usize = 200;
 /// How old a reading of the agents' records may be, as T3 Code allows.
 const USAGE_MAX_STALE_MS: u64 = 60_000;
+const NOT_CONNECTED: &str = "T3 Code is not connected.";
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -94,6 +96,8 @@ pub enum Command {
         project: Id,
         is_pinned: bool,
     },
+    /// Something about adding a project. It is answered once, also without a connection.
+    Ask(Ask),
     /// Finds threads by their messages. Only the last search is answered.
     Search(Option<Arc<MessageQuery>>),
     Terminal(terminal::Key, TerminalCommand),
@@ -139,6 +143,11 @@ pub enum Update {
         changes: Option<Changes>,
     },
     Models(Arc<Models>),
+    /// What projects can be added.
+    Setup(Arc<Setup>),
+    Answered(Ask, Result<Answer, String>),
+    /// Every repository that is being cloned, and those whose clone did not end well.
+    Clones(Arc<[Cloning]>),
     /// What the agents cost in a window. Several come for one request while the server reads
     /// their records: `is_final` says the last one. `None` leaves what came before.
     Usage {
@@ -392,6 +401,8 @@ enum Call {
         project: Id,
         is_pinned: bool,
     },
+    Ask(Ask),
+    Clones,
     Search(Arc<MessageQuery>),
     Terminals,
     Terminal(terminal::Key, Next),
@@ -525,7 +536,12 @@ impl State {
     fn disconnected(&mut self, error: &Error) {
         self.server = None;
         self.outbox.clear();
-        self.calls.clear();
+        // Nobody knows whether the server still did these, so they are not repeated.
+        for (_, call) in std::mem::take(&mut self.calls) {
+            if let Call::Ask(ask) = call {
+                self.answer(ask, Err("The connection was lost.".to_owned()));
+            }
+        }
         self.terminals.disconnected();
         let reason = error.to_string();
         if self.offline_reason.as_ref() != Some(&reason) {
@@ -564,10 +580,12 @@ impl State {
             Command::LoadScratch => self.want(Call::Scratch),
             // By the time there is a connection again, the user may want something else.
             Command::Pin { is_pinned, .. } if self.server.is_none() => {
-                let reason = "T3 Code is not connected.".to_owned();
+                let reason = NOT_CONNECTED.to_owned();
                 _ = self.updates.send(Update::NotPinned { is_pinned, reason });
             }
             Command::Pin { project, is_pinned } => self.call(Call::Pin { project, is_pinned }),
+            Command::Ask(ask) if self.server.is_none() => self.answer(ask, Err(NOT_CONNECTED.to_owned())),
+            Command::Ask(ask) => self.call(Call::Ask(ask)),
             Command::Search(query) => {
                 let before = self.wanted.extract_if(|call| matches!(call, Call::Search(_))).collect::<Vec<_>>();
                 for call in before {
@@ -887,6 +905,11 @@ impl State {
                     Pin { kind: "project.update", command_id: new_id(), project_id: project, pinned: *is_pinned };
                 request(&id, "projects.mutate", payload)
             }
+            Call::Ask(ask) => {
+                let (tag, payload) = ask.request();
+                request(&id, tag, payload)
+            }
+            Call::Clones => request(&id, "subscribeProjectClones", Empty {}),
             Call::Terminals => request(&id, "subscribeTerminalMetadata", Empty {}),
             Call::Terminal(terminal, next) => {
                 let message = match next {
@@ -1013,6 +1036,12 @@ impl State {
                 }
                 applied
             }
+            Call::Clones => {
+                if let Some(clones) = Cloning::parse(raw) {
+                    _ = self.updates.send(Update::Clones(clones));
+                }
+                Applied::Unchanged
+            }
             Call::Terminals => {
                 if let Some(terminals) = self.terminals.list(raw) {
                     _ = self.updates.send(Update::Terminals(terminals));
@@ -1122,6 +1151,9 @@ impl State {
                 if let Some(models) = value.and_then(|value| Models::parse(value).ok()) {
                     _ = self.updates.send(Update::Models(models.into()));
                 }
+                if let Some(setup) = value.and_then(|value| Setup::parse(value).ok()) {
+                    _ = self.updates.send(Update::Setup(setup.into()));
+                }
                 let limits = value.and_then(|value| Limits::parse(value).ok());
                 _ = self.updates.send(Update::Limits(limits.map(Arc::new).ok_or(reason)));
             }
@@ -1204,8 +1236,18 @@ impl State {
                     _ = self.updates.send(Update::NotPinned { is_pinned, reason });
                 }
             }
-            // Without the list, only the terminals of this app show. The next connection asks again.
-            Call::Terminals => {}
+            Call::Ask(ask) => {
+                let answer = match exit {
+                    Exit::Success(value) => {
+                        ask.answer(*value).ok_or_else(|| "The answer was not understood".to_owned())
+                    }
+                    _ => Err(reason),
+                };
+                self.answer(ask, answer);
+            }
+            // Servers that can't clone don't know this. Without the list, only the terminals of
+            // this app show. The next connection asks again.
+            Call::Clones | Call::Terminals => {}
             Call::Terminal(key, Next::Attach) => {
                 // The next attempt is up to the user, or to the next connection.
                 self.terminals.leave(&key);
@@ -1269,6 +1311,10 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    fn answer(&self, ask: Ask, answer: Result<Answer, String>) {
+        _ = self.updates.send(Update::Answered(ask, answer));
     }
 
     /// Hands a file over at the place the server named.
@@ -1388,6 +1434,7 @@ impl State {
             if is_answered && std::mem::take(&mut self.needs_configuration) {
                 self.call(Call::Configuration);
                 self.call(Call::Terminals);
+                self.call(Call::Clones);
             }
         }
         if let Some(open) = self.open.clone()
@@ -1955,5 +2002,50 @@ mod tests {
         let refs = json!({ "isRepo": false, "hasPrimaryRemote": false, "refs": [] });
         assert_eq!(checkout(refs, json!({ "contents": "", "exists": false })), Checkout::default());
         assert!(state.wanted.is_empty() && state.checkouts.is_empty());
+    }
+
+    #[test]
+    fn every_question_is_answered_once() {
+        let (mut state, mut updates) = state();
+        let ask = Ask::Create("Star map".into());
+        state.command(Command::Ask(ask.clone()));
+        let failed = |update| matches!(update, Ok(Update::Answered(answered, Err(_))) if answered == ask);
+        assert!(failed(updates.try_recv()), "there is no connection");
+
+        connect(&mut state);
+        sent(&mut state);
+        state.command(Command::Ask(ask.clone()));
+        let request = sent(&mut state).pop().unwrap();
+        assert_eq!((&request["tag"], &request["payload"]["name"]), (&"projects.createNew".into(), &"Star map".into()));
+        let value = json!({ "projectId": "p", "workspaceRoot": "/srv/star-map" });
+        let exit = json!({ "_tag": "Exit", "requestId": request["id"], "exit": { "_tag": "Success", "value": value } });
+        state.receive(&exit.to_string()).unwrap();
+        let answers = std::iter::from_fn(|| updates.try_recv().ok());
+        let answers = answers.filter(|update| matches!(update, Update::Answered(..))).collect::<Vec<_>>();
+        assert!(matches!(&*answers, [Update::Answered(_, Ok(Answer::Created(created)))] if &*created.project == "p"));
+
+        // The server may have made the project, so this does not ask a second time.
+        state.command(Command::Ask(ask.clone()));
+        state.disconnected(&socket::Error::Lost.into());
+        assert!(failed(updates.try_recv()));
+        connect(&mut state);
+        assert!(sent(&mut state).iter().all(|message| message["tag"] != "projects.createNew"));
+    }
+
+    #[test]
+    fn clones_are_followed() {
+        let (mut state, mut updates) = state();
+        connect(&mut state);
+        sent(&mut state);
+        state.call(Call::Clones);
+        let request = sent(&mut state).pop().unwrap();
+        let clones =
+            json!([{ "projectId": "p", "destinationPath": "/srv/a", "phase": "running", "stage": "counting" }]);
+        state.receive(&chunk(&request, &clones)).unwrap();
+        let clones = std::iter::from_fn(|| updates.try_recv().ok()).find_map(|update| match update {
+            Update::Clones(clones) => Some(clones),
+            _ => None,
+        });
+        assert_eq!(clones.unwrap()[0].about(), "Counting objects");
     }
 }

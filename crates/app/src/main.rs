@@ -1,5 +1,6 @@
 //! R3 Code's window.
 
+mod add_project;
 mod art;
 mod assets;
 mod attachments;
@@ -8,6 +9,7 @@ mod code_editor;
 mod composer;
 mod confirm;
 mod details;
+mod dialog;
 mod document;
 mod editor;
 mod explorer;
